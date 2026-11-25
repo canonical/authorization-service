@@ -1,0 +1,207 @@
+# Design
+
+## Context
+
+- `authorization-service serve` (`cmd/serve.go`) runs `server/grpc.Server` (`:9091`, hosting Envoy `ext_authz` and gRPC health) and `server/rest.Gateway` (`:8070`, `grpc-gateway`), and already initializes PostgreSQL, OpenFGA, STS, and OIDC JWKS verification (`ext_authz_service.jwk_set_url`).
+- `authorization-service worker` (`cmd/worker.go`) claims rows from `permission_update_work`, applies tuple writes/deletes to OpenFGA via `TupleApplier`, and mirrors applied tuples into `authorization_tuples` (`RecordProcessed`).
+- Initial roles are provisioned directly via OpenFGA tuple seeding (no role creation/deletion endpoints in this phase), permissions in the API are JSON representations of relationship tuples in `authorization_tuples`, and service accounts are out of scope for these endpoints in this phase.
+
+See `proposal.md` for motivation and scope.
+
+## Goals / Non-Goals
+
+**Goals:**
+- Define `RebacManagementService` in `api/proto/v1/rebac.proto` and expose it **only over HTTP** on `serve` by registering it in-process on `server/rest.Gateway` (`RegisterRebacManagementServiceHandlerServer`), updating `openapi/api.swagger.json` and `openapi/api.yaml` while leaving `server/grpc.Server` untouched.
+- Keep `worker` completely untouched (`worker` + `reaper` + `GET /healthz`).
+- Implement a task-based async-first write path reusing **only existing `permission_update_work` columns**: mutations insert one `permission_update_work` row and return HTTP `202 Accepted` with `task_id` (`permission_update_work.id`, plus `Location: /tasks/{task_id}`), while `GET /tasks/{task_id}` polls `received` / `processing` / `processed` / `failed`.
+- Remove `owner` from `authz/model/core/core.fga` and model administration solely via `manage: [user with tenant_match, role#assignee]`, `can_view` (`... or assignee or manage`), and `can_edit` / `can_delete` (`... or manage`, without `or assignee`).
+- Authenticate HTTP requests using the existing STS OIDC verifier (`ext_authz_service.jwk_set_url`) with zero new configuration keys.
+- Add domain-aligned indexes (and nullable `tenant`) on `authorization_tuples` for fast UI search/filtering on `GET /permissions`, role permission lookups, and user role lookups.
+
+**Non-Goals:**
+- `POST` / `PUT` / `DELETE /roles/{id}` endpoints or a `roles` table (roles are seeded directly in OpenFGA).
+- Registering `RebacManagementService` on `server/grpc.Server` or exposing these endpoints to `ServiceAccount` callers.
+- Raw `/tuples`, `/check`, `/model`, `ListObjects`, or `ListUsers` REST endpoints.
+
+## Architecture & Data Flow
+
+```mermaid
+flowchart TD
+    subgraph Callers["HTTP Callers"]
+        UI["UI / User Caller (STS Bearer JWT)"]
+        ENVOY["Envoy Mesh (ext_authz gRPC)"]
+    end
+
+    subgraph Serve["cmd/serve.go"]
+        REST["server/rest.Gateway (:8070, in-process grpc-gateway)"]
+        REBAC["rebac.Server + rebac.Service (HTTP only)"]
+        GRPC["server/grpc.Server (:9091, ExternalAuthz + Health only)"]
+    end
+
+    subgraph Async["Existing Async Pipeline (unchanged)"]
+        WORKQ[("PostgreSQL: permission_update_work")]
+        WORKER["cmd/worker.go (Worker + Reaper)"]
+        TUPLES[("PostgreSQL: authorization_tuples")]
+        FGA["OpenFGA"]
+    end
+
+    ENVOY --> GRPC
+    UI --> REST
+    REST -->|"RegisterRebacManagementServiceHandlerServer"| REBAC
+    REBAC -->|"Check(can_view/can_edit) & ListObjects(can_view, role)"| FGA
+    REBAC -->|"GET /permissions, /roles/{id}/permissions, /users/{id}/roles"| TUPLES
+    REBAC -->|"POST/DELETE: InsertReturningID -> task_id; GET /tasks/{id}: GetByID"| WORKQ
+    WORKER -->|"ClaimBatch"| WORKQ
+    WORKER -->|"ApplyTuples"| FGA
+    WORKER -->|"RecordProcessed"| TUPLES
+```
+
+## Decisions
+
+### Decision 1: Protobuf Definition (`api/proto/v1/rebac.proto`) & In-Process HTTP-Only Registration on `serve`
+- **Choice**: Create `api/proto/v1/rebac.proto` defining `RebacManagementService` with `google.api.http` bindings:
+  - **Roles (read-only)**:
+    - `ListRoles` -> `GET /roles`
+    - `GetRole` -> `GET /roles/{id}`
+  - **Permissions (tuple JSON representations)**:
+    - `ListPermissions` -> `GET /permissions` (query params: `page`, `page_size`, `subject`, `relation`, `object`, `service`, `q`)
+    - `ListRolePermissions` -> `GET /roles/{role_id}/permissions`
+    - `GrantRolePermissions` -> `POST /roles/{role_id}/permissions` (`body: "*"` — 1..50 `(relation, object)` items)
+    - `RevokeRolePermission` -> `DELETE /roles/{role_id}/permissions/{ent_id}` (`{ent_id}` = `authorization_tuples.id` UUID)
+  - **Assignments**:
+    - `ListUserRoles` -> `GET /users/{user_id}/roles`
+    - `AssignUserRole` -> `POST /users/{user_id}/roles` (`body: "*"` — `role_id`)
+    - `RemoveUserRole` -> `DELETE /users/{user_id}/roles/{role_id}`
+  - **Async Tasks**:
+    - `GetTask` -> `GET /tasks/{task_id}`
+  - Register `RebacManagementService` **only** on `server/rest.Gateway` using `authzv1.RegisterRebacManagementServiceHandlerServer(ctx, g.mux, rebacServer)` (generated by `protoc-gen-grpc-gateway`). Do **not** register it on `server/grpc.Server`.
+  - For async mutation RPCs, set `grpc.SetHeader(ctx, metadata.Pairs("x-http-code", "202", "x-http-location", "/tasks/"+taskID))` (supported by `Register...HandlerServer`'s in-process `ServerTransportStream`) alongside `runtime.WithForwardResponseOption` on `server/rest.Gateway` so HTTP callers receive `202 Accepted` + `Location: /tasks/{task_id}` + JSON `{"task_id": "...", "status": "received"}`.
+- **Rationale**: Keeps the standard Protobuf + OpenAPI toolchain (`make protogen`, `make openapi-v3`), avoids unnecessary loopback gRPC hops, and guarantees `RebacManagementService` is unreachable on gRPC `:9091`.
+- **Alternatives Considered**:
+  - *Registering on `server/grpc.Server` and proxying via `RegisterRebacManagementServiceHandler`*: Rejected because these APIs are strictly HTTP-only for user/UI traffic and must not be exposed on the gRPC server.
+
+### Decision 2: `manage`-Only Administration Model in `authz/model/core/core.fga` (Removing `owner`)
+- **Choice**: Update `authz/model/core/core.fga` (verified against all federated `rules.yaml` files via `authz validate`):
+  ```fga
+  module core
+
+  type user
+
+  type group
+    relations
+      define member: [user with tenant_match]
+      define manage: [user with tenant_match, role#assignee]
+
+  type role
+    relations
+      define manage: [user with tenant_match, role#assignee]
+      define assignee: [user with tenant_match, group#member]
+
+      define can_view: [user with tenant_match, role#assignee] or assignee or manage
+      define can_edit: [user with tenant_match, role#assignee] or manage
+      define can_delete: [user with tenant_match, role#assignee] or manage
+
+  type generic-asset
+    relations
+      define manage: [user with tenant_match, role#assignee]
+      define viewer: [user, role#assignee] or editor
+      define editor: [user, role#assignee] or manage
+
+  # Shared check for routes available to all or selected signed-in users. The
+  # user:* can_access service:portal tuple is written by the platform, never by services.
+  type service
+    relations
+      define can_access: [user:*, user, role#assignee]
+
+  condition tenant_match(tenant_enabled: bool, tenant: string, user_tenant: string) {
+    !tenant_enabled || tenant == "" || tenant == user_tenant
+  }
+  ```
+- **Rationale**:
+  - Removes `owner` cleanly (verified zero usages across `authz/`, `tests/`, `internal/`, `cmd/`).
+  - `manage: [user with tenant_match, role#assignee]` supports both direct user managers and role-based delegation without `group#member` on `manage` and without hardcoded `role:admin` checks in Go.
+  - `assignee` retains `[user with tenant_match, group#member]` and grants `can_view` only (never `can_edit` or `can_delete`), preventing privilege self-escalation.
+
+### Decision 3: Single STS JWKS Authentication & OpenFGA Authorization/Visibility Matrix
+- **Choice**:
+  - Reuse the existing `authz.OidcVerifier` (`config.NewOIDCVerifier(ctx, i.jwkSetUrl)` from `ext_authz_service.jwk_set_url`) — zero config changes required.
+  - Extract `Authorization: Bearer <jwt>` from incoming `grpc-gateway` metadata, verify via `OidcVerifier`, and extract `sub` and `org` (`401 Unauthorized` if missing/invalid, or if `multitenancyEnabled=true` and `org == ""`).
+  - **Authorization & Visibility Matrix** (`caller = "user:" + sub`, OpenFGA context `{"tenant_enabled": multitenancyEnabled, "user_tenant": org}`):
+    - `GET /roles`: Calls OpenFGA `ListObjects(user: caller, relation: "can_view", type: "role")`; returns paginated role IDs sorted deterministically.
+    - `GET /roles/{id}`: Calls OpenFGA `Check(user: caller, relation: "can_view", object: "role:{id}")`; `403` if denied, `200` with role details if allowed.
+    - `GET /roles/{role_id}/permissions`: Requires `Check(user: caller, can_view, role:{role_id})`.
+    - `POST /roles/{role_id}/permissions` & `DELETE /roles/{role_id}/permissions/{ent_id}`: Requires `Check(user: caller, can_edit, role:{role_id})`.
+    - `GET /users/{user_id}/roles`: If `sub == user_id`, returns all roles assigned to `user:{user_id}`; otherwise intersects `user:{user_id}`'s assigned roles with `ListObjects(user: caller, can_view, role)`.
+    - `POST /users/{user_id}/roles` & `DELETE /users/{user_id}/roles/{role_id}`: Requires `Check(user: caller, can_edit, role:{role_id})`.
+    - `GET /tasks/{task_id}`: Decodes `payload` (`PermissionUpdateEnvelope`) to extract the target `role:{role_id}` and requires `Check(user: caller, can_edit, role:{role_id})`.
+    - `GET /permissions`: Calls `ListObjects(user: caller, can_view, role)` -> queries `authorization_tuples` restricted to rows (matching `tenant = org` when `multitenancyEnabled=true`) where `(subject = caller AND user_set_subject_relation IS NULL)` OR `(subject IN ('role:r1', ...) AND user_set_subject_relation = 'assignee')` OR `object IN ('role:r1', ...)`.
+
+### Decision 4: Task-Based Async Writes Over Existing `permission_update_work` Columns
+- **Choice**:
+  - `permission_update_work` is kept 100% unchanged (zero new tables, zero new columns):
+    - `id` (`UUID` PK, UUIDv7) is returned as `task_id` (`InsertReturningID(ctx, WorkRow) (string, error)`).
+    - `service = "authorization-service"` isolates ReBAC API tasks from federated Kafka/gRPC ingestion rows.
+    - `status` (`received`, `processing`, `processed`, `failed`), `created_at`, `processing_started_at`, `processed_at`, `last_error_code`, and `last_error_message` back `GET /tasks/{task_id}` directly.
+    - `worker.Reaper` only reclaims stale `processing` rows back to `received` and never deletes `processed` or `failed` rows, so completed batch tasks remain queryable.
+    - Wire-compatible `optional string tenant = 9;` on `PermissionUpdateEnvelope` (`api/proto/v1/messages.proto`) carries `org` inside the existing `payload BYTEA` column when `multitenancyEnabled=true`, feeding `worker.Processor`'s `tenant_match` condition and `authorization_tuples.tenant`.
+  - On `DELETE /roles/{role_id}/permissions/{ent_id}`, `serve` looks up `authorization_tuples` by `id = ent_id AND subject = 'role:' || role_id AND user_set_subject_relation = 'assignee'` (`404` if absent) to construct the `PERMISSION_OP_DELETE` envelope.
+
+## Database Schema Modifications
+
+New migration `migrations/00004_add_rebac_tuple_indexes_and_tenant.sql`:
+
+```sql
+-- +goose Up
+-- +goose StatementBegin
+-- permission_update_work is intentionally untouched (zero new tables or columns).
+ALTER TABLE authorization_tuples
+    ADD COLUMN tenant TEXT;
+
+-- Fast lookup for GET /roles/{role_id}/permissions and GET /users/{user_id}/roles
+CREATE INDEX idx_authorization_tuples_subject_userset_relation_id
+    ON authorization_tuples (subject, user_set_subject_relation, id);
+
+-- Fast lookup by object (e.g. role:<id> or resource filtering in GET /permissions)
+CREATE INDEX idx_authorization_tuples_object_id
+    ON authorization_tuples (object, id);
+
+-- Fast service + tenant scoped filtering and pagination for GET /permissions
+CREATE INDEX idx_authorization_tuples_tenant_id
+    ON authorization_tuples (tenant, id);
+
+CREATE INDEX idx_authorization_tuples_service_id
+    ON authorization_tuples (service, id);
+-- +goose StatementEnd
+
+-- +goose Down
+-- +goose StatementBegin
+DROP INDEX IF EXISTS idx_authorization_tuples_service_id;
+DROP INDEX IF EXISTS idx_authorization_tuples_tenant_id;
+DROP INDEX IF EXISTS idx_authorization_tuples_object_id;
+DROP INDEX IF EXISTS idx_authorization_tuples_subject_userset_relation_id;
+
+ALTER TABLE authorization_tuples
+    DROP COLUMN IF EXISTS tenant;
+-- +goose StatementEnd
+```
+
+## Cross-Cutting Considerations
+
+- **Security**:
+  - HTTP-only surface: `server/grpc.Server` (`:9091`) does not register `RebacManagementService`.
+  - Two-tier defense in depth: Envoy `ext_authz` at the mesh edge plus STS JWT verification and OpenFGA `can_view` / `can_edit` checks inside `serve`.
+  - Zero privilege self-escalation (`assignee` never grants `can_edit`) and raw JWTs are never logged (`AGENTS.md` §2.8).
+- **Performance & Scalability**:
+  - In-process `grpc-gateway` dispatch avoids localhost TCP/HTTP2 serialization overhead.
+  - Writes are single-row `INSERT`s into `permission_update_work` with sub-millisecond DB hold time.
+- **Observability**:
+  - Covered by `server/rest` middleware (`X-Request-Id`, trace-correlated `*Context` logging, REST Prometheus metrics) plus ReBAC service operation metrics.
+- **Migration & Rollout**:
+  - Zero configuration changes; additive DB migration; `core.fga` applied via `authz write-model` before rolling out `serve`.
+
+## Risks / Trade-offs
+
+- **[Trade-off] Eventual consistency between `POST`/`DELETE` (`202 Accepted`) and `GET` reads on `authorization_tuples`**:
+  → **Mitigation**: Mutations return `202 Accepted` with `task_id` and `Location: /tasks/{task_id}`, allowing UIs to poll `GET /tasks/{task_id}` until `status == "processed"`.
+- **[Note] `Register...HandlerServer` skips gRPC server interceptors**:
+  → **Mitigation**: `server/rest.Gateway` already wraps `mux` with `requestIDMiddleware`, `restMetrics.Middleware`, and `loggingMiddleware`, and `rebac.Server` handles panic/error mapping and JWT authentication directly in Go.
