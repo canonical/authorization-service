@@ -5,12 +5,7 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/http"
-	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -35,6 +30,8 @@ Configuration is loaded from environment variables.`,
 }
 
 func runWorker(cmd *cobra.Command, _ []string) error {
+	ctx := commandContext(cmd)
+
 	cfg, err := config.LoadConfigFor(cmd,
 		config.ComponentServer,
 		config.ComponentWorker,
@@ -49,18 +46,26 @@ func runWorker(cmd *cobra.Command, _ []string) error {
 	}
 
 	logger := cfg.Logging.SetupLogger(cfg.Telemetry.ServiceName, version.Version)
-	logger.Info("Starting permission-update worker", "version", version.Version)
+	logger.InfoContext(ctx, "Starting permission-update worker", "version", version.Version)
 
-	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(cmd.Context(), logger)
+	cleanups := &cleanupStack{}
+	defer func() {
+		_ = cleanups.runWithin(cfg.Server.GracefulShutdownTimeout)
+	}()
+
+	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(ctx, logger)
 	if err != nil {
 		return fmt.Errorf("telemetry setup failed: %w", err)
 	}
+	cleanups.push("telemetry", tracerShutdown)
 
-	integrations, err := config.InitializeIntegrations(cfg, logger, tracer)
+	integrations, err := config.InitializeIntegrations(ctx, cfg, logger, tracer)
 	if err != nil {
 		return fmt.Errorf("integration initialization failed: %w", err)
 	}
-	defer integrations.CleanupIntegrations(logger)
+	cleanups.push("integrations", func(cleanupCtx context.Context) error {
+		return integrations.CleanupIntegrations(cleanupCtx, logger)
+	})
 
 	reg := metrics.NewRegistry()
 
@@ -85,127 +90,38 @@ func runWorker(cmd *cobra.Command, _ []string) error {
 		logger,
 	)
 
-	runReaper := !noReaper
-	var r *worker.Reaper
-	if runReaper {
-		r = worker.NewReaper(
+	healthServer := health.NewServer(cfg.Server.GetHTTPAddress())
+	components := []component{
+		{name: "worker", run: w.Run},
+		httpServerComponent("health", healthServer, logger),
+	}
+
+	if !noReaper {
+		r := worker.NewReaper(
 			workRepo,
 			cfg.Worker.StaleTimeout,
 			cfg.Worker.ReaperInterval,
 			metrics.NewReaperRecorder(reg),
 			logger,
 		)
+		components = append(components, component{name: "reaper", run: r.Run})
 	}
 
-	healthServer := health.NewServer(cfg.Server.GetHTTPAddress())
-
-	runMetrics := cfg.Metrics.Enabled
-	var metricsServer *http.Server
-	if runMetrics {
-		metricsServer = metrics.NewServer(cfg.Metrics.GetAddress(cfg.Server.Host), cfg.Metrics.Path, reg)
+	if cfg.Metrics.Enabled {
+		metricsServer := metrics.NewServer(cfg.Metrics.GetAddress(cfg.Server.Host), cfg.Metrics.Path, reg)
+		components = append(components, httpServerComponent("metrics", metricsServer, logger))
 	}
 
-	ctx, cancel := context.WithCancel(cmd.Context())
-	defer cancel()
-
-	numComponents := 2 // worker + health server
-	if runReaper {
-		numComponents++
-	}
-	if runMetrics {
-		numComponents++
+	err = lifecycle{
+		logger:          logger,
+		shutdownTimeout: cfg.Server.GracefulShutdownTimeout,
+		cleanups:        cleanups,
+	}.run(ctx, components...)
+	if err != nil {
+		return err
 	}
 
-	type componentResult struct {
-		name string
-		err  error
-	}
-
-	errChan := make(chan componentResult, numComponents)
-	go func() {
-		errChan <- componentResult{name: "worker", err: w.Run(ctx)}
-	}()
-	go func() {
-		logger.Info("Starting health server", "address", healthServer.Addr)
-		err := healthServer.ListenAndServe()
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		} else if err != nil {
-			logger.Error("Health server failed", "error", err)
-		}
-		errChan <- componentResult{name: "health", err: err}
-	}()
-	if runReaper {
-		go func() {
-			errChan <- componentResult{name: "reaper", err: r.Run(ctx)}
-		}()
-	}
-	if runMetrics {
-		go func() {
-			logger.Info("Starting metrics server", "address", metricsServer.Addr)
-			err := metricsServer.ListenAndServe()
-			if errors.Is(err, http.ErrServerClosed) {
-				err = nil
-			} else if err != nil {
-				logger.Error("Metrics server failed", "error", err)
-			}
-			errChan <- componentResult{name: "metrics", err: err}
-		}()
-	}
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-
-	var firstErr error
-	remaining := numComponents
-
-	select {
-	case res := <-errChan:
-		remaining--
-		logger.Info("Component stopped", "component", res.name)
-		if res.err != nil {
-			firstErr = fmt.Errorf("%s component failed: %w", res.name, res.err)
-		}
-		cancel()
-	case sig := <-sigChan:
-		logger.Info("Received signal, shutting down", "signal", sig)
-		cancel()
-	}
-
-	healthShutdownCtx, healthShutdownCancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
-	if err := healthServer.Shutdown(healthShutdownCtx); err != nil {
-		logger.Error("Error during health server shutdown", "error", err)
-	}
-	healthShutdownCancel()
-
-	if metricsServer != nil {
-		metricsShutdownCtx, metricsShutdownCancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
-		if err := metricsServer.Shutdown(metricsShutdownCtx); err != nil {
-			logger.Error("Error during metrics server shutdown", "error", err)
-		}
-		metricsShutdownCancel()
-	}
-
-	// Wait for all remaining started components to exit
-	for i := 0; i < remaining; i++ {
-		res := <-errChan
-		logger.Info("Component stopped", "component", res.name)
-		if res.err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("%s component failed: %w", res.name, res.err)
-		}
-	}
-	if firstErr != nil {
-		return firstErr
-	}
-
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
-	defer shutdownCancel()
-
-	if err := tracerShutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("error shutting down tracer: %w", err)
-	}
-
-	logger.Info("Worker stopped")
+	logger.InfoContext(ctx, "Worker stopped")
 	return nil
 }
 

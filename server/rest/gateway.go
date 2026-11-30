@@ -5,6 +5,7 @@ package rest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -82,7 +83,11 @@ func (g *Gateway) Start(grpcAddress string) error {
 	if err != nil {
 		return fmt.Errorf("failed to connect to gRPC server: %w", err)
 	}
-	defer conn.Close()
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			g.logger.Warn("Failed to close gRPC client connection", "error", closeErr)
+		}
+	}()
 
 	// TODO: Register gRPC gateway handlers when proto is generated
 	// err = authzv1.RegisterPermissionsServiceHandler(context.Background(), g.mux, conn)
@@ -94,10 +99,13 @@ func (g *Gateway) Start(grpcAddress string) error {
 	return g.server.ListenAndServe()
 }
 
-// Shutdown gracefully shuts down the gateway
+// Shutdown gracefully shuts down the gateway, forcing close if ctx expires.
 func (g *Gateway) Shutdown(ctx context.Context) error {
-	g.logger.Info("Shutting down REST gateway")
-	return g.server.Shutdown(ctx)
+	g.logger.InfoContext(ctx, "Shutting down REST gateway")
+	if err := g.server.Shutdown(ctx); err != nil {
+		return errors.Join(err, g.server.Close())
+	}
+	return nil
 }
 
 // requestIDMiddleware sets the request ID for the request if not present in

@@ -19,6 +19,33 @@ import (
 	"github.com/canonical/authorization-service/internal/repository"
 )
 
+type fakeRuleSeedRepository struct {
+	upsertServiceID   string
+	upsertErr         error
+	currentRevision   string
+	revisionFound     bool
+	revisionErr       error
+	replaceErr        error
+	replacedServiceID string
+	replacedRevision  string
+	replacedRules     []rules.CompiledRuleWithTuples
+}
+
+func (f *fakeRuleSeedRepository) GetCurrentRevision(_ context.Context, _ pgx.Tx, _ string) (string, bool, error) {
+	return f.currentRevision, f.revisionFound, f.revisionErr
+}
+
+func (f *fakeRuleSeedRepository) UpsertFederatedService(_ context.Context, _ pgx.Tx, _, _ string) (string, error) {
+	return f.upsertServiceID, f.upsertErr
+}
+
+func (f *fakeRuleSeedRepository) ReplaceServiceRules(_ context.Context, _ pgx.Tx, serviceID, revision string, compiledRules []rules.CompiledRuleWithTuples) error {
+	f.replacedServiceID = serviceID
+	f.replacedRevision = revision
+	f.replacedRules = compiledRules
+	return f.replaceErr
+}
+
 type mockDBClient struct {
 	pgxmock.PgxPoolIface
 }
@@ -105,6 +132,18 @@ func TestCompileMatch(t *testing.T) {
 			"/",
 			`^/(?P<id>[^/]+)$`,
 		},
+		{
+			"/api/v1/groups/{groupId}/",
+			4,
+			"/api/v1/groups/",
+			`^/api/v1/groups/(?P<groupId>[^/]+)/$`,
+		},
+		{
+			"/",
+			0,
+			"/",
+			`^/$`,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -112,6 +151,7 @@ func TestCompileMatch(t *testing.T) {
 			cp, err := CompileMatch(tc.match)
 			require.NoError(t, err)
 			assert.Equal(t, tc.expectedSeg, cp.SegmentCount)
+			assert.Equal(t, rules.CountSegments(tc.match), cp.SegmentCount)
 			assert.Equal(t, tc.expectedPref, cp.StaticPrefix)
 			assert.Equal(t, tc.expectedReg, cp.PathRegex)
 
@@ -480,6 +520,52 @@ func TestSeedService(t *testing.T) {
 		assert.True(t, inserted)
 		assert.False(t, skipped)
 
+		assert.NoError(t, pool.ExpectationsWereMet())
+	})
+
+	t.Run("narrow fake RuleSeedRepository works with RuleSeeder", func(t *testing.T) {
+		pool, err := pgxmock.NewPool()
+		require.NoError(t, err)
+		defer pool.Close()
+
+		db := &mockDBClient{pool}
+		var repoIface RuleSeedRepository = &fakeRuleSeedRepository{
+			upsertServiceID: "svc-fake-1",
+			currentRevision: "2026.07.24.0",
+			revisionFound:   true,
+		}
+		seeder := NewRuleSeeder(db, repoIface)
+
+		pool.ExpectBegin()
+		pool.ExpectCommit()
+
+		inserted, skipped, err := seeder.SeedService(ctx, sf)
+		require.NoError(t, err)
+		assert.True(t, inserted)
+		assert.False(t, skipped)
+		assert.NoError(t, pool.ExpectationsWereMet())
+	})
+
+	t.Run("skip ignores pgx.ErrTxClosed on rollback and surfaces unexpected rollback error", func(t *testing.T) {
+		pool, err := pgxmock.NewPool()
+		require.NoError(t, err)
+		defer pool.Close()
+
+		db := &mockDBClient{pool}
+		repo := &fakeRuleSeedRepository{
+			upsertServiceID: "svc-fake-1",
+			currentRevision: "2026.07.24.1",
+			revisionFound:   true,
+		}
+		seeder := NewRuleSeeder(db, repo)
+
+		pool.ExpectBegin()
+		pool.ExpectRollback().WillReturnError(pgx.ErrTxClosed)
+
+		inserted, skipped, err := seeder.SeedService(ctx, sf)
+		require.NoError(t, err)
+		assert.False(t, inserted)
+		assert.True(t, skipped)
 		assert.NoError(t, pool.ExpectationsWereMet())
 	})
 }

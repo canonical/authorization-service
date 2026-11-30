@@ -5,8 +5,11 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
@@ -18,10 +21,51 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const (
-	defaultPage     uint64 = 1
-	defaultPageSize uint64 = 100
-)
+const defaultConnectTimeout = 10 * time.Second
+
+// EffectiveConnectTimeout returns d when positive, otherwise the default 10s connection timeout.
+func EffectiveConnectTimeout(d time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return defaultConnectTimeout
+}
+
+var dsnValueEscaper = strings.NewReplacer(`\`, `\\`, `'`, `\'`)
+
+func quoteDSNValue(v string) string {
+	return "'" + dsnValueEscaper.Replace(v) + "'"
+}
+
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+// SanitizeError redacts connection strings and passwords from err while preserving error unwrapping.
+func SanitizeError(err error, password string) error {
+	if err == nil {
+		return nil
+	}
+	var parseErr *pgconn.ParseConfigError
+	if errors.As(err, &parseErr) {
+		parseErr.ConnString = "[redacted]"
+	}
+	if password != "" && strings.Contains(err.Error(), password) {
+		return &redactedError{
+			msg:   strings.ReplaceAll(err.Error(), password, "[redacted]"),
+			cause: err,
+		}
+	}
+	return err
+}
+
+func sanitizeError(err error, password string) error {
+	return SanitizeError(err, password)
+}
 
 // DBClientInterface defines the interface for database operations using pgx native types.
 type DBClientInterface interface {
@@ -85,24 +129,25 @@ type Config struct {
 
 // DSN builds the PostgreSQL connection string (Data Source Name)
 func (c *Config) DSN() string {
-	return fmt.Sprintf(
-		"host=%s port=%d user=%s password=%s dbname=%s sslmode=%s connect_timeout=%d",
-		c.Host,
-		c.Port,
-		c.User,
-		c.Password,
-		c.DBName,
-		c.SSLMode,
-		int(c.ConnectTimeout.Seconds()),
-	)
+	timeoutSec := int(EffectiveConnectTimeout(c.ConnectTimeout).Seconds())
+	return strings.Join([]string{
+		"host=" + quoteDSNValue(c.Host),
+		"port=" + strconv.Itoa(c.Port),
+		"user=" + quoteDSNValue(c.User),
+		"password=" + quoteDSNValue(c.Password),
+		"dbname=" + quoteDSNValue(c.DBName),
+		"sslmode=" + quoteDSNValue(c.SSLMode),
+		"connect_timeout=" + strconv.Itoa(timeoutSec),
+	}, " ")
 }
 
-// NewClient creates a new PostgreSQL client backed by a pgxpool.Pool.
-func NewClient(cfg Config, logger *slog.Logger, tracer trace.Tracer) (*Client, error) {
+func parsePoolConfig(cfg Config) (*pgxpool.Config, error) {
 	poolCfg, err := pgxpool.ParseConfig(cfg.DSN())
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse postgres config: %w", err)
+		return nil, fmt.Errorf("failed to parse postgres config: %w", sanitizeError(err, cfg.Password))
 	}
+
+	poolCfg.ConnConfig.ConnectTimeout = EffectiveConnectTimeout(cfg.ConnectTimeout)
 
 	if cfg.MaxOpenConns > 0 {
 		poolCfg.MaxConns = cfg.MaxOpenConns
@@ -117,25 +162,31 @@ func NewClient(cfg Config, logger *slog.Logger, tracer trace.Tracer) (*Client, e
 		poolCfg.MaxConnIdleTime = cfg.ConnMaxIdleTime
 	}
 
-	connectTimeout := 10 * time.Second
-	if cfg.ConnectTimeout == 0 {
-		connectTimeout = cfg.ConnectTimeout
+	return poolCfg, nil
+}
+
+// NewClient creates a new PostgreSQL client backed by a pgxpool.Pool.
+func NewClient(ctx context.Context, cfg Config, logger *slog.Logger, tracer trace.Tracer) (*Client, error) {
+	poolCfg, err := parsePoolConfig(cfg)
+	if err != nil {
+		return nil, err
 	}
-	connectCtx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+
+	connectCtx, cancel := context.WithTimeout(ctx, poolCfg.ConnConfig.ConnectTimeout)
 	defer cancel()
 
 	pool, err := pgxpool.NewWithConfig(connectCtx, poolCfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create pgx pool: %w", err)
+		return nil, fmt.Errorf("failed to create pgx pool: %w", sanitizeError(err, cfg.Password))
 	}
 
 	// Verify at least one connection can be established
 	if err := pool.Ping(connectCtx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("failed to ping postgres: %w", err)
+		return nil, fmt.Errorf("failed to ping postgres: %w", sanitizeError(err, cfg.Password))
 	}
 
-	logger.Info("PostgreSQL client connected",
+	logger.InfoContext(ctx, "PostgreSQL client connected",
 		"host", cfg.Host,
 		"port", cfg.Port,
 		"dbname", cfg.DBName,
@@ -150,20 +201,6 @@ func NewClient(cfg Config, logger *slog.Logger, tracer trace.Tracer) (*Client, e
 		tracer:  tracer,
 		logger:  logger,
 	}, nil
-}
-
-func Offset(pageParam int64, pageSize uint64) uint64 {
-	if pageParam <= 0 {
-		return (defaultPage - 1) * pageSize
-	}
-	return uint64(pageParam-1) * pageSize
-}
-
-func PageSize(sizeParam int64) uint64 {
-	if sizeParam <= 0 {
-		return defaultPageSize
-	}
-	return uint64(sizeParam)
 }
 
 // Builder returns a pre-configured squirrel StatementBuilderType for Postgres ($ placeholders)
@@ -186,12 +223,12 @@ func (c *Client) Query(ctx context.Context, query string, args ...interface{}) (
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		c.logger.Error("Failed to execute query", "error", err, "duration_ms", duration.Milliseconds())
+		c.logger.ErrorContext(ctx, "Failed to execute query", "error", err, "duration_ms", duration.Milliseconds())
 		return nil, fmt.Errorf("failed to execute query: %w", err)
 	}
 
 	span.SetStatus(codes.Ok, "")
-	c.logger.Debug("Query executed", "duration_ms", duration.Milliseconds())
+	c.logger.DebugContext(ctx, "Query executed", "duration_ms", duration.Milliseconds())
 	return rows, nil
 }
 
@@ -202,7 +239,7 @@ func (c *Client) QueryRow(ctx context.Context, query string, args ...interface{}
 	)
 	defer span.End()
 
-	c.logger.Debug("QueryRow executed")
+	c.logger.DebugContext(ctx, "QueryRow executed")
 	span.SetStatus(codes.Ok, "")
 	return c.pool.QueryRow(ctx, query, args...)
 }
@@ -222,13 +259,13 @@ func (c *Client) Exec(ctx context.Context, query string, args ...interface{}) (p
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		c.logger.Error("Failed to execute statement", "error", err, "duration_ms", duration.Milliseconds())
+		c.logger.ErrorContext(ctx, "Failed to execute statement", "error", err, "duration_ms", duration.Milliseconds())
 		return pgconn.CommandTag{}, fmt.Errorf("failed to execute statement: %w", err)
 	}
 
 	span.SetAttributes(attribute.Int64("db.rows_affected", tag.RowsAffected()))
 	span.SetStatus(codes.Ok, "")
-	c.logger.Debug("Exec executed", "rows_affected", tag.RowsAffected(), "duration_ms", duration.Milliseconds())
+	c.logger.DebugContext(ctx, "Exec executed", "rows_affected", tag.RowsAffected(), "duration_ms", duration.Milliseconds())
 	return tag, nil
 }
 
@@ -253,5 +290,8 @@ func (c *Client) Ping(ctx context.Context) error {
 
 // Close closes the pgxpool connection pool
 func (c *Client) Close() {
+	if c == nil || c.pool == nil {
+		return
+	}
 	c.pool.Close()
 }

@@ -476,3 +476,98 @@ func TestProcessRow_LogsCorrelationID_OnRetry(t *testing.T) {
 		t.Errorf("expected correlation_id %q, got %v", corrID, got)
 	}
 }
+
+func TestProcessor_Worker_Reaper_ContextLogging(t *testing.T) {
+	ctx := logging.ContextWithRequestID(context.Background(), "req-worker-ctx-1")
+
+	// 1. Processor logs (success, bookkeeping error, retry, exhausted retry, permanent failure)
+	repo := &fakeRepo{}
+	applier := &fakeApplier{}
+	logger, buf := debugCapturingLogger(t)
+	p := NewProcessor(repo, applier, listenDecoder(), 2, false, nil, logger)
+
+	corrID := "corr-w-1"
+	row := permissions.ClaimedRow{
+		ID:            "row-1",
+		Service:       "payments",
+		CorrelationID: &corrID,
+		Payload:       encodeEnvelope(t, writeOp("user:u1", "viewer", "doc:d1")),
+	}
+	if err := p.ProcessRow(ctx, row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	entry := findLogLine(t, buf, "Permission update processed")
+	if entry["request_id"] != "req-worker-ctx-1" || entry["correlation_id"] != corrID {
+		t.Errorf("expected request_id and correlation_id on processed log, got %v", entry)
+	}
+
+	// Bookkeeping error
+	buf.Reset()
+	repo.recordProcessedErr = errors.New("db error")
+	if err := p.ProcessRow(ctx, row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	entry = findLogLine(t, buf, "Bookkeeping failed after successful OpenFGA write; row remains retryable")
+	if entry["request_id"] != "req-worker-ctx-1" {
+		t.Errorf("expected request_id on bookkeeping error log, got %v", entry["request_id"])
+	}
+	repo.recordProcessedErr = nil
+
+	// Transient retry
+	buf.Reset()
+	applier.err = fgaSdk.FgaApiRateLimitExceededError{}
+	if err := p.ProcessRow(ctx, row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	entry = findLogLine(t, buf, "Transient processing failure; scheduling retry")
+	if entry["request_id"] != "req-worker-ctx-1" {
+		t.Errorf("expected request_id on transient retry log, got %v", entry["request_id"])
+	}
+
+	// Retry limit exhausted
+	buf.Reset()
+	row.AttemptCount = 1
+	if err := p.ProcessRow(ctx, row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	entry = findLogLine(t, buf, "Retry limit exhausted; marking row failed")
+	if entry["request_id"] != "req-worker-ctx-1" {
+		t.Errorf("expected request_id on retry limit exhausted log, got %v", entry["request_id"])
+	}
+
+	// Permanent failure
+	buf.Reset()
+	applier.err = fgaSdk.FgaApiValidationError{}
+	if err := p.ProcessRow(ctx, row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	entry = findLogLine(t, buf, "Permanent processing failure")
+	if entry["request_id"] != "req-worker-ctx-1" {
+		t.Errorf("expected request_id on permanent failure log, got %v", entry["request_id"])
+	}
+
+	// 2. Worker batch logs
+	buf.Reset()
+	cRepo := &claimRepo{batches: [][]permissions.ClaimedRow{{{ID: "row-1", Service: "payments"}}}}
+	proc := &recordingProcessor{limit: 1}
+	w := NewWorker(cRepo, proc, 10, 5*time.Millisecond, time.Minute, nil, logger)
+	if err := w.processBatch(ctx); err != nil {
+		t.Fatalf("processBatch failed: %v", err)
+	}
+	entry = findLogLine(t, buf, "Claimed work batch")
+	if entry["request_id"] != "req-worker-ctx-1" {
+		t.Errorf("expected request_id on Claimed work batch log, got %v", entry["request_id"])
+	}
+
+	// 3. Reaper reclaim logs
+	buf.Reset()
+	rRepo := &reclaimRepo{reclaimCount: 2, limit: 1}
+	r := NewReaper(rRepo, 10*time.Minute, 5*time.Millisecond, nil, logger)
+	if err := r.reclaim(ctx); err != nil {
+		t.Fatalf("reclaim failed: %v", err)
+	}
+	entry = findLogLine(t, buf, "Reclaimed stale permission-update rows")
+	if entry["request_id"] != "req-worker-ctx-1" {
+		t.Errorf("expected request_id on Reclaimed stale permission-update rows log, got %v", entry["request_id"])
+	}
+}

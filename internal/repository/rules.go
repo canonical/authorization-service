@@ -6,7 +6,6 @@ package repository
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
@@ -68,7 +67,7 @@ func (r *PostgresRuleRepository) FindCandidates(ctx context.Context, method, pat
 		return nil, fmt.Errorf("method and path cannot be empty")
 	}
 
-	segmentCount := countSegments(path)
+	segmentCount := rules.CountSegments(path)
 	pathPrefixes := buildPrefixes(path, segmentCount)
 
 	query, args, err := r.buildFindCandidatesQuery(method, pathPrefixes, segmentCount)
@@ -123,12 +122,6 @@ func buildPrefixes(path string, segments int) []string {
 	}
 
 	return prefixes
-}
-
-// countSegments counts the number of non-empty path segments in a URL path.
-// e.g. "/api/v1/groups/123" → 4
-func countSegments(path string) int {
-	return len(strings.FieldsFunc(path, func(r rune) bool { return r == '/' }))
 }
 
 // scanRulesWithTuples scans rows from the candidates query and groups tuples

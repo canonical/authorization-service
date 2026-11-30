@@ -67,11 +67,12 @@ cmd → server → config → internal/service → internal/repository → inter
 ### 2.4 Component-Scoped Configuration & Initialization
 
 - Each command in `cmd/` must pass every component it depends on to `config.LoadConfigFor`. A component that is not requested is not validated, and wiring in `config/helper.go` that depends on it may silently do nothing. For example, `cmd/serve.go` and `cmd/authz/check.go` must request `config.ComponentExtAuthz`, otherwise `Integrations.jwkSetUrl` is never populated.
+- Use focused validation profiles (`ComponentShutdown`, `ComponentServiceRegistry`, `ComponentKafkaAdmin`) so one-shot and topic commands do not require unrelated listener or consumer-group configuration.
 - When adding a `Component` or changing which config sections `config.InitializeIntegrations` depends on, update every command in `cmd/` that relies on it. Commands do not share a component list, so each one can miss the change independently.
 
 ### 2.5 Single Source of Truth & Safe Connection Strings
 
-- `config.<Backend>Config` (Viper/validation layer) and `internal/integration/<backend>.Config` (client layer) describe the same connection parameters. Convert the config struct into the client struct, and keep connection-building logic only in the integration package (e.g., `postgres.Config.DSN()` in `internal/integration/postgres/client.go`). Duplicated helpers drift apart.
+- `config.<Backend>Config` (Viper/validation layer) and `internal/integration/<backend>.Config` (client layer) describe the same connection parameters. Convert the config struct into the client struct via `<Backend>Config.ToClientConfig()`, and keep connection-building logic only in the integration package (e.g., `postgres.Config.DSN()` in `internal/integration/postgres/client.go`). Duplicated helpers drift apart.
 - Never build DSNs or connection URIs with unescaped `fmt.Sprintf` (e.g., `fmt.Sprintf("... password=%s ...", c.Password)`). It breaks when values contain spaces, quotes, or backslashes. Use `net/url.URL` or properly quote and escape keyword/value parameters.
 
 ### 2.6 Standard Library First
@@ -90,7 +91,7 @@ cmd → server → config → internal/service → internal/repository → inter
 - Use `logger.DebugContext`, `InfoContext`, `WarnContext`, and `ErrorContext` whenever a `context.Context` is in scope, so `logging.TraceHandler` can attach `trace_id` and `span_id`. For example, in `ExternalAuthzService.check` use `s.logger.DebugContext(ctx, ...)`, not `s.logger.Debug(...)`.
 - Never log raw tokens, cookies, or secrets.
 - Give every external network call and client initialization an explicit `context.WithTimeout` (PostgreSQL `ConnectTimeout` and initial `Ping`, STS gRPC dial, OpenFGA, Valkey, Kafka, and OpenTelemetry `tracerShutdown`). Without one, an unreachable dependency hangs the process.
-- Long-running commands (`serve`, `worker`, `listen`, `reaper`) must trap `SIGINT`/`SIGTERM` and drain servers, connections, and telemetry exporters within `Server.GracefulShutdownTimeout`, so in-flight work and traces are not lost on rollout.
+- Long-running commands (`serve`, `worker`, `listen`, `reaper`) must trap `SIGINT`/`SIGTERM` and drain servers, connections, and telemetry exporters within `Server.GracefulShutdownTimeout` via the shared `cmd/runner.go` `lifecycle` / `cleanupStack` (using `commandContext(cmd)`), reserving a portion of the shared budget for post-drain cleanup so forced server stops do not starve telemetry or client teardown.
 
 ### 2.9 Tests & Mocks
 
@@ -114,11 +115,7 @@ Every Go source file (excluding generated mocks/protobufs) must start with the C
 
 ### 2.12 Known Debt
 
-Some code on `main` predates these rules and is being fixed in [#109](https://github.com/canonical/authorization-service/pull/109). Follow the rules above, not the existing pattern:
-
-- `postgres.Config.DSN()` builds the DSN with unescaped `fmt.Sprintf` (rule 2.5).
-- `internal/service/authz/external.go` parses the `Cookie` header by hand (rule 2.6).
-- Some service code logs without context, e.g. `s.logger.Debug` in `ExternalAuthzService.check` (rule 2.8).
+The previously tracked debt from #109 (`postgres.Config.DSN()` unescaped `fmt.Sprintf`, manual `Cookie` header parsing in `internal/service/authz/external.go`, and context-free `s.logger.Debug` in `ExternalAuthzService.check`) has been resolved in [#134](https://github.com/canonical/authorization-service/pull/134). Remaining `golangci-lint` `staticcheck` debt (9 pre-existing diagnostics) is tracked separately.
 
 ---
 

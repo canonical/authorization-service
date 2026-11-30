@@ -7,15 +7,19 @@ package permissions
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	gomock "go.uber.org/mock/gomock"
 
+	"github.com/canonical/authorization-service/internal/logging"
 	permissions "github.com/canonical/authorization-service/internal/service/permissions/mocks"
+	"github.com/canonical/authorization-service/internal/testutil"
 )
 
 func testLogger(t *testing.T) *slog.Logger {
@@ -228,4 +232,44 @@ func TestServiceDelete_CacheDeleteError(t *testing.T) {
 		t.Fatal("expected error, got nil")
 	}
 	assertObserveOperation(t, metrics, "delete", true)
+}
+
+func TestService_RegisterAndDelete_ContextLogging(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockCache := permissions.NewMockCacheClientInterface(ctrl)
+	mockCache.EXPECT().
+		Set(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil).
+		Times(1)
+	mockCache.EXPECT().
+		Delete(gomock.Any(), "permissions:test-service").
+		Return(nil).
+		Times(1)
+
+	logger, buf := testutil.CapturingLogger(t)
+	svc := NewService(mockCache, nil, logger)
+
+	ctx := logging.ContextWithRequestID(context.Background(), "req-perm-ctx-1")
+	if _, err := svc.Register(ctx, "test-service", "Test Service", map[string]interface{}{"read": true}, "v1"); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	if err := svc.Delete(ctx, "test-service"); err != nil {
+		t.Fatalf("Delete failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 log lines, got %d: %s", len(lines), buf.String())
+	}
+	for _, line := range lines {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("unmarshal log line: %v", err)
+		}
+		if entry["request_id"] != "req-perm-ctx-1" {
+			t.Errorf("expected request_id %q on log line %q, got %v", "req-perm-ctx-1", entry["msg"], entry["request_id"])
+		}
+	}
 }

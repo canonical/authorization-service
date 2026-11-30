@@ -22,19 +22,31 @@ var (
 	_ ResourceMapperInterface = (*ResourceMapper)(nil)
 )
 
-// RuleMatcher matches an incoming path against a set of candidate rules.
-type RuleMatcher struct{}
+// RuleMatcher matches an incoming path against a set of candidate rules
+// and extracts named capture groups using a single struct-owned regex cache.
+type RuleMatcher struct {
+	cache *regexCache
+}
 
-// NewRuleMatcher creates a new RuleMatcher.
+// NewRuleMatcher creates a new RuleMatcher with its own compiled-regex cache.
 func NewRuleMatcher() *RuleMatcher {
-	return &RuleMatcher{}
+	return &RuleMatcher{
+		cache: newRegexCache(),
+	}
+}
+
+func (m *RuleMatcher) compilePattern(pattern string) (*regexp.Regexp, error) {
+	if m == nil || m.cache == nil {
+		return regexp.Compile(pattern)
+	}
+	return m.cache.getOrCompile(pattern)
 }
 
 // Match iterates over candidates (already sorted by priority ASC from the query)
 // and returns the first rule whose path_regex matches the given path.
 func (m *RuleMatcher) Match(candidates []*rules.RuleWithTuples, path string) (*rules.RuleWithTuples, error) {
 	for _, candidate := range candidates {
-		re, err := regexp.Compile(candidate.PathRegex)
+		re, err := m.compilePattern(candidate.PathRegex)
 		if err != nil {
 			return nil, fmt.Errorf("invalid path regex %q for rule %s: %w", candidate.PathRegex, candidate.Id, err)
 		}
@@ -45,6 +57,34 @@ func (m *RuleMatcher) Match(candidates []*rules.RuleWithTuples, path string) (*r
 	}
 
 	return nil, nil
+}
+
+// ExtractMatches compiles (or retrieves from the matcher's cache) the path regex
+// and extracts all named capture groups from the path. Returns nil if there are no
+// match or no named groups.
+func (m *RuleMatcher) ExtractMatches(pathRegex, path string) (rules.RegexMatches, error) {
+	re, err := m.compilePattern(pathRegex)
+	if err != nil {
+		return nil, fmt.Errorf("invalid path regex %q: %w", pathRegex, err)
+	}
+
+	match := re.FindStringSubmatch(path)
+	if match == nil {
+		return nil, nil
+	}
+
+	result := make(rules.RegexMatches)
+	for i, name := range re.SubexpNames() {
+		if i > 0 && name != "" && i < len(match) {
+			result[name] = match[i]
+		}
+	}
+
+	if len(result) == 0 {
+		return nil, nil
+	}
+
+	return result, nil
 }
 
 // TupleResolver resolves a RuleWithTuples + regex match into an OpenFGA Tuple.
@@ -142,7 +182,7 @@ func (rm *ResourceMapper) Map(ctx context.Context, userID, method, path string) 
 	}
 
 	// Extract named capture groups from the path using the matched rule's regex.
-	regexMatches, err := extractRegexMatches(matchedRule.PathRegex, path)
+	regexMatches, err := rm.matcher.ExtractMatches(matchedRule.PathRegex, path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to extract regex match: %w", err)
 	}
@@ -163,31 +203,4 @@ func (rm *ResourceMapper) Map(ctx context.Context, userID, method, path string) 
 	}
 
 	return batchReqItems, matchedRule, nil
-}
-
-// extractRegexMatches compiles the path regex and extracts all named capture groups
-// from the path. Returns nil if there are no named groups.
-func extractRegexMatches(pathRegex, path string) (rules.RegexMatches, error) {
-	re, err := regexp.Compile(pathRegex)
-	if err != nil {
-		return nil, fmt.Errorf("invalid path regex %q: %w", pathRegex, err)
-	}
-
-	match := re.FindStringSubmatch(path)
-	if match == nil {
-		return nil, nil
-	}
-
-	result := make(rules.RegexMatches)
-	for i, name := range re.SubexpNames() {
-		if i > 0 && name != "" && i < len(match) {
-			result[name] = match[i]
-		}
-	}
-
-	if len(result) == 0 {
-		return nil, nil
-	}
-
-	return result, nil
 }

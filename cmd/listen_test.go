@@ -75,4 +75,16 @@ func TestRunListen_ValidationByMode(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "listener configuration validation failed")
 	})
+
+	t.Run("standalone mode succeeds without Kafka brokers", func(t *testing.T) {
+		t.Setenv("LISTENER_MODE", "standalone")
+		t.Setenv("KAFKA_BROKERS", "")
+		t.Setenv("KAFKA_CONSUMER_GROUP", "")
+		t.Setenv("EXTAUTHZ_JWK_SET_URL", "http://localhost:8080/jwks.json")
+
+		err := runListen(listenCmd, nil)
+		// Validation passes and fails only at Postgres connection (no Kafka validation error).
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "integration initialization failed")
+	})
 }

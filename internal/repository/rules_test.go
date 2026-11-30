@@ -15,6 +15,7 @@ import (
 	"github.com/pashagolub/pgxmock/v5"
 	"go.uber.org/mock/gomock"
 
+	"github.com/canonical/authorization-service/internal/model/rules"
 	repository "github.com/canonical/authorization-service/internal/repository/mocks"
 )
 
@@ -56,9 +57,9 @@ func TestCountSegments(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := countSegments(tt.path)
+			got := rules.CountSegments(tt.path)
 			if got != tt.expected {
-				t.Errorf("countSegments(%q) = %d, want %d", tt.path, got, tt.expected)
+				t.Errorf("rules.CountSegments(%q) = %d, want %d", tt.path, got, tt.expected)
 			}
 		})
 	}
@@ -126,7 +127,7 @@ func TestBuildPrefixes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildPrefixes(tt.path, countSegments(tt.path))
+			got := buildPrefixes(tt.path, rules.CountSegments(tt.path))
 
 			if len(got) != len(tt.expected) {
 				t.Fatalf("buildPrefixes(%q) returned %d prefixes, want %d\ngot:  %v\nwant: %v",

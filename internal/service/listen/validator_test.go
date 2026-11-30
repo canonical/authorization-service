@@ -78,3 +78,12 @@ func TestValidator_SubjectUserset(t *testing.T) {
 		t.Fatalf("expected valid userset subject, got %v", err)
 	}
 }
+
+func TestValidateSubjectTypeID_ErrorMessages(t *testing.T) {
+	if err := validateSubjectTypeID("role:admin#"); err == nil || err.Error() != `"role:admin#" has an empty userset relation` {
+		t.Errorf("unexpected empty userset relation error: %v", err)
+	}
+	if err := validateSubjectTypeID("invalid#assignee"); err == nil || err.Error() != `"invalid#assignee" is not in "type:id" or "type:id#relation" form` {
+		t.Errorf("unexpected malformed base subject error: %v", err)
+	}
+}

@@ -148,3 +148,5 @@ type OpenFGAClientInterface interface {
 	// GetStoreId retrieves the Store ID.
 	GetStoreId() (string, error)
 }
+
+var _ OpenFGAClientInterface = (*client.OpenFgaClient)(nil)

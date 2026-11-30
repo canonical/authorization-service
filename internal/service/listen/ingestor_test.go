@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	kafka "github.com/segmentio/kafka-go"
 	"google.golang.org/protobuf/proto"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
@@ -301,6 +302,93 @@ func TestIngest_LogsCorrelationID_OnValidationFailure(t *testing.T) {
 	entry := findLogLine(t, buf, "Permanent ingestion failure")
 	if got := entry["correlation_id"]; got != "corr-invalid" {
 		t.Errorf("expected correlation_id %q, got %v", "corr-invalid", got)
+	}
+}
+
+func TestIngest_LogsContextRequestIDDistinctFromCorrelationID(t *testing.T) {
+	repo := &fakeRepo{}
+	registry, err := NewServiceRegistry([]string{"payments"})
+	if err != nil {
+		t.Fatalf("registry: %v", err)
+	}
+	logger, buf := debugCapturingLogger(t)
+	ing := NewIngestionService(registry, NewDecoder(), NewValidator(), repo, nil, logger)
+
+	ctx := logging.ContextWithRequestID(context.Background(), "req-ingest-ctx-1")
+
+	// 1. Success path
+	env := validEnvelope()
+	env.CorrelationId = proto.String("corr-ingest-1")
+	if err := ing.Ingest(ctx, msg("permissions.payments", marshalEnvelope(t, env))); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	entry := findLogLine(t, buf, "Permission update ingested")
+	if entry["request_id"] != "req-ingest-ctx-1" {
+		t.Errorf("expected request_id %q, got %v", "req-ingest-ctx-1", entry["request_id"])
+	}
+	if entry["correlation_id"] != "corr-ingest-1" {
+		t.Errorf("expected correlation_id %q, got %v", "corr-ingest-1", entry["correlation_id"])
+	}
+
+	// 2. Duplicate path
+	buf.Reset()
+	repo.err = repository.ErrDuplicate
+	if err := ing.Ingest(ctx, msg("permissions.payments", marshalEnvelope(t, env))); err != nil {
+		t.Fatalf("unexpected error on duplicate: %v", err)
+	}
+	entry = findLogLine(t, buf, "Duplicate permission update ignored")
+	if entry["request_id"] != "req-ingest-ctx-1" {
+		t.Errorf("expected request_id %q on duplicate, got %v", "req-ingest-ctx-1", entry["request_id"])
+	}
+	if entry["correlation_id"] != "corr-ingest-1" {
+		t.Errorf("expected correlation_id %q on duplicate, got %v", "corr-ingest-1", entry["correlation_id"])
+	}
+
+	// 3. Permanent failure path
+	buf.Reset()
+	badEnv := validEnvelope()
+	badEnv.CorrelationId = proto.String("corr-fail-1")
+	badEnv.Service = "wrong"
+	if err := ing.Ingest(ctx, msg("permissions.payments", marshalEnvelope(t, badEnv))); err == nil {
+		t.Fatal("expected error on permanent failure")
+	}
+	entry = findLogLine(t, buf, "Permanent ingestion failure")
+	if entry["request_id"] != "req-ingest-ctx-1" {
+		t.Errorf("expected request_id %q on permanent failure, got %v", "req-ingest-ctx-1", entry["request_id"])
+	}
+	if entry["correlation_id"] != "corr-fail-1" {
+		t.Errorf("expected correlation_id %q on permanent failure, got %v", "corr-fail-1", entry["correlation_id"])
+	}
+}
+
+type fakeConsumer struct {
+	fn func(ctx context.Context, handler func(context.Context, kafka.Message) error) error
+}
+
+func (f *fakeConsumer) Consume(ctx context.Context, handler func(context.Context, kafka.Message) error) error {
+	if f.fn != nil {
+		return f.fn(ctx, handler)
+	}
+	return nil
+}
+
+func (f *fakeConsumer) Close() error { return nil }
+
+func (f *fakeConsumer) Stats() kafka.ReaderStats { return kafka.ReaderStats{} }
+
+func TestListener_Run_UsesContextLogging(t *testing.T) {
+	logger, buf := debugCapturingLogger(t)
+	consumer := &fakeConsumer{}
+	l := NewListener(consumer, nil, logger)
+
+	ctx := logging.ContextWithRequestID(context.Background(), "req-listener-run-1")
+	if err := l.Run(ctx); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	entry := findLogLine(t, buf, "Starting Kafka permission-update listener")
+	if entry["request_id"] != "req-listener-run-1" {
+		t.Errorf("expected request_id %q, got %v", "req-listener-run-1", entry["request_id"])
 	}
 }
 

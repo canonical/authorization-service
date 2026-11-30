@@ -8,10 +8,41 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+const defaultTimeout = 5 * time.Second
+
+func effectiveTimeout(d time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return defaultTimeout
+}
+
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+func sanitizeError(err error, password string) error {
+	if err == nil {
+		return nil
+	}
+	if password != "" && strings.Contains(err.Error(), password) {
+		return &redactedError{
+			msg:   strings.ReplaceAll(err.Error(), password, "[redacted]"),
+			cause: err,
+		}
+	}
+	return err
+}
 
 // CacheClientInterface defines the interface for cache operations
 type CacheClientInterface interface {
@@ -48,17 +79,18 @@ type Config struct {
 	UseTLS   bool
 }
 
-// NewClient creates a new Valkey client
-func NewClient(cfg Config, logger *slog.Logger) (*Client, error) {
+// NewClient creates a new Valkey client bounded by the parent context and configured timeout.
+func NewClient(ctx context.Context, cfg Config, logger *slog.Logger) (*Client, error) {
+	timeout := effectiveTimeout(cfg.Timeout)
 	opts := &redis.Options{
 		Addr:         cfg.Address,
 		Username:     cfg.Username,
 		Password:     cfg.Password,
 		DB:           cfg.DB,
 		PoolSize:     cfg.PoolSize,
-		DialTimeout:  cfg.Timeout,
-		ReadTimeout:  cfg.Timeout,
-		WriteTimeout: cfg.Timeout,
+		DialTimeout:  timeout,
+		ReadTimeout:  timeout,
+		WriteTimeout: timeout,
 	}
 
 	if cfg.UseTLS {
@@ -70,14 +102,15 @@ func NewClient(cfg Config, logger *slog.Logger) (*Client, error) {
 	client := redis.NewClient(opts)
 
 	// Test connection
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout)
+	pingCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if err := client.Ping(ctx).Err(); err != nil {
-		return nil, fmt.Errorf("failed to connect to Valkey: %w", err)
+	if err := client.Ping(pingCtx).Err(); err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("failed to connect to Valkey: %w", sanitizeError(err, cfg.Password))
 	}
 
-	logger.Info("Valkey client connected", "address", cfg.Address, "db", cfg.DB)
+	logger.InfoContext(ctx, "Valkey client connected", "address", cfg.Address, "db", cfg.DB)
 
 	return &Client{
 		client: client,
@@ -91,7 +124,7 @@ func (c *Client) Get(ctx context.Context, key string) (string, error) {
 	if err == redis.Nil {
 		return "", fmt.Errorf("key not found: %s", key)
 	} else if err != nil {
-		c.logger.Error("Failed to get value", "key", key, "error", err)
+		c.logger.ErrorContext(ctx, "Failed to get value", "key", key, "error", err)
 		return "", fmt.Errorf("failed to get value: %w", err)
 	}
 	return val, nil
@@ -101,7 +134,7 @@ func (c *Client) Get(ctx context.Context, key string) (string, error) {
 func (c *Client) Set(ctx context.Context, key string, value interface{}, expiration time.Duration) error {
 	err := c.client.Set(ctx, key, value, expiration).Err()
 	if err != nil {
-		c.logger.Error("Failed to set value", "key", key, "error", err)
+		c.logger.ErrorContext(ctx, "Failed to set value", "key", key, "error", err)
 		return fmt.Errorf("failed to set value: %w", err)
 	}
 	return nil
@@ -111,7 +144,7 @@ func (c *Client) Set(ctx context.Context, key string, value interface{}, expirat
 func (c *Client) Delete(ctx context.Context, keys ...string) error {
 	err := c.client.Del(ctx, keys...).Err()
 	if err != nil {
-		c.logger.Error("Failed to delete keys", "keys", keys, "error", err)
+		c.logger.ErrorContext(ctx, "Failed to delete keys", "keys", keys, "error", err)
 		return fmt.Errorf("failed to delete keys: %w", err)
 	}
 	return nil
@@ -121,7 +154,7 @@ func (c *Client) Delete(ctx context.Context, keys ...string) error {
 func (c *Client) Exists(ctx context.Context, key string) (bool, error) {
 	val, err := c.client.Exists(ctx, key).Result()
 	if err != nil {
-		c.logger.Error("Failed to check key existence", "key", key, "error", err)
+		c.logger.ErrorContext(ctx, "Failed to check key existence", "key", key, "error", err)
 		return false, fmt.Errorf("failed to check key existence: %w", err)
 	}
 	return val > 0, nil
@@ -131,7 +164,7 @@ func (c *Client) Exists(ctx context.Context, key string) (bool, error) {
 func (c *Client) SetNX(ctx context.Context, key string, value interface{}, expiration time.Duration) (bool, error) {
 	val, err := c.client.SetNX(ctx, key, value, expiration).Result()
 	if err != nil {
-		c.logger.Error("Failed to set value with SetNX", "key", key, "error", err)
+		c.logger.ErrorContext(ctx, "Failed to set value with SetNX", "key", key, "error", err)
 		return false, fmt.Errorf("failed to set value with SetNX: %w", err)
 	}
 	return val, nil
@@ -141,7 +174,7 @@ func (c *Client) SetNX(ctx context.Context, key string, value interface{}, expir
 func (c *Client) Expire(ctx context.Context, key string, expiration time.Duration) error {
 	err := c.client.Expire(ctx, key, expiration).Err()
 	if err != nil {
-		c.logger.Error("Failed to set expiration", "key", key, "error", err)
+		c.logger.ErrorContext(ctx, "Failed to set expiration", "key", key, "error", err)
 		return fmt.Errorf("failed to set expiration: %w", err)
 	}
 	return nil
@@ -151,7 +184,7 @@ func (c *Client) Expire(ctx context.Context, key string, expiration time.Duratio
 func (c *Client) HSet(ctx context.Context, key string, field string, value interface{}) error {
 	err := c.client.HSet(ctx, key, field, value).Err()
 	if err != nil {
-		c.logger.Error("Failed to set hash field", "key", key, "field", field, "error", err)
+		c.logger.ErrorContext(ctx, "Failed to set hash field", "key", key, "field", field, "error", err)
 		return fmt.Errorf("failed to set hash field: %w", err)
 	}
 	return nil
@@ -163,7 +196,7 @@ func (c *Client) HGet(ctx context.Context, key string, field string) (string, er
 	if err == redis.Nil {
 		return "", fmt.Errorf("field not found: %s", field)
 	} else if err != nil {
-		c.logger.Error("Failed to get hash field", "key", key, "field", field, "error", err)
+		c.logger.ErrorContext(ctx, "Failed to get hash field", "key", key, "field", field, "error", err)
 		return "", fmt.Errorf("failed to get hash field: %w", err)
 	}
 	return val, nil
@@ -173,7 +206,7 @@ func (c *Client) HGet(ctx context.Context, key string, field string) (string, er
 func (c *Client) HGetAll(ctx context.Context, key string) (map[string]string, error) {
 	val, err := c.client.HGetAll(ctx, key).Result()
 	if err != nil {
-		c.logger.Error("Failed to get all hash fields", "key", key, "error", err)
+		c.logger.ErrorContext(ctx, "Failed to get all hash fields", "key", key, "error", err)
 		return nil, fmt.Errorf("failed to get all hash fields: %w", err)
 	}
 	return val, nil
