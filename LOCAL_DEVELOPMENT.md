@@ -104,9 +104,12 @@ Before starting the `serve` process, you **must** run the following setup CLI se
 
 1. **Apply Database Migrations (`migrate`):**
    ```bash
-   ./bin/app migrate --dsn "postgresql://authorization-service:password@localhost:5433/authorization-service?sslmode=disable" up
+   ./bin/app migrate --dsn "postgresql://authorization-service:***@localhost:5433/authorization-service?sslmode=disable" up
+   # Or omit --dsn to fall back to POSTGRES_* / --db-* configuration:
+   ./bin/app migrate up
    ```
-   Applies schema migrations to set up PostgreSQL database tables and the work queue.
+   Applies schema migrations to set up PostgreSQL database tables and the work queue. Explicit empty or invalid `--dsn` values fail without falling back.
+   *(PostgreSQL connection timeouts via `POSTGRES_CONNECT_TIMEOUT`, default `10s`, bound both connection establishment and the initial ping. All supervised shutdowns share one total `SERVER_SHUTDOWN_TIMEOUT` budget, default `15s`, while health (`:8070/healthz`) and metrics (`:9100/metrics`) ports remain separate. Rollback requires no schema change.)*
 
 2. **Register OpenFGA Authorization Model (`authz write-model`):**
    ```bash

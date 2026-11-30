@@ -9,6 +9,10 @@ package rules
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/openfga/go-sdk/client"
@@ -242,7 +246,8 @@ func TestResourceMapper_Map(t *testing.T) {
 			setupMocks: func() {
 				mockRepo.EXPECT().FindCandidates(ctx, method, path).Return(candidates, nil)
 				mockMatcher.EXPECT().Match(candidates, path).Return(matchedRule, nil)
-				mockResolver.EXPECT().Resolve(userID, matchedRule, gomock.Any()).Return(resolvedTuples, nil)
+				mockMatcher.EXPECT().ExtractMatches(matchedRule.PathRegex, path).Return(rules.RegexMatches{"groupId": "group456"}, nil)
+				mockResolver.EXPECT().Resolve(userID, matchedRule, rules.RegexMatches{"groupId": "group456"}).Return(resolvedTuples, nil)
 			},
 			expected: []client.ClientBatchCheckItem{
 				{User: "user:user123", Relation: "view", Object: "group:group456", CorrelationId: "0"},
@@ -283,6 +288,7 @@ func TestResourceMapper_Map(t *testing.T) {
 			setupMocks: func() {
 				mockRepo.EXPECT().FindCandidates(ctx, method, path).Return(candidates, nil)
 				mockMatcher.EXPECT().Match(candidates, path).Return(matchedRule, nil)
+				mockMatcher.EXPECT().ExtractMatches(matchedRule.PathRegex, path).Return(nil, nil)
 				mockResolver.EXPECT().Resolve(userID, matchedRule, gomock.Any()).Return(nil, errors.New("resolve error"))
 			},
 			expectedError: "failed to resolve tuples: resolve error",
@@ -293,6 +299,7 @@ func TestResourceMapper_Map(t *testing.T) {
 				mockRepo.EXPECT().FindCandidates(ctx, method, path).Return(candidates, nil)
 				matchedRule.PathRegex = "[invalid"
 				mockMatcher.EXPECT().Match(candidates, path).Return(matchedRule, nil)
+				mockMatcher.EXPECT().ExtractMatches("[invalid", path).Return(nil, fmt.Errorf("invalid path regex %q: %w", "[invalid", errors.New("error parsing regexp: missing closing ]: `[invalid`")))
 			},
 			expectedError: `failed to extract regex match: invalid path regex "[invalid": error parsing regexp: missing closing ]: ` + "`" + `[invalid` + "`" + ``,
 		},
@@ -364,7 +371,8 @@ func TestExtractRegexMatches(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := extractRegexMatches(tc.pathRegex, tc.path)
+			matcher := NewRuleMatcher()
+			result, err := matcher.ExtractMatches(tc.pathRegex, tc.path)
 			if tc.expectedError != "" {
 				require.Error(t, err)
 				assert.Equal(t, tc.expectedError, err.Error())
@@ -375,3 +383,197 @@ func TestExtractRegexMatches(t *testing.T) {
 		})
 	}
 }
+
+func TestRuleMatcher_SharedCacheColdConcurrentMatchAndExtract(t *testing.T) {
+	matcher := NewRuleMatcher()
+
+	validPattern := `^/api/v1/teams/(?P<teamId>[^/]+)/members/(?P<memberId>[^/]+)$`
+	invalidPattern := `[unclosed`
+
+	var validCompiles atomic.Int32
+	var invalidCompiles atomic.Int32
+
+	matcher.cache.compile = func(pattern string) (*regexp.Regexp, error) {
+		switch pattern {
+		case validPattern:
+			validCompiles.Add(1)
+		case invalidPattern:
+			invalidCompiles.Add(1)
+		}
+		return regexp.Compile(pattern)
+	}
+
+	validCandidates := []*rules.RuleWithTuples{
+		{Id: "rule-valid", PathRegex: validPattern},
+	}
+	invalidCandidates := []*rules.RuleWithTuples{
+		{Id: "rule-invalid", PathRegex: invalidPattern},
+	}
+	path := "/api/v1/teams/team-42/members/user-99"
+
+	const workers = 32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers * 4)
+
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			matched, err := matcher.Match(validCandidates, path)
+			require.NoError(t, err)
+			require.Equal(t, validCandidates[0], matched)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			matches, err := matcher.ExtractMatches(validPattern, path)
+			require.NoError(t, err)
+			require.Equal(t, rules.RegexMatches{"teamId": "team-42", "memberId": "user-99"}, matches)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			matched, err := matcher.Match(invalidCandidates, path)
+			require.Error(t, err)
+			require.Nil(t, matched)
+			assert.Contains(t, err.Error(), `invalid path regex "[unclosed" for rule rule-invalid:`)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			matches, err := matcher.ExtractMatches(invalidPattern, path)
+			require.Error(t, err)
+			require.Nil(t, matches)
+			assert.Contains(t, err.Error(), `invalid path regex "[unclosed":`)
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), validCompiles.Load(), "valid pattern should be compiled exactly once across cold concurrent Match and ExtractMatches calls")
+	assert.Equal(t, int32(1), invalidCompiles.Load(), "invalid pattern should be compiled exactly once across cold concurrent Match and ExtractMatches calls")
+}
+
+func TestRuleMatcher_SeparateInstancesAreIsolated(t *testing.T) {
+	pattern := `^/groups/(?P<groupId>[^/]+)$`
+	candidates := []*rules.RuleWithTuples{{Id: "rule-1", PathRegex: pattern}}
+
+	matcherA := NewRuleMatcher()
+	matcherB := NewRuleMatcher()
+	require.NotSame(t, matcherA.cache, matcherB.cache)
+
+	var compilesA, compilesB atomic.Int32
+	matcherA.cache.compile = func(p string) (*regexp.Regexp, error) {
+		compilesA.Add(1)
+		return regexp.Compile(p)
+	}
+	matcherB.cache.compile = func(p string) (*regexp.Regexp, error) {
+		compilesB.Add(1)
+		return regexp.Compile(p)
+	}
+
+	_, err := matcherA.Match(candidates, "/groups/g1")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), compilesA.Load())
+	assert.Equal(t, int32(0), compilesB.Load())
+
+	_, err = matcherB.ExtractMatches(pattern, "/groups/g1")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), compilesA.Load())
+	assert.Equal(t, int32(1), compilesB.Load())
+}
+
+type staticCandidateRepo struct {
+	candidates []*rules.RuleWithTuples
+}
+
+func (r *staticCandidateRepo) FindCandidates(_ context.Context, _, _ string) ([]*rules.RuleWithTuples, error) {
+	return r.candidates, nil
+}
+
+func TestResourceMapper_Map_FullPipelineSharesMatcherCache(t *testing.T) {
+	candidates := []*rules.RuleWithTuples{
+		{
+			Id:        "rule-non-matching",
+			PathRegex: `^/api/v1/other/(?P<otherId>[^/]+)$`,
+			RuleTuples: []*rules.RuleTuple{
+				{Id: "t0", UserResourceType: "user", Permission: "view", ObjectResourceType: "other", ObjectResourceId: "{otherId}"},
+			},
+		},
+		{
+			Id:        "rule-matching",
+			PathRegex: `^/api/v1/groups/(?P<groupId>[^/]+)$`,
+			RuleTuples: []*rules.RuleTuple{
+				{Id: "t1", UserResourceType: "user", Permission: "view", ObjectResourceType: "group", ObjectResourceId: "{groupId}"},
+				{Id: "t2", UserResourceType: "user", Permission: "access", ObjectResourceType: "service", ObjectResourceId: "groups-service"},
+			},
+		},
+	}
+
+	repo := &staticCandidateRepo{candidates: candidates}
+	matcher := NewRuleMatcher()
+	var compileCount atomic.Int32
+	matcher.cache.compile = func(pattern string) (*regexp.Regexp, error) {
+		compileCount.Add(1)
+		return regexp.Compile(pattern)
+	}
+	resolver := NewTupleResolver()
+	mapper := NewResourceMapper(repo, matcher, resolver)
+
+	items, matchedRule, err := mapper.Map(context.Background(), "alice", "GET", "/api/v1/groups/eng")
+	require.NoError(t, err)
+	require.Equal(t, candidates[1], matchedRule)
+	require.Equal(t, []client.ClientBatchCheckItem{
+		{User: "user:alice", Relation: "view", Object: "group:eng", CorrelationId: "0"},
+		{User: "user:alice", Relation: "access", Object: "service:groups-service", CorrelationId: "1"},
+	}, items)
+	// First Map call compiles the 2 candidate patterns once each; ExtractMatches reuses the second pattern from matcher.cache.
+	assert.Equal(t, int32(2), compileCount.Load())
+
+	// Second Map call reuses both cached patterns with zero additional compilations.
+	items2, matchedRule2, err := mapper.Map(context.Background(), "bob", "GET", "/api/v1/groups/ops")
+	require.NoError(t, err)
+	require.Equal(t, candidates[1], matchedRule2)
+	require.Len(t, items2, 2)
+	assert.Equal(t, int32(2), compileCount.Load())
+}
+
+func BenchmarkResourceMapperMap(b *testing.B) {
+	candidates := []*rules.RuleWithTuples{
+		{
+			Id:        "rule1",
+			PathRegex: `^/api/v1/teams/(?P<teamId>[^/]+)/projects/(?P<projectId>[^/]+)$`,
+			RuleTuples: []*rules.RuleTuple{
+				{Id: "t1", UserResourceType: "user", Permission: "view", ObjectResourceType: "project", ObjectResourceId: "{projectId}"},
+			},
+		},
+		{
+			Id:        "rule2",
+			PathRegex: `^/api/v1/teams/(?P<teamId>[^/]+)/members/(?P<memberId>[^/]+)$`,
+			RuleTuples: []*rules.RuleTuple{
+				{Id: "t2", UserResourceType: "user", Permission: "view", ObjectResourceType: "team", ObjectResourceId: "{teamId}"},
+				{Id: "t3", UserResourceType: "user", Permission: "view", ObjectResourceType: "member", ObjectResourceId: "{memberId}"},
+			},
+		},
+	}
+
+	repo := &staticCandidateRepo{candidates: candidates}
+	matcher := NewRuleMatcher()
+	resolver := NewTupleResolver()
+	mapper := NewResourceMapper(repo, matcher, resolver)
+	ctx := context.Background()
+	path := "/api/v1/teams/team-123/members/member-456"
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		items, matched, err := mapper.Map(ctx, "user-1", "GET", path)
+		if err != nil || matched == nil || len(items) != 2 {
+			b.Fatalf("unexpected result: items=%v matched=%v err=%v", items, matched, err)
+		}
+	}
+}
+
+

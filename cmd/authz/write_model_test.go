@@ -77,3 +77,28 @@ func TestWriteAuthorizationModel_WithoutApiKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, receivedAuthHeader)
 }
+
+func TestWriteAuthorizationModel_FullConfigOnlyInitializesOpenFGAAndHonorsTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	cfg := &config.Config{
+		OpenFGA: &config.OpenFGAConfig{
+			Address:              server.URL,
+			StoreID:              "ignored-store",
+			AuthorizationModelID: "ignored-model",
+			Timeout:              60 * time.Millisecond,
+		},
+		Postgres: &config.PostgresConfig{Host: "127.0.0.1", Port: 1, User: "u", DBName: "d", SSLMode: "disable"},
+		STS:      &config.STSConfig{Address: "127.0.0.1:1", EagerConnectionCheck: true, Timeout: 5 * time.Second},
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	start := time.Now()
+	err := WriteAuthorizationModel(context.Background(), "01GP1254CHWJC1MNGVB0WDG1T0", cfg, logger)
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), time.Second)
+}

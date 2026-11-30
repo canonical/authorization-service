@@ -7,12 +7,15 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 	"github.com/spf13/cobra"
 
+	"github.com/canonical/authorization-service/config"
+	"github.com/canonical/authorization-service/internal/integration/postgres"
 	"github.com/canonical/authorization-service/migrations"
 )
 
@@ -58,6 +61,23 @@ func customValidArgs() func(cmd *cobra.Command, args []string) error {
 	}
 }
 
+func resolveMigrateDSN(cmd *cobra.Command) (string, error) {
+	if cmd.Flags().Changed("dsn") {
+		dsn, _ := cmd.Flags().GetString("dsn")
+		if strings.TrimSpace(dsn) == "" {
+			return "", fmt.Errorf("explicit --dsn cannot be empty")
+		}
+		return dsn, nil
+	}
+
+	cfg, err := config.LoadConfigFor(cmd, config.ComponentPostgres)
+	if err != nil {
+		return "", err
+	}
+	pgCfg := cfg.Postgres.ToClientConfig()
+	return pgCfg.DSN(), nil
+}
+
 func runMigrate() func(cmd *cobra.Command, args []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		command := "up"
@@ -70,38 +90,44 @@ func runMigrate() func(cmd *cobra.Command, args []string) error {
 			version, _ = strconv.Atoi(args[1])
 		}
 
-		dsn, _ := cmd.Flags().GetString("dsn")
-
-		if err := migrate(cmd.Context(), dsn, command, version); err != nil {
+		dsn, err := resolveMigrateDSN(cmd)
+		if err != nil {
 			return err
 		}
 
-		return nil
+		return migrate(commandContext(cmd), dsn, command, version)
 	}
 }
 
 func init() {
-	migrateCmd.Flags().String("dsn", "", "PostgreSQL DSN connection string")
-	_ = migrateCmd.MarkFlagRequired("dsn")
+	migrateCmd.Flags().String("dsn", "", "PostgreSQL DSN connection string (defaults to configured PostgreSQL settings when omitted)")
 }
 
 func migrate(ctx context.Context, dsn, command string, version int) error {
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return fmt.Errorf("failed to parse postgres config: %w", err)
+		return fmt.Errorf("failed to parse postgres config")
 	}
 
-	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	connectTimeout := postgres.EffectiveConnectTimeout(poolCfg.ConnConfig.ConnectTimeout)
+	poolCfg.ConnConfig.ConnectTimeout = connectTimeout
+
+	startupCtx, cancelStartup := context.WithTimeout(ctx, connectTimeout)
+	defer cancelStartup()
+
+	pool, err := pgxpool.NewWithConfig(startupCtx, poolCfg)
 	if err != nil {
 		return fmt.Errorf("failed to create pgx pool: %w", err)
 	}
 	defer pool.Close()
 
 	db := stdlib.OpenDBFromPool(pool)
-	defer db.Close()
+	defer func() {
+		_ = db.Close()
+	}()
 
-	if err := db.PingContext(ctx); err != nil {
-		return fmt.Errorf("DB connection failed, shutting down, err: %v", err)
+	if err := db.PingContext(startupCtx); err != nil {
+		return fmt.Errorf("DB connection failed, shutting down, err: %w", err)
 	}
 
 	goose.SetBaseFS(migrations.EmbedMigrations)

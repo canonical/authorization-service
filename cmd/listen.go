@@ -5,13 +5,7 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net"
-	"net/http"
-	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -40,6 +34,8 @@ Configuration is loaded from environment variables.`,
 }
 
 func runListen(cmd *cobra.Command, _ []string) error {
+	ctx := commandContext(cmd)
+
 	cfg, err := config.LoadConfigFor(cmd,
 		config.ComponentServer,
 		config.ComponentPostgres,
@@ -57,31 +53,40 @@ func runListen(cmd *cobra.Command, _ []string) error {
 	runGRPC := mode == config.ListenModeStandalone || mode == config.ListenModeHybrid
 
 	logger := cfg.Logging.SetupLogger(cfg.Telemetry.ServiceName, version.Version)
-	logger.Info("Starting permission-update listener", "version", version.Version, "mode", mode)
+	logger.InfoContext(ctx, "Starting permission-update listener", "version", version.Version, "mode", mode)
 
 	// Automatically ensure topics exist before starting Kafka listener unless --no-topics is set.
 	if runKafka && !noTopics {
-		if err := ensureTopics(cmd.Context(), cfg, logger); err != nil {
+		if err := ensureTopics(ctx, cfg, logger); err != nil {
 			return fmt.Errorf("ensuring topics failed: %w", err)
 		}
 	}
-	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(cmd.Context(), logger)
+
+	cleanups := &cleanupStack{}
+	defer func() {
+		_ = cleanups.runWithin(cfg.Server.GracefulShutdownTimeout)
+	}()
+
+	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(ctx, logger)
 	if err != nil {
 		return fmt.Errorf("telemetry setup failed: %w", err)
 	}
+	cleanups.push("telemetry", tracerShutdown)
 
-	integrations, err := config.InitializeIntegrations(cfg, logger, tracer)
+	integrations, err := config.InitializeIntegrations(ctx, cfg, logger, tracer)
 	if err != nil {
 		return fmt.Errorf("integration initialization failed: %w", err)
 	}
-	defer integrations.CleanupIntegrations(logger)
+	cleanups.push("integrations", func(cleanupCtx context.Context) error {
+		return integrations.CleanupIntegrations(cleanupCtx, logger)
+	})
 
 	if err := integrations.InitServiceRegistry(cfg); err != nil {
 		return fmt.Errorf("service registry initialization failed: %w", err)
 	}
 
 	if runKafka {
-		if err := integrations.InitKafkaConsumer(cfg, logger); err != nil {
+		if err := integrations.InitKafkaConsumer(ctx, cfg, logger); err != nil {
 			return fmt.Errorf("kafka consumer initialization failed: %w", err)
 		}
 	}
@@ -98,27 +103,38 @@ func runListen(cmd *cobra.Command, _ []string) error {
 		logger,
 	)
 
-	ctx, cancel := context.WithCancel(cmd.Context())
-	defer cancel()
+	healthServer := health.NewServer(cfg.Server.GetHTTPAddress())
+	components := []component{
+		httpServerComponent("health", healthServer, logger),
+	}
 
-	var (
-		listener   *listen.Listener
-		grpcServer *grpc.Server
-	)
-
-	numComponents := 1 // health server
 	if runKafka {
-		listener = listen.NewListener(
+		listener := listen.NewListener(
 			integrations.KafkaConsumer,
 			ingestor,
 			logger,
 		)
-		numComponents += 2 // listener + kafka stats poller
+		statsRecorder := metrics.NewKafkaStatsRecorder(reg)
+		components = append(components,
+			component{name: "listener", run: listener.Run},
+			component{
+				name: "kafka_stats",
+				run: func(runCtx context.Context) error {
+					return metrics.PollKafkaStats(runCtx, integrations.KafkaConsumer, statsRecorder, kafkaStatsPollInterval)
+				},
+			},
+		)
 	}
+
 	if runGRPC {
-		verifier := config.NewOIDCVerifier(ctx, cfg.ExtAuthzService.JwkSetURL)
+		verifierCtx, stopVerifier := context.WithCancel(ctx)
+		cleanups.push("oidc_verifier", func(context.Context) error {
+			stopVerifier()
+			return nil
+		})
+		verifier := config.NewOIDCVerifier(verifierCtx, integrations.JWKSetURL())
 		grpcIngestServer := listen.NewGRPCIngestionServer(verifier, ingestor, logger)
-		grpcServer, err = grpc.NewServer(
+		grpcServer, err := grpc.NewServer(
 			cfg.Server,
 			logger,
 			reg,
@@ -127,124 +143,24 @@ func runListen(cmd *cobra.Command, _ []string) error {
 		if err != nil {
 			return fmt.Errorf("gRPC server creation failed: %w", err)
 		}
-		numComponents++
+		components = append(components, grpcServerComponent("grpc", grpcServer))
 	}
 
-	healthServer := health.NewServer(cfg.Server.GetHTTPAddress())
-
-	runMetrics := cfg.Metrics.Enabled
-	var metricsServer *http.Server
-	if runMetrics {
-		metricsServer = metrics.NewServer(cfg.Metrics.GetAddress(cfg.Server.Host), cfg.Metrics.Path, reg)
-		numComponents++
+	if cfg.Metrics.Enabled {
+		metricsServer := metrics.NewServer(cfg.Metrics.GetAddress(cfg.Server.Host), cfg.Metrics.Path, reg)
+		components = append(components, httpServerComponent("metrics", metricsServer, logger))
 	}
 
-	type componentResult struct {
-		name string
-		err  error
+	err = lifecycle{
+		logger:          logger,
+		shutdownTimeout: cfg.Server.GracefulShutdownTimeout,
+		cleanups:        cleanups,
+	}.run(ctx, components...)
+	if err != nil {
+		return err
 	}
 
-	errChan := make(chan componentResult, numComponents)
-	if runKafka {
-		statsRecorder := metrics.NewKafkaStatsRecorder(reg)
-		go func() {
-			errChan <- componentResult{name: "listener", err: listener.Run(ctx)}
-		}()
-		go func() {
-			errChan <- componentResult{name: "kafka_stats", err: metrics.PollKafkaStats(ctx, integrations.KafkaConsumer, statsRecorder, kafkaStatsPollInterval)}
-		}()
-	}
-	if runGRPC {
-		go func() {
-			logger.Info("Starting gRPC ingestion server", "address", grpcServer.Addr())
-			err := grpcServer.Start()
-			if errors.Is(err, net.ErrClosed) {
-				err = nil
-			} else if err != nil {
-				logger.Error("gRPC ingestion server failed", "error", err)
-			}
-			errChan <- componentResult{name: "grpc", err: err}
-		}()
-	}
-	go func() {
-		logger.Info("Starting health server", "address", healthServer.Addr)
-		err := healthServer.ListenAndServe()
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		} else if err != nil {
-			logger.Error("Health server failed", "error", err)
-		}
-		errChan <- componentResult{name: "health", err: err}
-	}()
-	if runMetrics {
-		go func() {
-			logger.Info("Starting metrics server", "address", metricsServer.Addr)
-			err := metricsServer.ListenAndServe()
-			if errors.Is(err, http.ErrServerClosed) {
-				err = nil
-			} else if err != nil {
-				logger.Error("Metrics server failed", "error", err)
-			}
-			errChan <- componentResult{name: "metrics", err: err}
-		}()
-	}
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-
-	var firstErr error
-	remaining := numComponents
-
-	select {
-	case res := <-errChan:
-		remaining--
-		logger.Info("Component stopped", "component", res.name)
-		if res.err != nil {
-			firstErr = fmt.Errorf("%s component failed: %w", res.name, res.err)
-		}
-		cancel()
-	case sig := <-sigChan:
-		logger.Info("Received signal, shutting down", "signal", sig)
-		cancel()
-	}
-
-	if grpcServer != nil {
-		grpcServer.GracefulStop()
-	}
-
-	healthShutdownCtx, healthShutdownCancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
-	if err := healthServer.Shutdown(healthShutdownCtx); err != nil {
-		logger.Error("Error during health server shutdown", "error", err)
-	}
-	healthShutdownCancel()
-
-	if metricsServer != nil {
-		metricsShutdownCtx, metricsShutdownCancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
-		if err := metricsServer.Shutdown(metricsShutdownCtx); err != nil {
-			logger.Error("Error during metrics server shutdown", "error", err)
-		}
-		metricsShutdownCancel()
-	}
-
-	for i := 0; i < remaining; i++ {
-		res := <-errChan
-		logger.Info("Component stopped", "component", res.name)
-		if res.err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("%s component failed: %w", res.name, res.err)
-		}
-	}
-	if firstErr != nil {
-		return firstErr
-	}
-
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
-	defer shutdownCancel()
-
-	if err := tracerShutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("error shutting down tracer: %w", err)
-	}
-
-	logger.Info("Listener stopped")
+	logger.InfoContext(ctx, "Listener stopped")
 	return nil
 }
 

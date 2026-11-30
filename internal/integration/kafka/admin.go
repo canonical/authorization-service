@@ -7,9 +7,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	kafka "github.com/segmentio/kafka-go"
 )
+
+const defaultAdminTimeout = 10 * time.Second
 
 // TopicSpec describes a topic to create.
 type TopicSpec struct {
@@ -26,26 +29,50 @@ func EnsureTopics(ctx context.Context, brokers []string, specs []TopicSpec, logg
 		return fmt.Errorf("kafka brokers must not be empty")
 	}
 	if len(specs) == 0 {
-		logger.Info("No Kafka topics to ensure")
+		logger.InfoContext(ctx, "No Kafka topics to ensure")
 		return nil
 	}
 
-	conn, err := kafka.DialContext(ctx, "tcp", brokers[0])
+	dialCtx, cancelDial := context.WithTimeout(ctx, defaultAdminTimeout)
+	defer cancelDial()
+
+	conn, err := kafka.DialContext(dialCtx, "tcp", brokers[0])
 	if err != nil {
 		return fmt.Errorf("dialing kafka: %w", err)
 	}
-	defer conn.Close()
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			logger.WarnContext(ctx, "Failed to close Kafka connection", "error", closeErr)
+		}
+	}()
+	if deadline, ok := dialCtx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return fmt.Errorf("setting kafka connection deadline: %w", err)
+		}
+	}
 
 	controller, err := conn.Controller()
 	if err != nil {
 		return fmt.Errorf("getting kafka controller: %w", err)
 	}
 
-	controllerConn, err := kafka.DialContext(ctx, "tcp", fmt.Sprintf("%s:%d", controller.Host, controller.Port))
+	controllerDialCtx, cancelControllerDial := context.WithTimeout(ctx, defaultAdminTimeout)
+	defer cancelControllerDial()
+
+	controllerConn, err := kafka.DialContext(controllerDialCtx, "tcp", fmt.Sprintf("%s:%d", controller.Host, controller.Port))
 	if err != nil {
 		return fmt.Errorf("dialing kafka controller: %w", err)
 	}
-	defer controllerConn.Close()
+	defer func() {
+		if closeErr := controllerConn.Close(); closeErr != nil {
+			logger.WarnContext(ctx, "Failed to close Kafka controller connection", "error", closeErr)
+		}
+	}()
+	if deadline, ok := controllerDialCtx.Deadline(); ok {
+		if err := controllerConn.SetDeadline(deadline); err != nil {
+			return fmt.Errorf("setting kafka controller connection deadline: %w", err)
+		}
+	}
 
 	topicConfigs := make([]kafka.TopicConfig, 0, len(specs))
 	names := make([]string, 0, len(specs))
@@ -70,6 +97,6 @@ func EnsureTopics(ctx context.Context, brokers []string, specs []TopicSpec, logg
 		return fmt.Errorf("creating kafka topics: %w", err)
 	}
 
-	logger.Info("Ensured Kafka topics", "topics", names)
+	logger.InfoContext(ctx, "Ensured Kafka topics", "topics", names)
 	return nil
 }

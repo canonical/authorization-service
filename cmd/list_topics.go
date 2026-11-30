@@ -22,7 +22,7 @@ discovered or configured according to the FEDERATED_SERVICES_STRATEGY.`,
 
 func runListTopics(cmd *cobra.Command, _ []string) error {
 	cfg, err := config.LoadConfigFor(cmd,
-		config.ComponentListener,
+		config.ComponentServiceRegistry,
 	)
 	if err != nil {
 		return err
@@ -35,7 +35,9 @@ func runListTopics(cmd *cobra.Command, _ []string) error {
 
 	out := cmd.OutOrStdout()
 	for _, topic := range registry.Topics() {
-		fmt.Fprintln(out, topic)
+		if _, err := fmt.Fprintln(out, topic); err != nil {
+			return fmt.Errorf("failed to write topic name: %w", err)
+		}
 	}
 
 	return nil

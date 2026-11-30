@@ -5,6 +5,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -56,13 +57,40 @@ type Integrations struct {
 	stsConn ClosableClientConnInterface
 }
 
-func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Tracer) (*Integrations, error) {
+// JWKSetURL returns the derived JWKS endpoint URL when external authorization
+// or standalone/hybrid listener ingestion is active.
+func (i *Integrations) JWKSetURL() string {
+	return i.jwkSetUrl
+}
+
+func needsJWKSetURL(cfg *Config) bool {
+	if cfg.ExtAuthzService == nil {
+		return false
+	}
+	if cfg.HasComponent(ComponentExtAuthz) {
+		return true
+	}
+	if cfg.HasComponent(ComponentListener) && cfg.Listener != nil {
+		mode := cfg.Listener.GetMode()
+		return mode == ListenModeStandalone || mode == ListenModeHybrid
+	}
+	return false
+}
+
+func InitializeIntegrations(ctx context.Context, cfg *Config, logger *slog.Logger, tracer trace.Tracer) (*Integrations, error) {
 	var err error
 	integrations := &Integrations{
 		MultitenancyEnabled: cfg.MultitenancyEnabled,
 	}
 
-	if cfg.ExtAuthzService != nil && (cfg.HasComponent(ComponentExtAuthz) || cfg.HasComponent(ComponentListener)) {
+	cleanupOnError := func(cause error) (*Integrations, error) {
+		if cleanupErr := integrations.CleanupIntegrations(ctx, logger); cleanupErr != nil {
+			return nil, errors.Join(cause, cleanupErr)
+		}
+		return nil, cause
+	}
+
+	if needsJWKSetURL(cfg) {
 		integrations.jwkSetUrl = cfg.ExtAuthzService.JwkSetURL
 	}
 
@@ -77,7 +105,7 @@ func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Trace
 				},
 			})
 			if err != nil {
-				return nil, fmt.Errorf("error loading OpenFGA auth credentials: %v", err)
+				return cleanupOnError(fmt.Errorf("error loading OpenFGA auth credentials: %w", err))
 			}
 		}
 
@@ -90,12 +118,16 @@ func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Trace
 			},
 		)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create OpenFGA SDK client: %w", err)
+			return cleanupOnError(fmt.Errorf("failed to create OpenFGA SDK client: %w", err))
+		}
+
+		if cfg.OpenFGA.Timeout > 0 && openfgaClient.GetConfig().HTTPClient != nil {
+			openfgaClient.GetConfig().HTTPClient.Timeout = cfg.OpenFGA.Timeout
 		}
 
 		if cfg.OpenFGA.StoreID != "" {
 			if err := openfgaClient.SetStoreId(cfg.OpenFGA.StoreID); err != nil {
-				return nil, fmt.Errorf("failed to set OpenFGA store ID: %w", err)
+				return cleanupOnError(fmt.Errorf("failed to set OpenFGA store ID: %w", err))
 			}
 		}
 
@@ -105,59 +137,33 @@ func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Trace
 	// Initialize Valkey
 	if cfg.HasComponent(ComponentValkey) {
 		if cfg.Valkey != nil && cfg.Valkey.Enabled {
-			integrations.Valkey, err = valkey.NewClient(
-				valkey.Config{
-					Address:  cfg.Valkey.Address,
-					Username: cfg.Valkey.Username,
-					Password: cfg.Valkey.Password,
-					DB:       cfg.Valkey.DB,
-					PoolSize: cfg.Valkey.PoolSize,
-					Timeout:  cfg.Valkey.Timeout,
-					UseTLS:   cfg.Valkey.UseTLS,
-				},
-				logger,
-			)
-
+			valkeyClient, err := valkey.NewClient(ctx, cfg.Valkey.ToClientConfig(), logger)
 			if err != nil {
-				return nil, fmt.Errorf("failed to create Valkey client: %w", err)
+				return cleanupOnError(fmt.Errorf("failed to create Valkey client: %w", err))
 			}
+			integrations.Valkey = valkeyClient
 		} else {
-			logger.Info("Valkey disabled, using no-op client")
+			logger.InfoContext(ctx, "Valkey disabled, using no-op client")
 			integrations.Valkey = valkey.NewNoopClient(logger)
 		}
 	}
 
 	// Initialize Postgres
 	if cfg.Postgres != nil && cfg.HasComponent(ComponentPostgres) {
-		integrations.Postgres, err = postgres.NewClient(
-			postgres.Config{
-				Host:            cfg.Postgres.Host,
-				Port:            cfg.Postgres.Port,
-				User:            cfg.Postgres.User,
-				Password:        cfg.Postgres.Password,
-				DBName:          cfg.Postgres.DBName,
-				SSLMode:         cfg.Postgres.SSLMode,
-				MaxOpenConns:    cfg.Postgres.MaxOpenConns,
-				MaxIdleConns:    cfg.Postgres.MaxIdleConns,
-				ConnMaxLifetime: cfg.Postgres.ConnMaxLifetime,
-				ConnMaxIdleTime: cfg.Postgres.ConnMaxIdleTime,
-				ConnectTimeout:  cfg.Postgres.ConnectTimeout,
-			},
-			logger,
-			tracer,
-		)
-
+		pgClient, err := postgres.NewClient(ctx, cfg.Postgres.ToClientConfig(), logger, tracer)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create Postgres client: %w", err)
+			return cleanupOnError(fmt.Errorf("failed to create Postgres client: %w", err))
 		}
+		integrations.Postgres = pgClient
 	}
 
 	// Initialize STS
 	if cfg.STS != nil && cfg.HasComponent(ComponentSTS) {
-		integrations.stsConn, err = cfg.STS.CreateSTSConnection()
+		stsConn, err := sts.NewConnection(ctx, cfg.STS.ToClientConfig())
 		if err != nil {
-			return nil, fmt.Errorf("failed to create STS connection: %w", err)
+			return cleanupOnError(fmt.Errorf("failed to create STS connection: %w", err))
 		}
+		integrations.stsConn = stsConn
 
 		integrations.STS = sts.NewSTSClientWrapper(
 			stsv1.NewSecurityTokenServiceClient(integrations.stsConn),
@@ -227,12 +233,19 @@ func NewOIDCVerifier(ctx context.Context, jwkSetURL string) authz.OidcVerifier {
 // InitKafkaConsumer initializes the Kafka consumer and service registry for the listener component.
 // It is kept separate from InitializeIntegrations so that non-listening components (worker, serve, reaper)
 // do not join the consumer group and partition-starve active listeners.
-func (i *Integrations) InitKafkaConsumer(cfg *Config, logger *slog.Logger) error {
+func (i *Integrations) InitKafkaConsumer(ctx context.Context, cfg *Config, logger *slog.Logger) error {
+	if i.KafkaConsumer != nil {
+		if err := i.KafkaConsumer.Close(); err != nil {
+			return fmt.Errorf("failed to close previous Kafka consumer: %w", err)
+		}
+		i.KafkaConsumer = nil
+	}
+
 	mode := ListenModePlatform
 	if cfg != nil && cfg.Listener != nil {
 		mode = cfg.Listener.GetMode()
 	}
-	kafkaActive := cfg != nil && cfg.Kafka != nil && (mode == ListenModePlatform || mode == ListenModeHybrid)
+	kafkaActive := cfg != nil && cfg.HasComponent(ComponentListener) && cfg.Kafka != nil && (mode == ListenModePlatform || mode == ListenModeHybrid)
 	if kafkaActive && len(cfg.Kafka.Brokers) > 0 && cfg.Kafka.ConsumerGroup != "" {
 		if i.ServiceRegistry == nil {
 			if err := i.InitServiceRegistry(cfg); err != nil {
@@ -253,7 +266,7 @@ func (i *Integrations) InitKafkaConsumer(cfg *Config, logger *slog.Logger) error
 		}
 		i.KafkaConsumer = kafkaClient
 	} else {
-		logger.Info("Kafka disabled, using no-op client")
+		logger.InfoContext(ctx, "Kafka disabled, using no-op client")
 		i.KafkaConsumer = kafkaintegration.NewNoopClient(logger)
 		if i.ServiceRegistry == nil {
 			emptyRegistry, _ := listen.NewServiceRegistry(nil)
@@ -263,7 +276,6 @@ func (i *Integrations) InitKafkaConsumer(cfg *Config, logger *slog.Logger) error
 
 	return nil
 }
-
 
 // InitializeServices builds the business-logic services. reg registers the
 // recorders backing each service's Metrics seam; pass a fresh
@@ -284,17 +296,21 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 	}
 }
 
-func (i *Integrations) CleanupIntegrations(logger *slog.Logger) {
+// CleanupIntegrations closes all initialized clients and returns any joined errors.
+func (i *Integrations) CleanupIntegrations(ctx context.Context, logger *slog.Logger) error {
+	var errs []error
 
 	if i.KafkaConsumer != nil {
 		if err := i.KafkaConsumer.Close(); err != nil {
-			logger.Error("Failed to close Kafka consumer", "error", err)
+			logger.ErrorContext(ctx, "Failed to close Kafka consumer", "error", err)
+			errs = append(errs, fmt.Errorf("kafka consumer close: %w", err))
 		}
 	}
 
 	if i.Valkey != nil {
 		if err := i.Valkey.Close(); err != nil {
-			logger.Error("Failed to close Valkey client", "error", err)
+			logger.ErrorContext(ctx, "Failed to close Valkey client", "error", err)
+			errs = append(errs, fmt.Errorf("valkey close: %w", err))
 		}
 	}
 
@@ -304,7 +320,10 @@ func (i *Integrations) CleanupIntegrations(logger *slog.Logger) {
 
 	if i.stsConn != nil {
 		if err := i.stsConn.Close(); err != nil {
-			logger.Error("Failed to close STS connection", "error", err)
+			logger.ErrorContext(ctx, "Failed to close STS connection", "error", err)
+			errs = append(errs, fmt.Errorf("sts connection close: %w", err))
 		}
 	}
+
+	return errors.Join(errs...)
 }

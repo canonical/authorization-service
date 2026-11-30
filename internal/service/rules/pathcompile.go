@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/canonical/authorization-service/internal/model/rules"
 )
 
 type CompiledPath struct {
@@ -25,7 +27,7 @@ func CompileMatch(match string) (CompiledPath, error) {
 	}
 
 	// Calculate segment count
-	segmentCount := len(strings.FieldsFunc(match, func(r rune) bool { return r == '/' }))
+	segmentCount := rules.CountSegments(match)
 
 	// Calculate static prefix ending right before the first dynamic construct ({placeholder} or **)
 	staticPrefix := getStaticPrefix(match)

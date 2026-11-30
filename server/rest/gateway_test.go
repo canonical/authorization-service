@@ -130,3 +130,35 @@ func TestLoggingMiddleware_DefaultsStatusOKWhenNotWritten(t *testing.T) {
 	entry := decodeLogLine(t, buf.Bytes())
 	assert.Equal(t, float64(http.StatusOK), entry["status"])
 }
+
+func TestGateway_Shutdown_UsesContextLogging(t *testing.T) {
+	logger, buf := testutil.CapturingLogger(t)
+	gw, err := NewGateway(stubServerConfig{addr: "127.0.0.1:0"}, metrics.NewRegistry(), logger)
+	require.NoError(t, err)
+
+	ctx := logging.ContextWithRequestID(httptest.NewRequest(http.MethodGet, "/", nil).Context(), "req-shutdown-ctx-1")
+	require.NoError(t, gw.Shutdown(ctx))
+
+	entry := decodeLogLine(t, buf.Bytes())
+	assert.Equal(t, "Shutting down REST gateway", entry["msg"])
+	assert.Equal(t, "req-shutdown-ctx-1", entry["request_id"])
+}
+
+func TestGateway_TraceAndRequestCorrelation_NoDuplicateRequestID(t *testing.T) {
+	logger, buf := testutil.CapturingLogger(t)
+	gw, err := NewGateway(stubServerConfig{addr: "127.0.0.1:0"}, metrics.NewRegistry(), logger)
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Header.Set(requestIDHeader, "req-gateway-corr-1")
+	rec := httptest.NewRecorder()
+
+	gw.server.Handler.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "req-gateway-corr-1", rec.Header().Get(requestIDHeader))
+
+	entry := decodeLogLine(t, buf.Bytes())
+	assert.Equal(t, "HTTP request", entry["msg"])
+	assert.Equal(t, "req-gateway-corr-1", entry["request_id"])
+}

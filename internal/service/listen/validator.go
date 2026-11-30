@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	"github.com/canonical/authorization-service/internal/model/permissions"
 )
 
 // Validator validates a decoded PermissionUpdateEnvelope against the ingestion
@@ -69,8 +70,8 @@ func validateOperation(op *messagesv1.PermissionOperation) error {
 
 // validateSubjectTypeID checks a value has the "type:id" or "type:id#relation" shape with non-empty parts.
 func validateSubjectTypeID(v string) error {
-	base, rel, hasRel := strings.Cut(v, "#")
-	if hasRel && rel == "" {
+	base, rel := permissions.ParseSubject(v)
+	if rel != nil && *rel == "" {
 		return fmt.Errorf("%q has an empty userset relation", v)
 	}
 	typ, id, ok := strings.Cut(base, ":")

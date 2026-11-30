@@ -25,48 +25,60 @@ This command is suitable for manual execution or external scheduling (e.g. cron)
 }
 
 func runReaperCmd(cmd *cobra.Command, _ []string) error {
+	ctx := commandContext(cmd)
+
 	cfg, err := config.LoadConfigFor(cmd,
 		config.ComponentPostgres,
 		config.ComponentWorker,
 		config.ComponentLogging,
 		config.ComponentTelemetry,
+		config.ComponentShutdown,
 	)
 	if err != nil {
 		return err
 	}
 
 	logger := cfg.Logging.SetupLogger(cfg.Telemetry.ServiceName, version.Version)
-	logger.Info("Starting one-off stale-row reaper run")
+	logger.InfoContext(ctx, "Starting one-off stale-row reaper run")
 
-	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(cmd.Context(), logger)
+	cleanups := &cleanupStack{}
+	defer func() {
+		_ = cleanups.runWithin(cfg.Server.GracefulShutdownTimeout)
+	}()
+
+	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(ctx, logger)
 	if err != nil {
 		return fmt.Errorf("telemetry setup failed: %w", err)
 	}
+	cleanups.push("telemetry", tracerShutdown)
 
-	integrations, err := config.InitializeIntegrations(cfg, logger, tracer)
+	integrations, err := config.InitializeIntegrations(ctx, cfg, logger, tracer)
 	if err != nil {
 		return fmt.Errorf("integration initialization failed: %w", err)
 	}
-	defer integrations.CleanupIntegrations(logger)
+	cleanups.push("integrations", func(cleanupCtx context.Context) error {
+		return integrations.CleanupIntegrations(cleanupCtx, logger)
+	})
 
 	// This is a one-off batch job, not continuously scraped, so no metrics recorder is wired.
 	workRepo := repository.NewPostgresPermissionWorkRepository(integrations.Postgres, nil)
 
-	logger.Info("Reclaiming stale rows...", "stale_timeout", cfg.Worker.StaleTimeout.String())
-	count, err := workRepo.ReclaimStale(cmd.Context(), cfg.Worker.StaleTimeout)
-	if err != nil {
-		logger.Error("Failed to reclaim stale rows", "error", err)
-		return err
-	}
+	return lifecycle{
+		logger:          logger,
+		shutdownTimeout: cfg.Server.GracefulShutdownTimeout,
+		cleanups:        cleanups,
+	}.run(ctx, component{
+		name: "reaper",
+		run: func(runCtx context.Context) error {
+			logger.InfoContext(runCtx, "Reclaiming stale rows...", "stale_timeout", cfg.Worker.StaleTimeout.String())
+			count, err := workRepo.ReclaimStale(runCtx, cfg.Worker.StaleTimeout)
+			if err != nil {
+				logger.ErrorContext(runCtx, "Failed to reclaim stale rows", "error", err)
+				return err
+			}
 
-	logger.Info("One-off stale-row reaper completed successfully", "reclaimed_count", count)
-
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
-	defer shutdownCancel()
-
-	if err := tracerShutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("error shutting down tracer: %w", err)
-	}
-
-	return nil
+			logger.InfoContext(runCtx, "One-off stale-row reaper completed successfully", "reclaimed_count", count)
+			return nil
+		},
+	})
 }

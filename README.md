@@ -133,9 +133,11 @@ Starts both the gRPC server (default port `9091`) and the REST gateway (default 
 
 ### `migrate` - Run Database Migrations
 ```bash
-./bin/app migrate --dsn "postgres://authz:authz-password@localhost:5432/authorization-service?sslmode=disable" up
+./bin/app migrate --dsn "postgres://authz:***@localhost:5432/authorization-service?sslmode=disable" up
+# Or omit --dsn to use the configured PostgreSQL settings (flags, env, or config file):
+./bin/app migrate up
 ```
-Runs schema migrations against the PostgreSQL database. Supports `up`, `down [version]`, and `status` actions.
+Runs schema migrations against the PostgreSQL database. Supports `up`, `down [version]`, and `status` actions. When `--dsn` is omitted, `migrate` falls back to the configured PostgreSQL settings (`POSTGRES_*` / `--db-*`). Passing an explicitly empty or invalid `--dsn` fails without fallback.
 
 ### `listen` - Start Kafka Listener
 ```bash
@@ -158,7 +160,7 @@ Starts the background worker that polls the PostgreSQL work queue and applies th
 ```bash
 ./bin/app reaper
 ```
-Scans the work queue for processing jobs that have timed out and returns them to the queue to be retried.
+Scans the work queue for processing jobs that have timed out and returns them to the queue to be retried. One-off commands (`reaper`, `seed`, `migrate`, `topics`, `authz`) do not start health or metrics HTTP servers.
 
 ### `topics` - Kafka Topics Management
 Provides subcommands for managing and inspecting Kafka permission-update topics:
@@ -167,7 +169,7 @@ Provides subcommands for managing and inspecting Kafka permission-update topics:
   ```bash
   ./bin/app topics ensure
   ```
-  Creates the `permissions.<slug>` Kafka topic for every federated service in the registry. Existing topics are left untouched, making this command safe to run repeatedly.
+  Creates the `permissions.<slug>` Kafka topic for every federated service in the registry. Existing topics are left untouched, making this command safe to run repeatedly. Requires only Kafka broker/topic and registry configuration (no consumer group or JWKS URL).
 
   *Note: The `listen` command automatically executes topic creation on startup unless `--no-topics` is specified.*
 
@@ -175,7 +177,7 @@ Provides subcommands for managing and inspecting Kafka permission-update topics:
   ```bash
   ./bin/app topics list
   ```
-  Prints the resolved `permissions.<slug>` Kafka topic names derived from the federated service registry (according to the `FEDERATED_SERVICES_STRATEGY`) to standard output.
+  Prints the resolved `permissions.<slug>` Kafka topic names derived from the federated service registry (according to the `FEDERATED_SERVICES_STRATEGY`) to standard output without requiring Kafka or JWKS configuration.
 
 ### `seed` - Seeding & Validation of Route Rules
 Handles loading, verifying, and seeding versioned `rules.yaml` routing rules:
@@ -204,9 +206,10 @@ Seeds embedded rules into the PostgreSQL database. Compares and replaces revisio
 Provides utilities for checking permissions and writing models to OpenFGA directly:
 
 - **`check` Subcommand**:
-  Simulates an Envoy External Authorization `Check` request using a session cookie to test STS integration:
+  Simulates an Envoy External Authorization `Check` request using a session cookie (`--cookie`), a raw Bearer token (`--token`), or both (to exercise the conflicting-credentials HTTP 400 denial) to test STS integration. Credential-bearing headers are redacted in diagnostic logs and output:
   ```bash
-  ./bin/app authz check --cookie "session=abc123xyz" --path "/api/resource" --method "GET"
+  ./bin/app authz check --cookie "session_id=abc123xyz" --path "/api/resource" --method "GET"
+  ./bin/app authz check --token "eyJhbGciOi..." --path "/api/resource" --method "GET"
   ```
 
 - **`write-model` Subcommand**:

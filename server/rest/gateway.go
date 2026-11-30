@@ -82,7 +82,11 @@ func (g *Gateway) Start(grpcAddress string) error {
 	if err != nil {
 		return fmt.Errorf("failed to connect to gRPC server: %w", err)
 	}
-	defer conn.Close()
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			g.logger.Warn("Failed to close gRPC client connection", "error", closeErr)
+		}
+	}()
 
 	// TODO: Register gRPC gateway handlers when proto is generated
 	// err = authzv1.RegisterPermissionsServiceHandler(context.Background(), g.mux, conn)
@@ -96,7 +100,7 @@ func (g *Gateway) Start(grpcAddress string) error {
 
 // Shutdown gracefully shuts down the gateway
 func (g *Gateway) Shutdown(ctx context.Context) error {
-	g.logger.Info("Shutting down REST gateway")
+	g.logger.InfoContext(ctx, "Shutting down REST gateway")
 	return g.server.Shutdown(ctx)
 }
 

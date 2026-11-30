@@ -4,6 +4,7 @@
 package authz
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,10 +12,9 @@ import (
 	"path/filepath"
 
 	openfga "github.com/openfga/go-sdk"
-	"github.com/openfga/go-sdk/client"
-	"github.com/openfga/go-sdk/credentials"
 	"github.com/openfga/language/pkg/go/transformer"
 	"github.com/spf13/cobra"
+	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/canonical/authorization-service/authz/model"
@@ -35,6 +35,7 @@ and uploads it to the specified OpenFGA store.`,
 
 // writeModel is the handler for the write-model command
 func writeModel(cmd *cobra.Command, args []string) error {
+	ctx := cmp.Or(cmd.Context(), context.Background())
 	storeID := args[0]
 
 	cfg, err := config.LoadConfigFor(cmd,
@@ -46,11 +47,10 @@ func writeModel(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Setup logger
 	logger := cfg.Logging.SetupLogger(cfg.Telemetry.ServiceName, version.Version)
 
-	if err := WriteAuthorizationModel(cmd.Context(), storeID, cfg, logger); err != nil {
-		logger.Error("Failed to write authorization model", "error", err)
+	if err := WriteAuthorizationModel(ctx, storeID, cfg, logger); err != nil {
+		logger.ErrorContext(ctx, "Failed to write authorization model", "error", err)
 		return err
 	}
 
@@ -112,16 +112,20 @@ func compileModularModel() (*openfga.WriteAuthorizationModelRequest, error) {
 	return &request, nil
 }
 
-// WriteAuthorizationModel writes the authorization model to OpenFGA
+// WriteAuthorizationModel writes the authorization model to OpenFGA.
 func WriteAuthorizationModel(ctx context.Context, storeID string, cfg *config.Config, logger *slog.Logger) error {
-
 	if storeID == "" {
 		return fmt.Errorf("store-id is required")
 	}
+	if cfg == nil || cfg.OpenFGA == nil {
+		return fmt.Errorf("openfga configuration is missing")
+	}
 
-	logger.Info("Writing authorization model to OpenFGA",
+	scopedCfg := cfg.ScopeForModelWriter(storeID)
+
+	logger.InfoContext(ctx, "Writing authorization model to OpenFGA",
 		"store_id", storeID,
-		"address", cfg.OpenFGA.Address,
+		"address", scopedCfg.OpenFGA.Address,
 	)
 
 	// Compile the modular model from the embedded FS
@@ -130,42 +134,21 @@ func WriteAuthorizationModel(ctx context.Context, storeID string, cfg *config.Co
 		return fmt.Errorf("failed to compile modular authorization model: %w", err)
 	}
 
-	var creds *credentials.Credentials
-	if cfg.OpenFGA.ApiKey != "" {
-		creds, err = credentials.NewCredentials(credentials.Credentials{
-			Method: credentials.CredentialsMethodApiToken,
-			Config: &credentials.Config{
-				ApiToken: cfg.OpenFGA.ApiKey,
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("failed to create OpenFGA credentials: %w", err)
-		}
-	}
-
-	// Create OpenFGA SDK client
-	clientConfig := &client.ClientConfiguration{
-		ApiUrl:      cfg.OpenFGA.Address,
-		StoreId:     storeID,
-		Credentials: creds,
-	}
-
-	fgaClient, err := client.NewSdkClient(clientConfig)
+	integrations, err := config.InitializeIntegrations(ctx, scopedCfg, logger, noop.NewTracerProvider().Tracer("write-model"))
 	if err != nil {
 		return fmt.Errorf("failed to create OpenFGA client: %w", err)
 	}
-
-	if cfg.OpenFGA.Timeout > 0 && fgaClient.GetConfig().HTTPClient != nil {
-		fgaClient.GetConfig().HTTPClient.Timeout = cfg.OpenFGA.Timeout
-	}
+	defer func() {
+		_ = integrations.CleanupIntegrations(ctx, logger)
+	}()
 
 	// Write the authorization model via the SDK
-	resp, err := fgaClient.WriteAuthorizationModel(ctx).Body(*body).Execute()
+	resp, err := integrations.OpenFGA.WriteAuthorizationModel(ctx).Body(*body).Execute()
 	if err != nil {
 		return fmt.Errorf("failed to write authorization model: %w", err)
 	}
 
-	logger.Info("Authorization model written successfully",
+	logger.InfoContext(ctx, "Authorization model written successfully",
 		"store_id", storeID,
 		"model_id", resp.GetAuthorizationModelId(),
 	)

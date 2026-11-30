@@ -5,12 +5,14 @@ package rules
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"regexp"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"gopkg.in/yaml.v3"
 
 	"github.com/canonical/authorization-service/internal/integration/postgres"
@@ -18,12 +20,14 @@ import (
 	"github.com/canonical/authorization-service/internal/repository"
 )
 
+var _ RuleSeedRepository = (*repository.PostgresRuleRepository)(nil)
+
 type RuleSeeder struct {
 	db   postgres.DBClientInterface
-	repo *repository.PostgresRuleRepository
+	repo RuleSeedRepository
 }
 
-func NewRuleSeeder(db postgres.DBClientInterface, repo *repository.PostgresRuleRepository) *RuleSeeder {
+func NewRuleSeeder(db postgres.DBClientInterface, repo RuleSeedRepository) *RuleSeeder {
 	return &RuleSeeder{
 		db:   db,
 		repo: repo,
@@ -241,7 +245,19 @@ func (s *RuleSeeder) SeedService(ctx context.Context, file rules.SeedFile) (inse
 	if err != nil {
 		return false, false, fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			if err == nil {
+				inserted = false
+				skipped = false
+				err = fmt.Errorf("failed to rollback transaction: %w", rbErr)
+			}
+		}
+	}()
 
 	// 1. Upsert federated_service
 	serviceID, err := s.repo.UpsertFederatedService(ctx, tx, file.Service, file.Description)
@@ -308,6 +324,7 @@ func (s *RuleSeeder) SeedService(ctx context.Context, file rules.SeedFile) (inse
 	if err := tx.Commit(ctx); err != nil {
 		return false, false, fmt.Errorf("failed to commit transaction: %w", err)
 	}
+	committed = true
 
 	return true, false, nil
 }

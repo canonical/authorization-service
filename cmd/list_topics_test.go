@@ -92,3 +92,23 @@ func TestTopicsListCmd_TopLevelAliasExecution(t *testing.T) {
 		assert.True(t, strings.HasPrefix(line, "permissions."), "expected topic to start with 'permissions.', got %q", line)
 	}
 }
+
+func TestTopicsListCmd_IgnoresKafkaAndJWKSInAllModes(t *testing.T) {
+	for _, mode := range []string{"platform", "standalone", "hybrid"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("LISTENER_MODE", mode)
+			t.Setenv("KAFKA_BROKERS", "")
+			t.Setenv("KAFKA_CONSUMER_GROUP", "")
+			t.Setenv("EXTAUTHZ_JWK_SET_URL", "not-a-url")
+			t.Setenv("FEDERATED_SERVICES_STRATEGY", "config")
+			t.Setenv("FEDERATED_SERVICES", "orders")
+
+			buf := new(bytes.Buffer)
+			listTopicsCmd.SetOut(buf)
+			t.Cleanup(func() { listTopicsCmd.SetOut(nil) })
+
+			require.NoError(t, runListTopics(listTopicsCmd, nil))
+			assert.Equal(t, "permissions.orders\n", buf.String())
+		})
+	}
+}

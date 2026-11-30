@@ -1285,6 +1285,31 @@ func TestExtractSessionCookie(t *testing.T) {
 			cookieHeader:  "session-id=wrong; session_id=correct",
 			expectedValue: "correct",
 		},
+		{
+			name:          "spaces around semicolons",
+			cookieHeader:  "  foo=bar  ;   session_id=spaced-val   ;  baz=qux  ",
+			expectedValue: "spaced-val",
+		},
+		{
+			name:          "equals sign inside cookie value",
+			cookieHeader:  "other=a=b; session_id=abc=123==; next=1",
+			expectedValue: "abc=123==",
+		},
+		{
+			name:          "repeated session_id first wins",
+			cookieHeader:  "session_id=first-session; session_id=second-session",
+			expectedValue: "first-session",
+		},
+		{
+			name:          "malformed unrelated cookie does not prevent finding valid session_id",
+			cookieHeader:  "bad cookie name=val; invalid_token; session_id=valid-after-malformed; weird=\"unclosed",
+			expectedValue: "valid-after-malformed",
+		},
+		{
+			name:          "quoted session cookie value",
+			cookieHeader:  `foo=bar; session_id="quoted-session-val"; baz=qux`,
+			expectedValue: "quoted-session-val",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1292,58 +1317,6 @@ func TestExtractSessionCookie(t *testing.T) {
 			result := extractSessionCookie(tt.cookieHeader)
 			if result != tt.expectedValue {
 				t.Errorf("expected %q, got %q", tt.expectedValue, result)
-			}
-		})
-	}
-}
-
-func TestSplitCookies(t *testing.T) {
-	tests := []struct {
-		name          string
-		cookieHeader  string
-		expectedCount int
-		expectedFirst string
-	}{
-		{
-			name:          "single cookie",
-			cookieHeader:  "session_id=abc123",
-			expectedCount: 1,
-			expectedFirst: "session_id=abc123",
-		},
-		{
-			name:          "multiple cookies",
-			cookieHeader:  "foo=bar; baz=qux; session_id=xyz",
-			expectedCount: 3,
-			expectedFirst: "foo=bar",
-		},
-		{
-			name:          "empty string",
-			cookieHeader:  "",
-			expectedCount: 0,
-			expectedFirst: "",
-		},
-		{
-			name:          "cookies with spaces",
-			cookieHeader:  "  foo=bar  ;  baz=qux  ",
-			expectedCount: 2,
-			expectedFirst: "foo=bar",
-		},
-		{
-			name:          "trailing semicolon",
-			cookieHeader:  "foo=bar;",
-			expectedCount: 1,
-			expectedFirst: "foo=bar",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := splitCookies(tt.cookieHeader)
-			if len(result) != tt.expectedCount {
-				t.Errorf("expected %d cookies, got %d", tt.expectedCount, len(result))
-			}
-			if len(result) > 0 && tt.expectedFirst != "" && result[0] != tt.expectedFirst {
-				t.Errorf("expected first cookie %q, got %q", tt.expectedFirst, result[0])
 			}
 		})
 	}
@@ -2234,3 +2207,64 @@ func TestExternalAuthzService_Check_LogsAuthorizationDecision_ClientCredentials(
 		t.Errorf("log result = %v, want %q", entry["result"], "allow")
 	}
 }
+
+func TestExternalAuthzService_Check_DebugAndErrorLogsIncludeContextAndNeverLeakSecrets(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	sentinelCookie := "secret-session-cookie-sentinel-999"
+	sentinelToken := "secret-access-token-sentinel-888"
+	userSub := "alice@example.com"
+	claimsJSON, _ := json.Marshal(map[string]string{"sub": userSub})
+	idToken := newTestIDToken(t, claimsJSON)
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: sentinelCookie}).
+		Return(&stsv1.ExchangeResponse{AccessToken: sentinelToken}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), sentinelToken).
+		Return(idToken, nil).
+		Times(1)
+	mockResourceMapper.EXPECT().
+		Map(gomock.Any(), userSub, "GET", "/api/v1/items%2Fsub/trailing/").
+		Return(nil, nil, errors.New("db error")).
+		Times(1)
+
+	logger, buf := debugCapturingLogger(t)
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, nil, logger, noop.NewTracerProvider().Tracer("test"))
+
+	ctx := logging.ContextWithRequestID(context.Background(), "req-ctx-check-1")
+	_, err := svc.Check(ctx, buildCheckRequest(
+		map[string]string{"cookie": "other=1; session_id=" + sentinelCookie},
+		"GET",
+		"/api/v1/items%2Fsub/trailing/?raw=%zz&second?mark=1",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+
+	rawLogs := buf.String()
+	if strings.Contains(rawLogs, sentinelCookie) {
+		t.Errorf("logs leaked session cookie sentinel: %s", rawLogs)
+	}
+	if strings.Contains(rawLogs, sentinelToken) {
+		t.Errorf("logs leaked access token sentinel: %s", rawLogs)
+	}
+
+	entries := decodeLogLines(t, buf)
+	if len(entries) < 3 {
+		t.Fatalf("expected at least 3 log lines (debug check received, error map resource, info decision), got %d", len(entries))
+	}
+	for _, e := range entries {
+		if e["request_id"] != "req-ctx-check-1" {
+			t.Errorf("expected request_id %q on log line %q, got %v", "req-ctx-check-1", e["msg"], e["request_id"])
+		}
+	}
+}
+

@@ -8,9 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"os/signal"
-	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -32,7 +29,9 @@ Configuration is loaded from environment variables.`,
 }
 
 // serve is the main serve command handler
-func serve(cmd *cobra.Command, args []string) error {
+func serve(cmd *cobra.Command, _ []string) error {
+	ctx := commandContext(cmd)
+
 	cfg, err := config.LoadConfigFor(cmd,
 		config.ComponentServer,
 		config.ComponentExtAuthz,
@@ -48,30 +47,33 @@ func serve(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Setup logger
 	logger := cfg.Logging.SetupLogger(cfg.Telemetry.ServiceName, version.Version)
-	logger.Info("Starting Authorization Service", "version", version.Version)
+	logger.InfoContext(ctx, "Starting Authorization Service", "version", version.Version)
 
-	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(cmd.Context(), logger)
+	cleanups := &cleanupStack{}
+	defer func() {
+		_ = cleanups.runWithin(cfg.Server.GracefulShutdownTimeout)
+	}()
+
+	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(ctx, logger)
 	if err != nil {
-		logger.Error("Failed to setup telemetry", "error", err)
+		logger.ErrorContext(ctx, "Failed to setup telemetry", "error", err)
 		return fmt.Errorf("telemetry setup failed: %w", err)
 	}
+	cleanups.push("telemetry", tracerShutdown)
 
-	// Initialize integrations
-	integrations, err := config.InitializeIntegrations(cfg, logger, tracer)
+	integrations, err := config.InitializeIntegrations(ctx, cfg, logger, tracer)
 	if err != nil {
-		logger.Error("Failed to initialize integrations", "error", err)
+		logger.ErrorContext(ctx, "Failed to initialize integrations", "error", err)
 		return fmt.Errorf("integration initialization failed: %w", err)
 	}
+	cleanups.push("integrations", func(cleanupCtx context.Context) error {
+		return integrations.CleanupIntegrations(cleanupCtx, logger)
+	})
 
-	defer integrations.CleanupIntegrations(logger)
-
-	// Metrics registry and services
 	reg := metrics.NewRegistry()
 	services := integrations.InitializeServices(tracer, logger, reg)
 
-	// Start gRPC server with functional options
 	grpcServer, err := grpc.NewServer(
 		cfg.Server,
 		logger,
@@ -80,80 +82,45 @@ func serve(cmd *cobra.Command, args []string) error {
 		grpc.WithExternalAuthz(services.ExternalAuthz),
 	)
 	if err != nil {
-		logger.Error("Failed to create gRPC server", "error", err)
+		logger.ErrorContext(ctx, "Failed to create gRPC server", "error", err)
 		return fmt.Errorf("gRPC server creation failed: %w", err)
 	}
 
-	// Start REST gateway
 	restGateway, err := rest.NewGateway(cfg.Server, reg, logger)
 	if err != nil {
-		logger.Error("Failed to create REST gateway", "error", err)
+		logger.ErrorContext(ctx, "Failed to create REST gateway", "error", err)
 		return fmt.Errorf("REST gateway creation failed: %w", err)
 	}
 
-	var metricsServer *http.Server
+	components := []component{
+		grpcServerComponent("grpc", grpcServer),
+		{
+			name: "rest",
+			run: func(runCtx context.Context) error {
+				logger.InfoContext(runCtx, "Starting REST gateway", "address", cfg.Server.GetHTTPAddress())
+				if err := restGateway.Start(cfg.Server.GetGRPCAddress()); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					return err
+				}
+				return nil
+			},
+			stop: restGateway.Shutdown,
+		},
+	}
+
 	if cfg.Metrics.Enabled {
-		metricsServer = metrics.NewServer(cfg.Metrics.GetAddress(cfg.Server.Host), cfg.Metrics.Path, reg)
+		metricsServer := metrics.NewServer(cfg.Metrics.GetAddress(cfg.Server.Host), cfg.Metrics.Path, reg)
+		components = append(components, httpServerComponent("metrics", metricsServer, logger))
 	}
 
-	// Start servers in goroutines
-	errChan := make(chan error, 3)
-	go func() {
-		logger.Info("Starting gRPC server", "address", cfg.Server.GetGRPCAddress())
-		if err := grpcServer.Start(); err != nil {
-			logger.Error("gRPC server failed", "error", err)
-			errChan <- fmt.Errorf("gRPC server error: %w", err)
-		}
-	}()
-
-	go func() {
-		logger.Info("Starting REST gateway", "address", cfg.Server.GetHTTPAddress())
-		if err := restGateway.Start(cfg.Server.GetGRPCAddress()); err != nil {
-			logger.Error("REST gateway failed", "error", err)
-			errChan <- fmt.Errorf("REST gateway error: %w", err)
-		}
-	}()
-
-	if metricsServer != nil {
-		go func() {
-			logger.Info("Starting metrics server", "address", metricsServer.Addr)
-			if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Error("Metrics server failed", "error", err)
-				errChan <- fmt.Errorf("metrics server error: %w", err)
-			}
-		}()
-	}
-
-	// Wait for termination signal or error
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-	select {
-	case err := <-errChan:
+	err = lifecycle{
+		logger:          logger,
+		shutdownTimeout: cfg.Server.GracefulShutdownTimeout,
+		cleanups:        cleanups,
+	}.run(ctx, components...)
+	if err != nil {
 		return err
-	case sig := <-sigChan:
-		logger.Info("Received signal, shutting down", "signal", sig)
 	}
 
-	logger.Info("Shutting down servers...")
-
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
-	defer cancel()
-
-	if err := tracerShutdown(ctx); err != nil {
-		return fmt.Errorf("Error while shutting down tracer: %w", err)
-	}
-
-	grpcServer.GracefulStop()
-	if err := restGateway.Shutdown(ctx); err != nil {
-		logger.Error("Error during REST gateway shutdown", "error", err)
-		return fmt.Errorf("shutdown error: %w", err)
-	}
-	if metricsServer != nil {
-		if err := metricsServer.Shutdown(ctx); err != nil {
-			logger.Error("Error during metrics server shutdown", "error", err)
-		}
-	}
-
-	logger.Info("Authorization Service stopped")
+	logger.InfoContext(ctx, "Authorization Service stopped")
 	return nil
 }

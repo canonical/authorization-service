@@ -208,3 +208,11 @@ rules:
 	assert.Error(t, err)
 	assert.ErrorContains(t, err, "validation failed for 1 file(s)")
 }
+
+func TestSeedCmd_RejectsInvalidShutdownTimeout(t *testing.T) {
+	t.Setenv("SERVER_SHUTDOWN_TIMEOUT", "0s")
+
+	err := runSeedCmd(seedCmd, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "shutdown_timeout must be positive")
+}

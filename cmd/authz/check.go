@@ -4,8 +4,10 @@
 package authz
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
@@ -19,6 +21,7 @@ import (
 
 var (
 	checkCookie string
+	checkToken  string
 	checkPath   string
 	checkMethod string
 	checkHost   string
@@ -28,7 +31,8 @@ var (
 var checkCmd = &cobra.Command{
 	Use:   "check",
 	Short: "Test the Envoy authorization Check method",
-	Long: `Test the Envoy authorization Check method by simulating a request with a session cookie.
+	Long: `Test the Envoy authorization Check method by simulating a request with a session cookie
+or a Bearer token.
 
 This command is useful for debugging and verifying the STS integration flow without
 needing a full Envoy proxy setup.`,
@@ -36,16 +40,61 @@ needing a full Envoy proxy setup.`,
 }
 
 func init() {
-	checkCmd.Flags().StringVar(&checkCookie, "cookie", "", "Session cookie value (e.g., 'session=abc123')")
+	checkCmd.Flags().StringVar(&checkCookie, "cookie", "", "Session cookie header value (e.g., 'session_id=abc123')")
+	checkCmd.Flags().StringVar(&checkToken, "token", "", "Raw Bearer access token value")
 	checkCmd.Flags().StringVar(&checkPath, "path", "/api/test", "Request path to check")
 	checkCmd.Flags().StringVar(&checkMethod, "method", "GET", "HTTP method")
 	checkCmd.Flags().StringVar(&checkHost, "host", "example.com", "Host header value")
-
-	_ = checkCmd.MarkFlagRequired("cookie")
 }
 
-func runCheck(cmd *cobra.Command, args []string) error {
-	ctx := context.Background()
+func buildCheckRequest(method, path, host, cookie, token string) (*authv3.CheckRequest, error) {
+	hasCookie := strings.TrimSpace(cookie) != ""
+	hasToken := strings.TrimSpace(token) != ""
+	if !hasCookie && !hasToken {
+		return nil, fmt.Errorf("at least one of --cookie or --token must be provided")
+	}
+
+	headers := map[string]string{
+		"host": host,
+	}
+	if hasCookie {
+		headers["cookie"] = cookie
+	}
+	if hasToken {
+		headers["authorization"] = "Bearer " + token
+	}
+
+	return &authv3.CheckRequest{
+		Attributes: &authv3.AttributeContext{
+			Request: &authv3.AttributeContext_Request{
+				Http: &authv3.AttributeContext_HttpRequest{
+					Method:   method,
+					Path:     path,
+					Host:     host,
+					Headers:  headers,
+					Protocol: "HTTP/1.1",
+				},
+			},
+		},
+	}, nil
+}
+
+func isSensitiveHeader(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "authorization", "cookie", "set-cookie":
+		return true
+	default:
+		return false
+	}
+}
+
+func runCheck(cmd *cobra.Command, _ []string) error {
+	checkReq, err := buildCheckRequest(checkMethod, checkPath, checkHost, checkCookie, checkToken)
+	if err != nil {
+		return err
+	}
+
+	ctx := cmp.Or(cmd.Context(), context.Background())
 
 	cfg, err := config.LoadConfigFor(cmd,
 		config.ComponentPostgres,
@@ -55,6 +104,7 @@ func runCheck(cmd *cobra.Command, args []string) error {
 		config.ComponentExtAuthz,
 		config.ComponentLogging,
 		config.ComponentTelemetry,
+		config.ComponentShutdown,
 	)
 	if err != nil {
 		return err
@@ -62,44 +112,38 @@ func runCheck(cmd *cobra.Command, args []string) error {
 
 	logger := cfg.Logging.SetupLogger(cfg.Telemetry.ServiceName, version.Version)
 
-	tracer, _, err := cfg.Telemetry.SetupTelemetry(cmd.Context(), logger)
+	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(ctx, logger)
 	if err != nil {
 		return fmt.Errorf("failed to setup telemetry: %w", err)
 	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.GracefulShutdownTimeout)
+		defer cancel()
+		if shutdownErr := tracerShutdown(shutdownCtx); shutdownErr != nil {
+			logger.ErrorContext(shutdownCtx, "Failed to shutdown telemetry", "error", shutdownErr)
+		}
+	}()
 
 	// Initialize integrations and services
-	integrations, err := config.InitializeIntegrations(cfg, logger, tracer)
+	integrations, err := config.InitializeIntegrations(ctx, cfg, logger, tracer)
 	if err != nil {
 		return fmt.Errorf("failed to initialize integrations: %w", err)
 	}
-	defer integrations.CleanupIntegrations(logger)
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.GracefulShutdownTimeout)
+		defer cancel()
+		_ = integrations.CleanupIntegrations(cleanupCtx, logger)
+	}()
 
 	// This is a one-off debugging command, not continuously scraped, so the registry is discarded.
 	services := integrations.InitializeServices(tracer, logger, metrics.NewRegistry())
 
-	// Build a mock CheckRequest
-	checkReq := &authv3.CheckRequest{
-		Attributes: &authv3.AttributeContext{
-			Request: &authv3.AttributeContext_Request{
-				Http: &authv3.AttributeContext_HttpRequest{
-					Method: checkMethod,
-					Path:   checkPath,
-					Host:   checkHost,
-					Headers: map[string]string{
-						"cookie": checkCookie,
-						"host":   checkHost,
-					},
-					Protocol: "HTTP/1.1",
-				},
-			},
-		},
-	}
-
-	logger.Info("Calling Check method",
+	logger.InfoContext(ctx, "Calling Check method",
 		"method", checkMethod,
 		"path", checkPath,
 		"host", checkHost,
-		"cookie", checkCookie,
+		"has_cookie", strings.TrimSpace(checkCookie) != "",
+		"has_token", strings.TrimSpace(checkToken) != "",
 	)
 
 	// Call the Check method
@@ -108,32 +152,50 @@ func runCheck(cmd *cobra.Command, args []string) error {
 
 	resp, err := services.ExternalAuthz.Check(checkCtx, checkReq)
 	if err != nil {
-		return fmt.Errorf("Check call failed: %w", err)
+		return fmt.Errorf("check call failed: %w", err)
 	}
 
-	// Display the response
-	fmt.Println("\n=== Check Response ===")
-	fmt.Printf("Status Code: %d\n", resp.GetStatus().GetCode())
-	fmt.Printf("Status Message: %s\n", resp.GetStatus().GetMessage())
+	return formatCheckResponse(cmd, resp)
+}
 
-	if okResp := resp.GetHttpResponse().(*authv3.CheckResponse_OkResponse); okResp != nil {
-		fmt.Println("\n✅ Request ALLOWED")
-		if len(okResp.OkResponse.GetHeaders()) > 0 {
-			fmt.Println("\nHeaders to add to upstream request:")
-			for _, header := range okResp.OkResponse.GetHeaders() {
-				fmt.Printf("  %s: %s\n", header.GetHeader().GetKey(), header.GetHeader().GetValue())
+func formatCheckResponse(cmd *cobra.Command, resp *authv3.CheckResponse) error {
+	if resp == nil {
+		return fmt.Errorf("received nil check response")
+	}
+
+	out := cmd.OutOrStdout()
+	_, _ = fmt.Fprintln(out, "\n=== Check Response ===")
+	_, _ = fmt.Fprintf(out, "Status Code: %d\n", resp.GetStatus().GetCode())
+	_, _ = fmt.Fprintf(out, "Status Message: %s\n", resp.GetStatus().GetMessage())
+
+	switch httpResp := resp.GetHttpResponse().(type) {
+	case *authv3.CheckResponse_OkResponse:
+		_, _ = fmt.Fprintln(out, "\n✅ Request ALLOWED")
+		if httpResp.OkResponse != nil && len(httpResp.OkResponse.GetHeaders()) > 0 {
+			_, _ = fmt.Fprintln(out, "\nHeaders to add to upstream request:")
+			for _, header := range httpResp.OkResponse.GetHeaders() {
+				key := header.GetHeader().GetKey()
+				val := header.GetHeader().GetValue()
+				if isSensitiveHeader(key) {
+					val = "[redacted]"
+				}
+				_, _ = fmt.Fprintf(out, "  %s: %s\n", key, val)
 			}
 		}
-	} else if deniedResp := resp.GetHttpResponse().(*authv3.CheckResponse_DeniedResponse); deniedResp != nil {
-		fmt.Println("\n❌ Request DENIED")
-		if status := deniedResp.DeniedResponse.GetStatus(); status != nil {
-			statusCode := status.GetCode()
-			statusName := typev3.StatusCode_name[int32(statusCode)]
-			fmt.Printf("HTTP Status: %d (%s)\n", statusCode, statusName)
+	case *authv3.CheckResponse_DeniedResponse:
+		_, _ = fmt.Fprintln(out, "\n❌ Request DENIED")
+		if httpResp.DeniedResponse != nil {
+			if status := httpResp.DeniedResponse.GetStatus(); status != nil {
+				statusCode := status.GetCode()
+				statusName := typev3.StatusCode_name[int32(statusCode)]
+				_, _ = fmt.Fprintf(out, "HTTP Status: %d (%s)\n", statusCode, statusName)
+			}
+			if body := httpResp.DeniedResponse.GetBody(); body != "" {
+				_, _ = fmt.Fprintf(out, "Response Body: %s\n", body)
+			}
 		}
-		if body := deniedResp.DeniedResponse.GetBody(); body != "" {
-			fmt.Printf("Response Body: %s\n", body)
-		}
+	default:
+		return fmt.Errorf("unexpected check response type: %T", resp.GetHttpResponse())
 	}
 
 	return nil

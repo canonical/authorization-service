@@ -6,6 +6,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -71,6 +72,9 @@ func TestSeeding_Integration_EmptyDatabase(t *testing.T) {
 	err = pool.QueryRow(ctx, "SELECT id, description FROM federated_service WHERE slug = $1", sf.Service).Scan(&serviceID, &description)
 	require.NoError(t, err)
 	assert.Equal(t, sf.Description, description)
+	parsedServiceID, err := uuid.Parse(serviceID)
+	require.NoError(t, err)
+	assert.Equal(t, uuid.Version(7), parsedServiceID.Version(), "service ID should be UUIDv7")
 
 	var ruleID, method, staticPrefix, pathRegex, revision string
 	var segmentCount, priority int
@@ -80,6 +84,9 @@ func TestSeeding_Integration_EmptyDatabase(t *testing.T) {
 		WHERE service_id = $1
 	`, serviceID).Scan(&ruleID, &method, &segmentCount, &staticPrefix, &pathRegex, &priority, &revision)
 	require.NoError(t, err)
+	parsedRuleID, err := uuid.Parse(ruleID)
+	require.NoError(t, err)
+	assert.Equal(t, uuid.Version(7), parsedRuleID.Version(), "rule ID should be UUIDv7")
 	assert.Equal(t, "GET", method)
 	assert.Equal(t, 4, segmentCount)
 	assert.Equal(t, "/api/v1/resource/", staticPrefix)

@@ -19,15 +19,15 @@ var ensureTopicsCmd = &cobra.Command{
 	Use:     "ensure",
 	Aliases: []string{"ensure-topics"},
 	Short:   "Idempotently create the permission-update topics for federated services",
-    Long: `Create the "permissions.<slug>" Kafka topic for all federated services discovered or configured according to FEDERATED_SERVICES_STRATEGY. Existing topics are left untouched, so this command is safe to run repeatedly.
+	Long: `Create the "permissions.<slug>" Kafka topic for all federated services discovered or configured according to FEDERATED_SERVICES_STRATEGY. Existing topics are left untouched, so this command is safe to run repeatedly.
 Configuration is loaded from environment variables.`,
 	RunE: runEnsureTopics,
 }
 
 func runEnsureTopics(cmd *cobra.Command, _ []string) error {
 	cfg, err := config.LoadConfigFor(cmd,
-		config.ComponentKafka,
-		config.ComponentListener,
+		config.ComponentKafkaAdmin,
+		config.ComponentServiceRegistry,
 		config.ComponentLogging,
 		config.ComponentTelemetry,
 	)
@@ -37,7 +37,7 @@ func runEnsureTopics(cmd *cobra.Command, _ []string) error {
 
 	logger := cfg.Logging.SetupLogger(cfg.Telemetry.ServiceName, version.Version)
 
-	return ensureTopics(cmd.Context(), cfg, logger)
+	return ensureTopics(commandContext(cmd), cfg, logger)
 }
 
 // ensureTopics idempotently creates the permission-update topics for federated services.
@@ -47,8 +47,9 @@ func ensureTopics(ctx context.Context, cfg *config.Config, logger *slog.Logger) 
 		return fmt.Errorf("failed to build federated service registry: %w", err)
 	}
 
-	specs := make([]kafkaintegration.TopicSpec, 0, len(registry.Topics()))
-	for _, topic := range registry.Topics() {
+	topics := registry.Topics()
+	specs := make([]kafkaintegration.TopicSpec, 0, len(topics))
+	for _, topic := range topics {
 		specs = append(specs, kafkaintegration.TopicSpec{
 			Name:              topic,
 			NumPartitions:     cfg.Kafka.TopicPartitions,
@@ -56,6 +57,7 @@ func ensureTopics(ctx context.Context, cfg *config.Config, logger *slog.Logger) 
 		})
 	}
 
+	logger.InfoContext(ctx, "Ensuring Kafka topics", "count", len(specs))
 	if err := kafkaintegration.EnsureTopics(ctx, cfg.Kafka.Brokers, specs, logger); err != nil {
 		return fmt.Errorf("failed to ensure topics: %w", err)
 	}
