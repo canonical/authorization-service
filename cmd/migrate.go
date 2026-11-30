@@ -108,7 +108,7 @@ func init() {
 func migrate(ctx context.Context, dsn string, connectTimeout time.Duration, command string, version int) error {
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return fmt.Errorf("failed to parse postgres config")
+		return fmt.Errorf("failed to parse postgres config: %w", postgres.SanitizeError(err, ""))
 	}
 
 	effectiveTimeout := postgres.EffectiveConnectTimeout(cmp.Or(connectTimeout, poolCfg.ConnConfig.ConnectTimeout))

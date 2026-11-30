@@ -51,12 +51,22 @@ Captured after completing tasks 1–8 and running the initial verification suite
 
 ---
 
-## 4. Proposed `AGENTS.md` Guidance Updates
+## 4. Post-Rebase & OpenCode Review Fixes
 
-`AGENTS.md` §2.1–2.11 prevented all six original PR #109 review mistakes from recurring. Three small, high-signal additions would close the new gaps discovered here:
+1. **REST gateway force-close fallback (`server/rest/gateway.go`):** `(*Gateway).Shutdown` now calls `g.server.Close()` when `g.server.Shutdown(ctx)` fails or times out, verified by `TestGateway_Shutdown_ForcesCloseOnExpiredContext`.
+2. **Single shutdown budget in `authz check` (`cmd/authz/check.go`):** Consolidated integration cleanup and `tracerShutdown` into one deferred closure sharing a single `cfg.Server.GracefulShutdownTimeout` deadline.
+3. **Sub-second `ConnectTimeout` in `migrate` (`cmd/migrate.go`):** Returned `ConnectTimeout` alongside the DSN from `resolveMigrateDSN` so sub-second timeouts are preserved instead of falling back to `10s`.
+4. **OpenFGA `http.DefaultClient` isolation (`config/helper.go`):** Copied `*openfgaClient.GetConfig().HTTPClient` before setting `Timeout`, verified by `TestInitializeIntegrations_AppliesOpenFGATimeout` asserting `http.DefaultClient` is untouched.
+5. **Interrupted one-shot `reaper` exit status (`cmd/runner.go`, `cmd/reaper.go`):** Added `oneShot` flag on `component` so cancellation of a one-shot run returns `context.Canceled` rather than `nil`, verified by `TestLifecycle_OneShotInterruptedReturnsError`.
+6. **Reserved cleanup budget on forced server stop (`cmd/runner.go`):** Bounded server `stop` hooks to `4/5` of `shutdownTimeout` so `cleanups.run(shutdownCtx)` receives a live context after a forced gRPC stop, verified by `TestLifecycle_CleanupRunsWithLiveContextAfterForcedGRPCStop`.
+7. **Skip-rollback & error-unwrapping hygiene (`internal/service/rules/seeder.go`, `internal/integration/{postgres,valkey}/client.go`, `cmd/migrate.go`):** Used `context.WithoutCancel(ctx)` for skip-path rollback, preserved `Unwrap()` in `SanitizeError`/`sanitizeError`, and surfaced redacted parse errors in `migrate`.
+
+---
+
+## 5. `AGENTS.md` Guidance Updates
+
+`AGENTS.md` §2.1–2.11 prevented all six original PR #109 review mistakes from recurring. Three small, high-signal additions were identified during implementation, and §2.4/§2.5/§2.8/§2.12 were updated in `AGENTS.md` alongside this PR:
 
 1. **Typed-nil interface cleanup guard (§2.7 / §2.8):** Assign concrete client pointers to local variables before storing them in interface fields on structs with cleanup methods, and make `Close()` nil-receiver safe.
 2. **Cobra command context fallback (§2.8):** Always normalize `cmd.Context()` with `cmp.Or(cmd.Context(), context.Background())` so direct `RunE` unit tests cannot pass a nil parent context into `context.WithTimeout`.
 3. **Avoid duplicate `WithContext` wrappers (§2.1):** Update existing constructors in place to accept `ctx context.Context` rather than keeping both `NewX` and `NewXWithContext`.
-
-*(Per issue #120 / task 9.3, these updates are proposed here after the evaluation; `AGENTS.md` was not modified prior to the experiment.)*

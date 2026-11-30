@@ -295,3 +295,39 @@ func TestGRPCServerComponent_ForceStopsAtDeadline(t *testing.T) {
 	assert.Eventually(t, srv.stopped.Load, time.Second, 10*time.Millisecond)
 	assert.Less(t, time.Since(start), time.Second)
 }
+
+func TestLifecycle_OneShotInterruptedReturnsError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	oneShot := component{
+		name:    "reaper",
+		oneShot: true,
+		run: func(runCtx context.Context) error {
+			<-runCtx.Done()
+			return runCtx.Err()
+		},
+	}
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	err := testLifecycle(200*time.Millisecond, nil).run(ctx, oneShot)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestLifecycle_CleanupRunsWithLiveContextAfterForcedGRPCStop(t *testing.T) {
+	srv := newFakeGRPCServer()
+	trigger := component{name: "trigger", run: func(context.Context) error { return nil }}
+
+	var cleanupCtxErr error
+	cleanups := &cleanupStack{}
+	cleanups.push("postgres", func(ctx context.Context) error {
+		cleanupCtxErr = ctx.Err()
+		return nil
+	})
+
+	err := testLifecycle(200*time.Millisecond, cleanups).run(context.Background(), grpcServerComponent("grpc", srv), trigger)
+	require.ErrorContains(t, err, "grpc shutdown")
+	assert.NoError(t, cleanupCtxErr, "cleanup hook must receive a non-expired context after forced gRPC stop")
+}

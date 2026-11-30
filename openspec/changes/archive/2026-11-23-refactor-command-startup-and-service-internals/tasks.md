@@ -81,10 +81,10 @@ Each command task adds a test for its actual selection/initialization path with 
 
 ## Implementation Notes
 
-Planning is complete only when strict validation and schema-required artifacts are complete; every implementation checkbox intentionally remains unchecked at planning handoff.
+All implementation, documentation, and verification tasks above are complete on branch `refactor/120-standardize-startup` and archived in this change.
 
-Baseline on unchanged production code: all six existing OpenSpec specs, mock generation, build, vet, unit tests, and Docker-backed integration tests passed. Full lint reported 24 existing diagnostics (6 errcheck, 1 ineffassign, 17 staticcheck); new-from-main lint reported zero. Baseline passes do not prove the future refactor.
+Baseline on unchanged production code: all six existing OpenSpec specs, mock generation, build, vet, unit tests, and Docker-backed integration tests passed. Full lint reported 24 existing diagnostics (6 errcheck, 1 ineffassign, 17 staticcheck); new-from-main lint reported zero.
 
-Current main already scopes integrations through validated config, has a narrow `RuleRepository`, uses protobuf permission work, and lacks the obsolete processor lifecycle method and migration `--source-url` flag described by #109. Preserve these existing fixes; do not manufacture deletion work. A first-implementation review result and snapshot do not yet exist.
+Current main already scoped integrations through validated config, had a narrow `RuleRepository`, used protobuf permission work, and lacked the obsolete processor lifecycle method and migration `--source-url` flag described by #109. Those existing fixes were preserved.
 
-Dan selected both-header conflict diagnostics and failure of explicitly empty/invalid migration DSNs during planning. Internal validation-profile and cache-owner choices are design decisions, not claims of prior agreement. Document any implementation-driven changes here and update the affected specs before marking work complete.
+Dan selected both-header conflict diagnostics and failure of explicitly empty/invalid migration DSNs during planning. Post-implementation and post-rebase review findings (REST gateway `Close()` fallback, single `authz check` shutdown budget, sub-second `migrate` `ConnectTimeout`, OpenFGA `http.DefaultClient` copy, interrupted one-shot `reaper` non-zero exit, reserved cleanup budget on forced gRPC stop, and `gofmt`) are recorded in `review-comparison.md`.

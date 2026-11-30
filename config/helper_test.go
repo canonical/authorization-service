@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"testing"
 	"time"
 
@@ -201,6 +202,7 @@ func TestConfig_ToClientConfigConversions(t *testing.T) {
 func TestInitializeIntegrations_AppliesOpenFGATimeout(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tracer := noop.NewTracerProvider().Tracer("test")
+	defaultTimeoutBefore := http.DefaultClient.Timeout
 
 	for _, comp := range []Component{ComponentOpenFGA, ComponentOpenFGAModelWriter} {
 		t.Run(string(comp), func(t *testing.T) {
@@ -211,13 +213,15 @@ func TestInitializeIntegrations_AppliesOpenFGATimeout(t *testing.T) {
 			integrations, err := InitializeIntegrations(context.Background(), cfg, logger, tracer)
 			require.NoError(t, err)
 			defer func() {
-		require.NoError(t, integrations.CleanupIntegrations(context.Background(), logger))
-	}()
+				require.NoError(t, integrations.CleanupIntegrations(context.Background(), logger))
+			}()
 
 			sdkClient, ok := integrations.OpenFGA.(*client.OpenFgaClient)
 			require.True(t, ok)
 			require.NotNil(t, sdkClient.GetConfig().HTTPClient)
+			assert.NotSame(t, http.DefaultClient, sdkClient.GetConfig().HTTPClient)
 			assert.Equal(t, 7*time.Second, sdkClient.GetConfig().HTTPClient.Timeout)
+			assert.Equal(t, defaultTimeoutBefore, http.DefaultClient.Timeout)
 			assert.Nil(t, integrations.Valkey)
 			assert.Nil(t, integrations.Postgres)
 			assert.Nil(t, integrations.STS)

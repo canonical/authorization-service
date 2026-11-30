@@ -32,9 +32,10 @@ func commandContext(cmd *cobra.Command) context.Context {
 // when its context is cancelled. stop is optional and is called once shutdown
 // begins, for servers whose run does not observe the context.
 type component struct {
-	name string
-	run  func(ctx context.Context) error
-	stop func(ctx context.Context) error
+	name    string
+	oneShot bool
+	run     func(ctx context.Context) error
+	stop    func(ctx context.Context) error
 }
 
 // lifecycle supervises the components of a command: it stops every component
@@ -73,8 +74,10 @@ func (l lifecycle) run(parent context.Context, components ...component) error {
 
 	results := make(chan componentResult, len(components))
 	running := make(map[string]bool, len(components))
+	oneShots := make(map[string]bool, len(components))
 	for _, c := range components {
 		running[c.name] = true
+		oneShots[c.name] = c.oneShot
 		go func() {
 			results <- componentResult{name: c.name, err: c.run(runCtx)}
 		}()
@@ -84,7 +87,7 @@ func (l lifecycle) run(parent context.Context, components ...component) error {
 	record := func(res componentResult, shuttingDown bool) {
 		delete(running, res.name)
 		l.logger.InfoContext(parent, "Component stopped", "component", res.name)
-		if res.err == nil || (shuttingDown && errors.Is(res.err, context.Canceled)) {
+		if res.err == nil || (shuttingDown && !oneShots[res.name] && errors.Is(res.err, context.Canceled)) {
 			return
 		}
 		errs = append(errs, fmt.Errorf("%s component failed: %w", res.name, res.err))
@@ -103,6 +106,11 @@ func (l lifecycle) run(parent context.Context, components ...component) error {
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.WithoutCancel(parent), l.shutdownTimeout)
 	defer cancelShutdown()
 
+	// Reserve a portion of the shared shutdown budget for post-drain client/telemetry cleanup
+	// so forced server stops do not hand cleanup an already-expired context.
+	stopCtx, cancelStop := context.WithDeadline(shutdownCtx, time.Now().Add(l.shutdownTimeout*4/5))
+	defer cancelStop()
+
 	var wg sync.WaitGroup
 	stopErrs := make(chan error, len(components))
 	for _, c := range components {
@@ -110,7 +118,7 @@ func (l lifecycle) run(parent context.Context, components ...component) error {
 			continue
 		}
 		wg.Go(func() {
-			if err := callBounded(shutdownCtx, c.name+" shutdown", c.stop); err != nil {
+			if err := callBounded(stopCtx, c.name+" shutdown", c.stop); err != nil {
 				stopErrs <- err
 			}
 		})

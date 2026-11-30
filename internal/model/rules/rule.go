@@ -41,4 +41,3 @@ type RegexMatches map[string]string
 func CountSegments(path string) int {
 	return len(strings.FieldsFunc(path, func(r rune) bool { return r == '/' }))
 }
-

@@ -250,7 +250,7 @@ func (s *RuleSeeder) SeedService(ctx context.Context, file rules.SeedFile) (inse
 		if committed {
 			return
 		}
-		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+		if rbErr := tx.Rollback(context.WithoutCancel(ctx)); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
 			if err == nil {
 				inserted = false
 				skipped = false

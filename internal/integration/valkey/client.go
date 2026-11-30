@@ -6,7 +6,6 @@ package valkey
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -24,12 +23,23 @@ func effectiveTimeout(d time.Duration) time.Duration {
 	return defaultTimeout
 }
 
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
 func sanitizeError(err error, password string) error {
 	if err == nil {
 		return nil
 	}
 	if password != "" && strings.Contains(err.Error(), password) {
-		return errors.New(strings.ReplaceAll(err.Error(), password, "[redacted]"))
+		return &redactedError{
+			msg:   strings.ReplaceAll(err.Error(), password, "[redacted]"),
+			cause: err,
+		}
 	}
 	return err
 }

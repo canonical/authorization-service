@@ -204,4 +204,3 @@ func (rm *ResourceMapper) Map(ctx context.Context, userID, method, path string) 
 
 	return batchReqItems, matchedRule, nil
 }
-

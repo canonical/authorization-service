@@ -37,7 +37,16 @@ func quoteDSNValue(v string) string {
 	return "'" + dsnValueEscaper.Replace(v) + "'"
 }
 
-func sanitizeError(err error, password string) error {
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+// SanitizeError redacts connection strings and passwords from err while preserving error unwrapping.
+func SanitizeError(err error, password string) error {
 	if err == nil {
 		return nil
 	}
@@ -46,9 +55,16 @@ func sanitizeError(err error, password string) error {
 		parseErr.ConnString = "[redacted]"
 	}
 	if password != "" && strings.Contains(err.Error(), password) {
-		return errors.New(strings.ReplaceAll(err.Error(), password, "[redacted]"))
+		return &redactedError{
+			msg:   strings.ReplaceAll(err.Error(), password, "[redacted]"),
+			cause: err,
+		}
 	}
 	return err
+}
+
+func sanitizeError(err error, password string) error {
+	return SanitizeError(err, password)
 }
 
 // DBClientInterface defines the interface for database operations using pgx native types.

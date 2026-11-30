@@ -104,7 +104,7 @@ Before starting the `serve` process, you **must** run the following setup CLI se
 
 1. **Apply Database Migrations (`migrate`):**
    ```bash
-   ./bin/app migrate --dsn "postgresql://authorization-service:***@localhost:5433/authorization-service?sslmode=disable" up
+   ./bin/app migrate --dsn "postgresql://authorization-service:password@localhost:5433/authorization-service?sslmode=disable" up
    # Or omit --dsn to fall back to POSTGRES_* / --db-* configuration:
    ./bin/app migrate up
    ```

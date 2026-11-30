@@ -81,4 +81,3 @@ func ParseSubject(subj string) (baseSubject string, userSetRelation *string) {
 	}
 	return subj, nil
 }
-

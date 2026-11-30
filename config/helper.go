@@ -122,7 +122,9 @@ func InitializeIntegrations(ctx context.Context, cfg *Config, logger *slog.Logge
 		}
 
 		if cfg.OpenFGA.Timeout > 0 && openfgaClient.GetConfig().HTTPClient != nil {
-			openfgaClient.GetConfig().HTTPClient.Timeout = cfg.OpenFGA.Timeout
+			hc := *openfgaClient.GetConfig().HTTPClient
+			hc.Timeout = cfg.OpenFGA.Timeout
+			openfgaClient.GetConfig().HTTPClient = &hc
 		}
 
 		if cfg.OpenFGA.StoreID != "" {

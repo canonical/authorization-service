@@ -575,5 +575,3 @@ func BenchmarkResourceMapperMap(b *testing.B) {
 		}
 	}
 }
-
-

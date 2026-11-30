@@ -30,4 +30,3 @@ type RuleSeedRepository interface {
 	UpsertFederatedService(ctx context.Context, tx pgx.Tx, slug, description string) (string, error)
 	ReplaceServiceRules(ctx context.Context, tx pgx.Tx, serviceID, revision string, compiledRules []rules.CompiledRuleWithTuples) error
 }
-

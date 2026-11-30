@@ -68,7 +68,8 @@ func runReaperCmd(cmd *cobra.Command, _ []string) error {
 		shutdownTimeout: cfg.Server.GracefulShutdownTimeout,
 		cleanups:        cleanups,
 	}.run(ctx, component{
-		name: "reaper",
+		name:    "reaper",
+		oneShot: true,
 		run: func(runCtx context.Context) error {
 			logger.InfoContext(runCtx, "Reclaiming stale rows...", "stale_timeout", cfg.Worker.StaleTimeout.String())
 			count, err := workRepo.ReclaimStale(runCtx, cfg.Worker.StaleTimeout)
