@@ -4,10 +4,12 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -61,21 +63,21 @@ func customValidArgs() func(cmd *cobra.Command, args []string) error {
 	}
 }
 
-func resolveMigrateDSN(cmd *cobra.Command) (string, error) {
+func resolveMigrateDSN(cmd *cobra.Command) (string, time.Duration, error) {
 	if cmd.Flags().Changed("dsn") {
 		dsn, _ := cmd.Flags().GetString("dsn")
 		if strings.TrimSpace(dsn) == "" {
-			return "", fmt.Errorf("explicit --dsn cannot be empty")
+			return "", 0, fmt.Errorf("explicit --dsn cannot be empty")
 		}
-		return dsn, nil
+		return dsn, 0, nil
 	}
 
 	cfg, err := config.LoadConfigFor(cmd, config.ComponentPostgres)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	pgCfg := cfg.Postgres.ToClientConfig()
-	return pgCfg.DSN(), nil
+	return pgCfg.DSN(), pgCfg.ConnectTimeout, nil
 }
 
 func runMigrate() func(cmd *cobra.Command, args []string) error {
@@ -90,12 +92,12 @@ func runMigrate() func(cmd *cobra.Command, args []string) error {
 			version, _ = strconv.Atoi(args[1])
 		}
 
-		dsn, err := resolveMigrateDSN(cmd)
+		dsn, connectTimeout, err := resolveMigrateDSN(cmd)
 		if err != nil {
 			return err
 		}
 
-		return migrate(commandContext(cmd), dsn, command, version)
+		return migrate(commandContext(cmd), dsn, connectTimeout, command, version)
 	}
 }
 
@@ -103,16 +105,16 @@ func init() {
 	migrateCmd.Flags().String("dsn", "", "PostgreSQL DSN connection string (defaults to configured PostgreSQL settings when omitted)")
 }
 
-func migrate(ctx context.Context, dsn, command string, version int) error {
+func migrate(ctx context.Context, dsn string, connectTimeout time.Duration, command string, version int) error {
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return fmt.Errorf("failed to parse postgres config")
 	}
 
-	connectTimeout := postgres.EffectiveConnectTimeout(poolCfg.ConnConfig.ConnectTimeout)
-	poolCfg.ConnConfig.ConnectTimeout = connectTimeout
+	effectiveTimeout := postgres.EffectiveConnectTimeout(cmp.Or(connectTimeout, poolCfg.ConnConfig.ConnectTimeout))
+	poolCfg.ConnConfig.ConnectTimeout = effectiveTimeout
 
-	startupCtx, cancelStartup := context.WithTimeout(ctx, connectTimeout)
+	startupCtx, cancelStartup := context.WithTimeout(ctx, effectiveTimeout)
 	defer cancelStartup()
 
 	pool, err := pgxpool.NewWithConfig(startupCtx, poolCfg)

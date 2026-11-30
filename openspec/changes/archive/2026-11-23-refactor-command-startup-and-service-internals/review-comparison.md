@@ -4,7 +4,7 @@
 
 Captured after completing tasks 1–8 and running the initial verification suite, before any post-capture corrective edits:
 
-- **Location:** `/home/daniel.arndt@canonical.com/.hermes/profiles/corporate-coder/cache/scratch/issue120-first-impl/` (outside worktree, secret-free)
+- **Location:** `<scratch>/issue120-first-impl/` (outside worktree, secret-free)
 - **Branch:** `refactor/120-standardize-startup`
 - **Base / HEAD:** `8b90571d980d17bf1f6940795a1c63ca79362e31`
 - **Toolchain:** `go1.26.10 linux/amd64`, `golangci-lint 2.12.2`, `openspec 1.8.0`

@@ -115,11 +115,12 @@ func TestResolveMigrateDSN(t *testing.T) {
 		t.Setenv("POSTGRES_HOST", "")
 		t.Setenv("POSTGRES_CONNECT_TIMEOUT", "0s")
 		cmd := newTestMigrateCmd()
-		require.NoError(t, cmd.Flags().Set("dsn", "postgres://u:p@localhost:5432/db"))
+		require.NoError(t, cmd.Flags().Set("dsn", "postgres://u:***@localhost:5432/db"))
 
-		dsn, err := resolveMigrateDSN(cmd)
+		dsn, connectTimeout, err := resolveMigrateDSN(cmd)
 		require.NoError(t, err)
-		assert.Equal(t, "postgres://u:p@localhost:5432/db", dsn)
+		assert.Equal(t, "postgres://u:***@localhost:5432/db", dsn)
+		assert.Zero(t, connectTimeout)
 	})
 
 	t.Run("explicit empty dsn fails without fallback", func(t *testing.T) {
@@ -127,7 +128,7 @@ func TestResolveMigrateDSN(t *testing.T) {
 		cmd := newTestMigrateCmd()
 		require.NoError(t, cmd.Flags().Set("dsn", "   "))
 
-		_, err := resolveMigrateDSN(cmd)
+		_, _, err := resolveMigrateDSN(cmd)
 		require.ErrorContains(t, err, "explicit --dsn cannot be empty")
 	})
 
@@ -137,8 +138,9 @@ func TestResolveMigrateDSN(t *testing.T) {
 		t.Setenv("POSTGRES_CONNECT_TIMEOUT", "3s")
 		cmd := newTestMigrateCmd()
 
-		dsn, err := resolveMigrateDSN(cmd)
+		dsn, connectTimeout, err := resolveMigrateDSN(cmd)
 		require.NoError(t, err)
+		assert.Equal(t, 3*time.Second, connectTimeout)
 
 		parsed, err := pgxpool.ParseConfig(dsn)
 		require.NoError(t, err)
@@ -147,17 +149,27 @@ func TestResolveMigrateDSN(t *testing.T) {
 		assert.Equal(t, 3*time.Second, parsed.ConnConfig.ConnectTimeout)
 	})
 
+	t.Run("omitted dsn preserves sub-second connect timeout", func(t *testing.T) {
+		t.Setenv("POSTGRES_HOST", "db.internal")
+		t.Setenv("POSTGRES_CONNECT_TIMEOUT", "250ms")
+		cmd := newTestMigrateCmd()
+
+		_, connectTimeout, err := resolveMigrateDSN(cmd)
+		require.NoError(t, err)
+		assert.Equal(t, 250*time.Millisecond, connectTimeout)
+	})
+
 	t.Run("omitted dsn with invalid postgres config fails", func(t *testing.T) {
 		t.Setenv("POSTGRES_CONNECT_TIMEOUT", "0s")
 		cmd := newTestMigrateCmd()
 
-		_, err := resolveMigrateDSN(cmd)
+		_, _, err := resolveMigrateDSN(cmd)
 		require.ErrorContains(t, err, "connect_timeout")
 	})
 }
 
 func TestMigrate_InvalidDSNRedactsSecretsAndStalledServerHonorsTimeout(t *testing.T) {
-	err := migrate(context.Background(), "not a valid dsn password=sentinel-secret", "up", -1)
+	err := migrate(context.Background(), "not a valid dsn password=sentinel-secret", 0, "up", -1)
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "sentinel-secret")
 
@@ -175,7 +187,7 @@ func TestMigrate_InvalidDSNRedactsSecretsAndStalledServerHonorsTimeout(t *testin
 	}()
 
 	start := time.Now()
-	err = migrate(context.Background(), "postgres://authz:pw@"+ln.Addr().String()+"/db?sslmode=disable&connect_timeout=1", "up", -1)
+	err = migrate(context.Background(), "postgres://authz:***@"+ln.Addr().String()+"/db?sslmode=disable", 150*time.Millisecond, "up", -1)
 	require.Error(t, err)
-	assert.Less(t, time.Since(start), 3*time.Second)
+	assert.Less(t, time.Since(start), 2*time.Second)
 }

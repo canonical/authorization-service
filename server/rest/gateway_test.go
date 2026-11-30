@@ -4,10 +4,14 @@
 package rest
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -161,4 +165,48 @@ func TestGateway_TraceAndRequestCorrelation_NoDuplicateRequestID(t *testing.T) {
 	entry := decodeLogLine(t, buf.Bytes())
 	assert.Equal(t, "HTTP request", entry["msg"])
 	assert.Equal(t, "req-gateway-corr-1", entry["request_id"])
+}
+
+func TestGateway_Shutdown_ForcesCloseOnExpiredContext(t *testing.T) {
+	logger, _ := testutil.CapturingLogger(t)
+	gw, err := NewGateway(stubServerConfig{addr: "127.0.0.1:0"}, metrics.NewRegistry(), logger)
+	require.NoError(t, err)
+
+	reqStarted := make(chan struct{})
+	releaseReq := make(chan struct{})
+	t.Cleanup(func() { close(releaseReq) })
+
+	gw.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(reqStarted)
+		<-releaseReq
+		w.WriteHeader(http.StatusOK)
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- gw.server.Serve(ln)
+	}()
+
+	clientErrCh := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.Get("http://" + ln.Addr().String() + "/slow")
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		clientErrCh <- reqErr
+	}()
+
+	<-reqStarted
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err = gw.Shutdown(shutdownCtx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, <-serveErrCh, http.ErrServerClosed)
+
+	clientErr := <-clientErrCh
+	require.Error(t, clientErr)
+	assert.False(t, errors.Is(clientErr, context.DeadlineExceeded))
 }

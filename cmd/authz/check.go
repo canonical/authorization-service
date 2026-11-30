@@ -116,24 +116,24 @@ func runCheck(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to setup telemetry: %w", err)
 	}
+
+	var integrations *config.Integrations
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.GracefulShutdownTimeout)
 		defer cancel()
+		if integrations != nil {
+			_ = integrations.CleanupIntegrations(shutdownCtx, logger)
+		}
 		if shutdownErr := tracerShutdown(shutdownCtx); shutdownErr != nil {
 			logger.ErrorContext(shutdownCtx, "Failed to shutdown telemetry", "error", shutdownErr)
 		}
 	}()
 
 	// Initialize integrations and services
-	integrations, err := config.InitializeIntegrations(ctx, cfg, logger, tracer)
+	integrations, err = config.InitializeIntegrations(ctx, cfg, logger, tracer)
 	if err != nil {
 		return fmt.Errorf("failed to initialize integrations: %w", err)
 	}
-	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.GracefulShutdownTimeout)
-		defer cancel()
-		_ = integrations.CleanupIntegrations(cleanupCtx, logger)
-	}()
 
 	// This is a one-off debugging command, not continuously scraped, so the registry is discarded.
 	services := integrations.InitializeServices(tracer, logger, metrics.NewRegistry())
