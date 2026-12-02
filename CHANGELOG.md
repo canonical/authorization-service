@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.3.0](https://github.com/canonical/authorization-service/compare/v2.2.0...v2.3.0) (2026-12-02)
+
+
+### Features
+
+* **authz:** add offline authz validate, write-model --dry-run, and model/rules cross-validation ([a1bc429](https://github.com/canonical/authorization-service/commit/a1bc429bb39b76ddd8b925d728748e60113ba144))
+* **authz:** add offline authz validate, write-model --dry-run, and model/rules cross-validation ([#133](https://github.com/canonical/authorization-service/issues/133)) ([c4cc41b](https://github.com/canonical/authorization-service/commit/c4cc41b9ec68480d32c8893e8a8db125988e3468))
+* **federate:** allow portal users to access tenant-service /me/tenants ([#132](https://github.com/canonical/authorization-service/issues/132)) ([f491161](https://github.com/canonical/authorization-service/commit/f4911610da29ed5db901026168738ae742aa80d9))
+
+
+### Bug Fixes
+
+* **authz:** address PR [#133](https://github.com/canonical/authorization-service/issues/133) review feedback ([526e3c5](https://github.com/canonical/authorization-service/commit/526e3c5d7856293db72edb9bf85c765797ba2a18))
+
 ## [2.2.0](https://github.com/canonical/authorization-service/compare/v2.1.0...v2.2.0) (2026-11-25)
 
 
