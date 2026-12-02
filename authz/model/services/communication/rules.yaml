@@ -1,0 +1,130 @@
+version: "1"
+service: communication
+revision: "2026.12.02.0"
+description: |
+  Route protection rules for the Portal Communication app.
+
+rules:
+  # ─── Pages (SPA shell) ──────────────────────────────────────────────────────
+  - method: GET
+    match: '/communication'
+    priority: 2000
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  - method: GET
+    match: '/communication/**'
+    priority: 2000
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  # ─── API catch-all: GET only, writes are listed per area ────────────────────
+  - method: GET
+    match: '/communication/api/**'
+    priority: 1000
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  # ─── Templates ──────────────────────────────────────────────────────────────
+  - method: POST
+    match: '/communication/api/template'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  # inline-style
+  - method: POST
+    match: '/communication/api/template/**'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  - method: PUT
+    match: '/communication/api/template/**'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  - method: DELETE
+    match: '/communication/api/template/**'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  # ─── Email send and receive ─────────────────────────────────────────────────
+  - method: POST
+    match: '/communication/api/email/**'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  # ─── Domains ────────────────────────────────────────────────────────────────
+  - method: POST
+    match: '/communication/api/domain'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  - method: DELETE
+    match: '/communication/api/domain/**'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  # ─── Email addresses ────────────────────────────────────────────────────────
+  - method: POST
+    match: '/communication/api/emailAddress'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  - method: PUT
+    match: '/communication/api/emailAddress/**'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
+
+  - method: DELETE
+    match: '/communication/api/emailAddress/**'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
