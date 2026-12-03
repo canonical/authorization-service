@@ -17,7 +17,7 @@
 ## 4. Domain Models and Model Inspector (`internal/model/permissions`)
 
 - [ ] 4.1 Add `Tenant` to `WorkRow`/`ClaimedRow` and role/grant domain structs in `internal/model/permissions/work.go` and `internal/model/permissions/management.go`, and verify unit tests in `internal/model/permissions/work_test.go` pass.
-- [ ] 4.2 Create `ModelInspector` in `internal/model/permissions/model_inspector.go` with unit tests in `internal/model/permissions/model_inspector_test.go` verifying catalog extraction, `can_grant` expansion, and `tenant_match` detection.
+- [ ] 4.2 Create `ModelInspector` in `internal/model/permissions/model_inspector.go` with unit tests in `internal/model/permissions/model_inspector_test.go` verifying catalog extraction, concentric implied relation and `can_grant` expansion, and `tenant_match` detection.
 
 ## 5. PostgreSQL Repositories (`internal/repository`)
 

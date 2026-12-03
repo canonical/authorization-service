@@ -106,18 +106,18 @@ Before enqueueing `POST` or `DELETE` on `/api/v1/roles/{role_id}/permissions` or
 - **THEN** `serve` rejects the request with HTTP `400 Bad Request` / gRPC `InvalidArgument` before accessing the work queue
 
 ### Requirement: Role Permission Listing and Natural-Key Revocation
-The service SHALL expose `GET /api/v1/roles/{role_id}/permissions` backed by the permission projection table, supporting cursor pagination (`after`, `page_size`) and optional filters (`resource_type`, `resource_id`, `permission_type`), and `DELETE /api/v1/roles/{role_id}/permissions` accepting 1 to 50 natural-key items `(resource_type, resource_id, permission_type)`.
+The service SHALL expose `GET /api/v1/roles/{role_id}/permissions` with cursor pagination (`after`, `page_size`) and filters (`resource_type`, `resource_id`, `permission_type`, `exact`), expanding `permission_type` across implied concentric relations unless `exact=true`, and `DELETE /api/v1/roles/{role_id}/permissions` for 1 to 50 natural-key items.
 
 #### Scenario: Filtering and paginating permissions granted to a role
-- **WHEN** an authenticated caller invokes `GET /api/v1/roles/{role_id}/permissions` for an active role in the caller's tenant with optional `resource_type`, `resource_id`, `permission_type`, `after`, and `page_size` parameters
-- **THEN** `serve` returns HTTP `200 OK` with matching permissions ordered by cursor sequence and `next_cursor` for subsequent pages
+- **WHEN** an authenticated caller invokes `GET /api/v1/roles/{role_id}/permissions` for an active role in the caller's tenant with optional `resource_type`, `resource_id`, `permission_type`, `exact`, `after`, and `page_size` parameters
+- **THEN** `serve` returns HTTP `200 OK` with matching permissions (expanding implied concentric relations by default or matching literal `relation` when `exact=true`) ordered by cursor sequence with `next_cursor`
 
 #### Scenario: Revoking role permissions by natural key
 - **WHEN** an authorized caller invokes `DELETE /api/v1/roles/{role_id}/permissions` with 1 to 50 valid `(resource_type, resource_id, permission_type)` items that pass payload inspection
 - **THEN** `serve` enqueues the delete operations and returns HTTP `202 Accepted` with an `operation_id`
 
 ### Requirement: User Permission Listing and Authorized Resource Search
-The service SHALL expose `GET /api/v1/users/{user_id}/permissions` returning both direct user grants (`source = "direct"`) and grants inherited from active roles assigned to the user (`source = "role"`, `source_role_id`), supporting cursor pagination and filters (`resource_type`, `resource_id`, `permission_type`, `source`). When `permission_type=can_grant` is requested, `serve` MUST resolve `can_grant` to each resource type's satisfying stored relations from the active model.
+The service SHALL expose `GET /api/v1/users/{user_id}/permissions` returning direct grants (`source = "direct"`) and active role-inherited grants (`source = "role"`, `source_role_id`), with cursor pagination and filters (`resource_type`, `resource_id`, `permission_type`, `source`, `exact`). Unless `exact=true`, `serve` MUST expand `permission_type` (including `can_grant`) to all concentric stored relations that satisfy it in the active model.
 
 #### Scenario: User lists own direct and role-inherited permissions
 - **WHEN** a caller with `sub == user_id` invokes `GET /api/v1/users/{user_id}/permissions`
@@ -126,6 +126,10 @@ The service SHALL expose `GET /api/v1/users/{user_id}/permissions` returning bot
 #### Scenario: Authorized search for grantable resources via can_grant filter
 - **WHEN** a caller invokes `GET /api/v1/users/{user_id}/permissions?resource_type=svc-x/contract&permission_type=can_grant` (or without `resource_type`)
 - **THEN** `serve` resolves `can_grant` to the underlying stored relation(s) defined in the authorization model (such as `can_delete` or `can_administer`) and returns cursor-paginated resources the user can grant
+
+#### Scenario: Implied concentric relation match versus exact filter mode
+- **WHEN** a user holds stored `can_delete` on `svc-x/contract:1` (where `can_view` includes `can_edit` and `can_delete`) and invokes `GET /api/v1/users/{user_id}/permissions?resource_type=svc-x/contract&permission_type=can_view`
+- **THEN** `serve` returns `svc-x/contract:1` (`permission_type = "can_delete"`) by default, and omits it when `exact=true` is set
 
 #### Scenario: Non-admin caller denied when reading another user's permissions
 - **WHEN** a caller invokes `GET /api/v1/users/{other_user_id}/permissions` where `other_user_id != sub` and the caller lacks `can_edit` on `tenant:{org}` (when multitenancy is enabled)
