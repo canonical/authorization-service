@@ -5,36 +5,50 @@ package authz
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 
-	openfga "github.com/openfga/go-sdk"
 	"github.com/openfga/go-sdk/client"
 	"github.com/openfga/go-sdk/credentials"
-	"github.com/openfga/language/pkg/go/transformer"
 	"github.com/spf13/cobra"
-	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/canonical/authorization-service/authz/model"
 	"github.com/canonical/authorization-service/config"
+	authzservice "github.com/canonical/authorization-service/internal/service/authz"
 	"github.com/canonical/authorization-service/internal/version"
 )
-
 // writeModelCmd represents the write-model command
 var writeModelCmd = &cobra.Command{
-	Use:   "write-model <store-id>",
+	Use:   "write-model [store-id]",
 	Short: "Write the OpenFGA authorization model to the OpenFGA instance",
 	Long: `Write the OpenFGA authorization model to the OpenFGA instance.
 This command compiles the modular authorization model from the embedded authz/model/ core manifest (fga.mod)
-and uploads it to the specified OpenFGA store.`,
-	Args: cobra.ExactArgs(1),
+and uploads it to the specified OpenFGA store.
+
+Use --dry-run to validate the OpenFGA model and route rules offline without requiring a store ID or OpenFGA configuration.`,
+	Args: cobra.MaximumNArgs(1),
 	RunE: writeModel,
+}
+
+func init() {
+	writeModelCmd.Flags().Bool("dry-run", false, "Only validate the OpenFGA model and route rules without uploading to OpenFGA")
+	writeModelCmd.Flags().StringP("dir", "d", "", "Directory containing fga.mod and services/ to validate (only valid with --dry-run)")
 }
 
 // writeModel is the handler for the write-model command
 func writeModel(cmd *cobra.Command, args []string) error {
+	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	if dryRun {
+		return runAuthzValidate(cmd, args)
+	}
+
+	if cmd.Flags().Changed("dir") {
+		return fmt.Errorf("the --dir / -d flag can only be used during dry-run validation")
+	}
+
+	if len(args) == 0 || args[0] == "" {
+		return fmt.Errorf("store-id is required when not running with --dry-run")
+	}
 	storeID := args[0]
 
 	cfg, err := config.LoadConfigFor(cmd,
@@ -57,61 +71,6 @@ func writeModel(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// compileModularModel reads fga.mod from ModelFS, resolves its content files, and compiles
-// them programmatically using the OpenFGA transformer package into a single authorization model.
-func compileModularModel() (*openfga.WriteAuthorizationModelRequest, error) {
-	// Read the manifest file fga.mod
-	modData, err := model.ModelFS.ReadFile("fga.mod")
-	if err != nil {
-		return nil, fmt.Errorf("failed to read fga.mod from embedded FS: %w", err)
-	}
-
-	// Parse fga.mod
-	modFile, err := transformer.TransformModFile(string(modData))
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse fga.mod: %w", err)
-	}
-
-	schemaVersion := modFile.Schema.Value
-	var modules []transformer.ModuleFile
-
-	// Load each module file listed in the manifest
-	for _, fileProp := range modFile.Contents.Value {
-		relPath := fileProp.Value
-		// Resolve the module path relative to the root folder
-		fullPath := filepath.Clean(relPath)
-
-		content, err := model.ModelFS.ReadFile(fullPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read module file %s from embedded FS: %w", fullPath, err)
-		}
-
-		modules = append(modules, transformer.ModuleFile{
-			Name:     relPath,
-			Contents: string(content),
-		})
-	}
-
-	// Compile modules into a single AuthorizationModel
-	parsedAuthModel, err := transformer.TransformModuleFilesToModel(modules, schemaVersion)
-	if err != nil {
-		return nil, fmt.Errorf("failed to compile modular files to model: %w", err)
-	}
-
-	// Marshal compiled model to JSON, and then unmarshal it into SDK request
-	protoBytes, err := protojson.Marshal(parsedAuthModel)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal proto to JSON: %w", err)
-	}
-
-	var request openfga.WriteAuthorizationModelRequest
-	if err := json.Unmarshal(protoBytes, &request); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal into SDK request: %w", err)
-	}
-
-	return &request, nil
-}
-
 // WriteAuthorizationModel writes the authorization model to OpenFGA
 func WriteAuthorizationModel(ctx context.Context, storeID string, cfg *config.Config, logger *slog.Logger) error {
 
@@ -125,7 +84,7 @@ func WriteAuthorizationModel(ctx context.Context, storeID string, cfg *config.Co
 	)
 
 	// Compile the modular model from the embedded FS
-	body, err := compileModularModel()
+	_, body, err := authzservice.CompileModularModelFromFS(model.ModelFS)
 	if err != nil {
 		return fmt.Errorf("failed to compile modular authorization model: %w", err)
 	}

@@ -1,0 +1,214 @@
+// Copyright 2026 Canonical Ltd.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package authz
+
+import (
+	"testing"
+	"testing/fstest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/canonical/authorization-service/authz/model"
+	modelrules "github.com/canonical/authorization-service/internal/model/rules"
+)
+
+func baseValidModelFS() fstest.MapFS {
+	return fstest.MapFS{
+		"fga.mod": &fstest.MapFile{
+			Data: []byte("schema: \"1.2\"\ncontents:\n  - core/core.fga\n  - services/support/support.fga\n"),
+		},
+		"core/core.fga": &fstest.MapFile{
+			Data: []byte("module core\n\ntype user\n\ntype role\n  relations\n    define assignee: [user]\n"),
+		},
+		"services/support/support.fga": &fstest.MapFile{
+			Data: []byte("module support\n\ntype support/feature\n  relations\n    define can_access: [user]\n"),
+		},
+		"services/support/rules.yaml": &fstest.MapFile{
+			Data: []byte(`version: "1"
+service: support
+revision: "2026.11.01.1"
+rules:
+  - method: GET
+    match: /support/api
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: support/feature
+        object_resource_id: kb
+`),
+		},
+	}
+}
+
+func TestValidateModelAndRulesFS_EmbeddedModelFS(t *testing.T) {
+	err := ValidateModelAndRulesFS(model.ModelFS, nil)
+	assert.NoError(t, err)
+}
+
+func TestValidateModelAndRulesFS_ValidMapFS(t *testing.T) {
+	err := ValidateModelAndRulesFS(baseValidModelFS(), nil)
+	assert.NoError(t, err)
+}
+
+func TestValidateModelAndRulesFS_InvalidFGAMod(t *testing.T) {
+	fsys := baseValidModelFS()
+	fsys["fga.mod"] = &fstest.MapFile{Data: []byte("not valid mod yaml: [")}
+
+	err := ValidateModelAndRulesFS(fsys, nil)
+	assert.ErrorContains(t, err, "failed to parse fga.mod")
+}
+
+func TestValidateModelAndRulesFS_BrokenFGASyntax(t *testing.T) {
+	fsys := baseValidModelFS()
+	fsys["services/support/support.fga"] = &fstest.MapFile{Data: []byte("module support\nthis is not valid fga syntax")}
+
+	err := ValidateModelAndRulesFS(fsys, nil)
+	assert.ErrorContains(t, err, "failed to compile modular files to model")
+}
+
+func TestValidateModelAndRulesFS_OrphanFGAFile(t *testing.T) {
+	fsys := baseValidModelFS()
+	fsys["services/orphan/orphan.fga"] = &fstest.MapFile{Data: []byte("module orphan\n\ntype orphan/item\n")}
+
+	err := ValidateModelAndRulesFS(fsys, nil)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, `orphan .fga module file "services/orphan/orphan.fga" is not listed in fga.mod`)
+}
+
+func TestValidateModelAndRulesFS_CrossCheckErrors(t *testing.T) {
+	t.Run("unknown objectResourceType", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte(`version: "1"
+service: support
+revision: "1.0"
+rules:
+  - method: GET
+    match: /support/api
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: support/nonexistent
+        object_resource_id: kb
+`),
+		}
+
+		err := ValidateModelAndRulesFS(fsys, nil)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `objectResourceType "support/nonexistent" is not defined in the OpenFGA model`)
+	})
+
+	t.Run("unknown userResourceType", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte(`version: "1"
+service: support
+revision: "1.0"
+rules:
+  - method: GET
+    match: /support/api
+    tuples:
+      - user_resource_type: ghost
+        permission: can_access
+        object_resource_type: support/feature
+        object_resource_id: kb
+`),
+		}
+
+		err := ValidateModelAndRulesFS(fsys, nil)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `userResourceType "ghost" is not defined in the OpenFGA model`)
+	})
+
+	t.Run("unknown permission on valid objectResourceType", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte(`version: "1"
+service: support
+revision: "1.0"
+rules:
+  - method: GET
+    match: /support/api
+    tuples:
+      - user_resource_type: user
+        permission: can_fly
+        object_resource_type: support/feature
+        object_resource_id: kb
+`),
+		}
+
+		err := ValidateModelAndRulesFS(fsys, nil)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `permission "can_fly" is not defined on type "support/feature"`)
+	})
+
+	t.Run("3-segment multitenant objectResourceType falls back to serviceSlug/type", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte(`version: "1"
+service: support
+revision: "1.0"
+rules:
+  - method: GET
+    match: /support/api
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: tenantX/support/feature
+        object_resource_id: kb
+`),
+		}
+
+		err := ValidateModelAndRulesFS(fsys, nil)
+		assert.NoError(t, err)
+	})
+
+	t.Run("leading-slash 3-segment type does not falsely resolve via fallback", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		authModel, _, err := CompileModularModelFromFS(fsys)
+		require.NoError(t, err)
+
+		err = CrossValidateRulesWithModel(authModel, []modelrules.SeedFile{
+			{
+				Service:  "support",
+				FilePath: "services/support/rules.yaml",
+				Rules: []modelrules.SeedRule{
+					{
+						Method: "GET",
+						Match:  "/support/api",
+						Tuples: []modelrules.SeedTuple{
+							{
+								UserResourceType:   "user",
+								Permission:         "can_access",
+								ObjectResourceType: "/support/feature",
+								ObjectResourceId:   "kb",
+							},
+						},
+					},
+				},
+			},
+		})
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `objectResourceType "/support/feature" is not defined in the OpenFGA model`)
+	})
+}
+
+func TestFindOrphanFGAFiles_NilModFile(t *testing.T) {
+	orphans, err := FindOrphanFGAFiles(baseValidModelFS(), nil)
+	assert.Nil(t, orphans)
+	assert.ErrorContains(t, err, "modFile cannot be nil")
+}
+
+func TestValidateModelAndRulesFS_PreservesOrphanErrorOnInvalidYAML(t *testing.T) {
+	fsys := baseValidModelFS()
+	fsys["services/orphan/orphan.fga"] = &fstest.MapFile{Data: []byte("module orphan\n\ntype orphan/item\n")}
+	fsys["services/support/rules.yaml"] = &fstest.MapFile{Data: []byte("version: [broken yaml")}
+
+	err := ValidateModelAndRulesFS(fsys, nil)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, `orphan .fga module file "services/orphan/orphan.fga" is not listed in fga.mod`)
+	assert.ErrorContains(t, err, "failed to parse YAML")
+}

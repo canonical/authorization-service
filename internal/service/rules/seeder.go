@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -62,19 +63,41 @@ func LoadSeedFilesFromFS(fsys fs.FS, root string) ([]rules.SeedFile, error) {
 	return files, nil
 }
 
-// ValidateSeedFile validates the content of a SeedFile against structural requirements.
+// ValidationErrors aggregates multiple validation errors from a single pass.
+type ValidationErrors struct {
+	Errors []error
+}
+
+func (e *ValidationErrors) Error() string {
+	msgs := make([]string, len(e.Errors))
+	for i, err := range e.Errors {
+		msgs[i] = err.Error()
+	}
+	return strings.Join(msgs, "; ")
+}
+
+func (e *ValidationErrors) Unwrap() []error {
+	return e.Errors
+}
+
+var rePlaceholder = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
+
+// ValidateSeedFile validates the content of a SeedFile against structural and semantic requirements,
+// collecting all detected issues in a single pass.
 func ValidateSeedFile(f rules.SeedFile) error {
+	var errs []error
+
 	if f.Version != "1" {
-		return fmt.Errorf("invalid version %q (must be \"1\") in file %s", f.Version, f.FilePath)
+		errs = append(errs, fmt.Errorf("invalid version %q (must be \"1\") in file %s", f.Version, f.FilePath))
 	}
 	if f.Service == "" {
-		return fmt.Errorf("service slug cannot be empty in file %s", f.FilePath)
+		errs = append(errs, fmt.Errorf("service slug cannot be empty in file %s", f.FilePath))
 	}
 	if f.Revision == "" {
-		return fmt.Errorf("revision cannot be empty in file %s", f.FilePath)
+		errs = append(errs, fmt.Errorf("revision cannot be empty in file %s", f.FilePath))
 	}
 	if len(f.Rules) == 0 {
-		return fmt.Errorf("file %s must contain at least one rule", f.FilePath)
+		errs = append(errs, fmt.Errorf("file %s must contain at least one rule", f.FilePath))
 	}
 
 	seenRules := make(map[string]bool)
@@ -90,45 +113,46 @@ func ValidateSeedFile(f rules.SeedFile) error {
 
 	for idx, r := range f.Rules {
 		if !validMethods[r.Method] {
-			return fmt.Errorf("invalid HTTP method %q at rule %d in file %s", r.Method, idx, f.FilePath)
+			errs = append(errs, fmt.Errorf("invalid HTTP method %q at rule %d in file %s", r.Method, idx, f.FilePath))
 		}
 		if r.Match == "" {
-			return fmt.Errorf("match path cannot be empty at rule %d in file %s", idx, f.FilePath)
-		}
-		if !strings.HasPrefix(r.Match, "/") {
-			return fmt.Errorf("match path %q at rule %d must start with '/' in file %s", r.Match, idx, f.FilePath)
+			errs = append(errs, fmt.Errorf("match path cannot be empty at rule %d in file %s", idx, f.FilePath))
+		} else {
+			if !strings.HasPrefix(r.Match, "/") {
+				errs = append(errs, fmt.Errorf("match path %q at rule %d must start with '/' in file %s", r.Match, idx, f.FilePath))
+			}
+			if strings.ContainsFunc(r.Match, unicode.IsSpace) {
+				errs = append(errs, fmt.Errorf("rule match %q at rule %d is invalid: whitespace is not allowed in file %s", r.Match, idx, f.FilePath))
+			}
 		}
 		if len(r.Tuples) == 0 {
-			return fmt.Errorf("rule %d (%s %s) in file %s must contain at least one tuple", idx, r.Method, r.Match, f.FilePath)
+			errs = append(errs, fmt.Errorf("rule %d (%s %s) in file %s must contain at least one tuple", idx, r.Method, r.Match, f.FilePath))
 		}
 
 		// Check well-formed and balanced placeholders
 		if err := checkWellFormedPlaceholders(r.Match); err != nil {
-			return fmt.Errorf("rule match %q is invalid: %w", r.Match, err)
+			errs = append(errs, fmt.Errorf("rule match %q is invalid: %w", r.Match, err))
 		}
 
 		// Check duplicate rules (method + match)
 		ruleKey := fmt.Sprintf("%s:%s", r.Method, r.Match)
 		if seenRules[ruleKey] {
-			return fmt.Errorf("duplicate rule %s at rule %d in file %s", ruleKey, idx, f.FilePath)
+			errs = append(errs, fmt.Errorf("duplicate rule %s at rule %d in file %s", ruleKey, idx, f.FilePath))
 		}
 		seenRules[ruleKey] = true
 
 		// Check wildcard position (must only appear at the end of the path)
-		if strings.Contains(r.Match, "**") {
-			if !strings.HasSuffix(r.Match, "**") {
-				return fmt.Errorf("rule match %q is invalid: wildcard '**' must be terminal", r.Match)
-			}
+		if strings.Contains(r.Match, "**") && !strings.HasSuffix(r.Match, "**") {
+			errs = append(errs, fmt.Errorf("rule match %q is invalid: wildcard '**' must be terminal", r.Match))
 		}
 
 		// Find path placeholders and check duplicates
-		rePlaceholder := regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
 		pathPlaceholders := make(map[string]bool)
 		pathPlaceholderMatches := rePlaceholder.FindAllStringSubmatch(r.Match, -1)
 		for _, m := range pathPlaceholderMatches {
 			name := m[1]
 			if pathPlaceholders[name] {
-				return fmt.Errorf("rule match %q is invalid: duplicate placeholder name %q", r.Match, name)
+				errs = append(errs, fmt.Errorf("rule match %q is invalid: duplicate placeholder name %q", r.Match, name))
 			}
 			pathPlaceholders[name] = true
 		}
@@ -144,16 +168,24 @@ func ValidateSeedFile(f rules.SeedFile) error {
 
 		for tIdx, t := range r.Tuples {
 			if t.UserResourceType == "" {
-				return fmt.Errorf("userResourceType cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath)
+				errs = append(errs, fmt.Errorf("userResourceType cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath))
+			} else if f.Service != "" {
+				if err := validateResourceTypeScope(f.Service, t.UserResourceType); err != nil {
+					errs = append(errs, fmt.Errorf("invalid userResourceType %q at rule %d, tuple %d in file %s: %w", t.UserResourceType, idx, tIdx, f.FilePath, err))
+				}
 			}
 			if t.Permission == "" {
-				return fmt.Errorf("permission cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath)
+				errs = append(errs, fmt.Errorf("permission cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath))
 			}
 			if t.ObjectResourceType == "" {
-				return fmt.Errorf("objectResourceType cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath)
+				errs = append(errs, fmt.Errorf("objectResourceType cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath))
+			} else if f.Service != "" {
+				if err := validateResourceTypeScope(f.Service, t.ObjectResourceType); err != nil {
+					errs = append(errs, fmt.Errorf("invalid objectResourceType %q at rule %d, tuple %d in file %s: %w", t.ObjectResourceType, idx, tIdx, f.FilePath, err))
+				}
 			}
 			if t.ObjectResourceId == "" {
-				return fmt.Errorf("objectResourceId cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath)
+				errs = append(errs, fmt.Errorf("objectResourceId cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath))
 			}
 
 			tKey := tupleKey{
@@ -163,29 +195,66 @@ func ValidateSeedFile(f rules.SeedFile) error {
 				objId:    t.ObjectResourceId,
 			}
 			if seenTuples[tKey] {
-				return fmt.Errorf("duplicate tuple %v at rule %d, tuple %d in file %s", tKey, idx, tIdx, f.FilePath)
+				errs = append(errs, fmt.Errorf("duplicate tuple %v at rule %d, tuple %d in file %s", tKey, idx, tIdx, f.FilePath))
 			}
 			seenTuples[tKey] = true
 
 			paramName, isDynamic := classifyObjectID(t.ObjectResourceId)
 
-			// Check wildcard with no other identifiers constraint
-			if strings.Contains(r.Match, "**") && len(pathPlaceholders) == 0 {
-				if isDynamic {
-					return fmt.Errorf("tuple objectResourceId %q is invalid for match %q: dynamic objectResourceId requires at least one named placeholder in the path", t.ObjectResourceId, r.Match)
-				}
-			}
-
-			// If placeholder is used, verify it exists in path
 			if isDynamic {
-				if !pathPlaceholders[paramName] {
-					return fmt.Errorf("tuple objectResourceId %q is invalid for match %q: no such capture group", t.ObjectResourceId, r.Match)
+				if strings.Contains(r.Match, "**") && len(pathPlaceholders) == 0 {
+					errs = append(errs, fmt.Errorf("tuple objectResourceId %q is invalid for match %q: dynamic objectResourceId requires at least one named placeholder in the path", t.ObjectResourceId, r.Match))
+				} else if !pathPlaceholders[paramName] {
+					errs = append(errs, fmt.Errorf("tuple objectResourceId %q is invalid for match %q: no such capture group", t.ObjectResourceId, r.Match))
 				}
 			}
 		}
 	}
 
+	if len(errs) > 0 {
+		return &ValidationErrors{Errors: errs}
+	}
 	return nil
+}
+
+// validateResourceTypeScope checks that a scoped resource type belongs to serviceSlug.
+// Allowed forms:
+//   - "type" (unscoped global/core type)
+//   - "<serviceSlug>/<type>" (2-segment service-scoped type)
+//   - "<tenant>/<serviceSlug>/<type>" (3-segment multitenant service-scoped type)
+func isValidResourceTypeSegment(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	return !strings.ContainsFunc(seg, func(r rune) bool {
+		return unicode.IsSpace(r) || r == ':' || r == '#'
+	})
+}
+
+func validateResourceTypeScope(serviceSlug, resourceType string) error {
+	parts := strings.Split(resourceType, "/")
+	for _, part := range parts {
+		if !isValidResourceTypeSegment(part) {
+			return fmt.Errorf("malformed scoped resource type %q", resourceType)
+		}
+	}
+
+	switch len(parts) {
+	case 1:
+		return nil
+	case 2:
+		if parts[0] != serviceSlug {
+			return fmt.Errorf("scoped namespace %q does not match service %q", parts[0], serviceSlug)
+		}
+		return nil
+	case 3:
+		if parts[1] != serviceSlug {
+			return fmt.Errorf("scoped namespace %q does not match service %q", parts[1], serviceSlug)
+		}
+		return nil
+	default:
+		return fmt.Errorf("malformed scoped resource type %q: too many '/' segments", resourceType)
+	}
 }
 
 func checkWellFormedPlaceholders(match string) error {

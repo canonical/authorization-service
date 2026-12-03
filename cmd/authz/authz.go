@@ -19,4 +19,5 @@ in the OpenFGA authorization system.`,
 func init() {
 	AuthzCmd.AddCommand(checkCmd)
 	AuthzCmd.AddCommand(writeModelCmd)
+	AuthzCmd.AddCommand(validateCmd)
 }

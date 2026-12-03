@@ -1,10 +1,11 @@
-name: Validate Route Rules
+name: Validate Authorization Model and Route Rules
 
 on:
   pull_request:
     paths:
+      - 'authz/model/fga.mod'
+      - 'authz/model/**/*.fga'
       - 'authz/model/services/*/rules.yaml'
-
 jobs:
   validate:
     name: Dry-run Validation
@@ -18,5 +19,8 @@ jobs:
         with:
           go-version: '1.27'
 
-      - name: Run Rules Validation
+      - name: Run Route Rules Validation
         run: go run main.go seed validate
+
+      - name: Run Authorization Model and Route Rules Validation
+        run: go run main.go authz validate

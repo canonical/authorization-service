@@ -148,3 +148,19 @@ Example output:
 > [!TIP]
 > You can also use `./bin/app seed --dry-run` which behaves identically and is also fully independent of environment variables and configurations.
 
+### Full Authorization Model & Route Rules Validation (No environment, DB, or OpenFGA required)
+To validate the modular OpenFGA model (`fga.mod` and `*.fga`), detect orphan `.fga` files not listed in `fga.mod`, validate `rules.yaml` syntax and scoped namespace alignment (`<serviceSlug>/<type>` and `<tenant>/<serviceSlug>/<type>`), and cross-check every `rules.yaml` tuple against the compiled OpenFGA model:
+
+To validate embedded model and rules:
+```bash
+./bin/app authz validate
+```
+
+To validate a custom physical directory containing `fga.mod` and `services/`:
+```bash
+./bin/app authz validate --dir authz/model
+```
+
+> [!TIP]
+> `./bin/app authz write-model --dry-run` (optionally with `--dir <path>`) runs the exact same offline validation pipeline without requiring a `<store-id>` or OpenFGA configuration.
+
