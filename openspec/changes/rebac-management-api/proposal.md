@@ -8,7 +8,7 @@ Portal applications and user interfaces need domain-level APIs to manage roles, 
 
 - Expose gRPC and REST management APIs on `serve` for roles, user-role assignments, role permissions, direct user permissions, permission catalog discovery, and asynchronous operation status.
 - Serve `/api/v1/users/{user_id}/permissions` and `/api/v1/roles/{role_id}/permissions` from one indexed database projection with cursor pagination and filters for resource type, subject, resource identifier, and permission type.
-- Support authorized resource search through `/api/v1/users/{user_id}/permissions?permission_type=can_grant` by resolving computed `can_grant` aliases from the active authorization model.
+- Support model-aware `permission_type` filtering (including `?permission_type=can_grant` authorized search and implied concentric relations such as `can_delete` satisfying `can_view`, with an optional `exact=true` mode) using the active authorization model.
 - Inspect write payloads in `serve` before queueing changes so callers grant permissions only on resources they control and within their tenant.
 - Enqueue all role-assignment and permission mutations into `permission_update_work` and return `202 Accepted` with an operation identifier.
 - Add an optional `tenant` field to `PermissionUpdateEnvelope` and attach `tenant_match` conditions only when the target model relation declares `tenant_match`.
