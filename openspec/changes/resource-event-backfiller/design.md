@@ -92,7 +92,7 @@ flowchart TD
 ### Decision 2: `system_role_templates` and Idempotent Per-Tenant `EnsureSystemRoles`
 - **Choice**:
   - Seed `system_role_templates` (`admin`, `editor`, `viewer`) in SQL migration `00005` and add `is_system BOOLEAN NOT NULL DEFAULT false` to `roles`.
-  - Implement `EnsureSystemRoles(ctx, tenant)` (`INSERT INTO roles (id, tenant, name, description, is_system) ... ON CONFLICT (tenant, name) WHERE deleted_at IS NULL DO NOTHING`) and invoke it on `GET /api/v1/roles` and at the start of `CREATED` resource-event processing in `worker.Processor` (plus during `seed` for `tenant = ""` when `MultitenancyEnabled=false`).
+  - Implement `EnsureSystemRoles(ctx, tenant)` (`INSERT INTO roles (id, tenant, name, description, is_system) ... ON CONFLICT (tenant, name) WHERE deleted_at IS NULL DO NOTHING`) and invoke it on `GET /api/v1/roles`, at the start of `CREATED` resource-event processing in `worker.Processor`, and during `seed` for global scope `tenant = ""`.
   - Update `RebacManagementService` (`UpsertRole` and `DeleteRole`) to return `FailedPrecondition` (`400`) if a caller attempts to delete a role with `is_system = true` or change its `name`.
 - **Rationale**: Tenants arrive dynamically at runtime and require distinct role UUIDs (`role:<uuid>#assignee`) to prevent cross-tenant leakage in OpenFGA; idempotent lazy provisioning handles new tenants, brownfield tenants, and out-of-order events uniformly.
 - **Alternatives Considered**:
@@ -115,7 +115,7 @@ flowchart TD
     }
     ```
     Add `repeated ResourceLifecycleEvent resource_events = 10;` to `PermissionUpdateEnvelope`.
-  - Update `listen.Validator` (`internal/service/listen/validator.go`) to require `len(operations) + len(resource_events) > 0`, validate `object` (`"type:id"`), optional `actor` (`"user:<id>"`), non-empty `tenant` on `resource_events` when `multitenancyEnabled=true`, and enforce that any 2-segment (`<ns>/<type>`) or 3-segment (`<tenant>/<ns>/<type>`) scoped `object` has `<ns> == env.service`.
+  - Update `listen.Validator` (`internal/service/listen/validator.go`) to require `len(operations) + len(resource_events) > 0`, validate `object` (`"type:id"`), optional `actor` (`"user:<id>"`), and optional `tenant` (defaulting to `""` for global scope), and enforce that any 2-segment (`<ns>/<type>`) or 3-segment (`<tenant>/<ns>/<type>`) scoped `object` has `<ns> == env.service`.
 - **Rationale**: Reuses `IngestPermissionUpdate` over gRPC, `permissions.<slug>` Kafka topics, and `permission_update_work` without introducing a second queue or breaking existing producers.
 - **Alternatives Considered**:
   - *Separate Kafka topic and work table for resource events*: Rejected because ordering `CREATED` / `DELETED` events alongside direct `PermissionOperation` updates for the same service stays simpler in one queue.
@@ -124,11 +124,11 @@ flowchart TD
 - **Choice**:
   - For each `CREATED` event in a claimed work row:
     1. Look up `(env.service, object_type)` in `authorization_backfill_mapping` (if missing -> permanent `unmapped_resource_type` failure).
-    2. Call `EnsureSystemRoles(ctx, row.Tenant)` and fetch `(name -> role.id)` for `row.Tenant`.
+    2. Call `EnsureSystemRoles(ctx, env.GetTenant())` and fetch `(name -> role.id)` for `env.GetTenant()`.
     3. Emit `(actor, actor_permission, object)` when both `actor` and `actor_permission` are non-empty, plus `(role:<id>#assignee, permission, object)` for each mapped standard role, attaching `tenant_match` via Phase 1's `ModelInspector` where declared.
-    4. Record the live resource `(row.Tenant, row.Service, object_type, object_id, actor)` in `authorization_resources` during `RecordProcessed`.
+    4. Record the live resource `(env.GetTenant(), row.Service, object_type, object_id, actor)` in `authorization_resources` during `RecordProcessed`.
   - For each `DELETED` event:
-    1. Query `authorization_tuples` for all rows matching `(tenant = row.Tenant, object = event.Object)`.
+    1. Query `authorization_tuples` for all rows matching `(tenant = env.GetTenant(), object = event.Object)`.
     2. Emit OpenFGA deletes for every matched tuple (creator, system roles, custom roles, and direct user grants) and remove matching rows from `authorization_tuples` and `authorization_resources` in `RecordProcessed`.
   - Update `openFGAApplier.ApplyTuples` (`internal/service/worker/applier.go`) to slice combined writes + deletes into sequential chunks of at most 100 items per `fga.Write` call (relying on `ON_DUPLICATE_WRITES_IGNORE` and `ON_MISSING_DELETES_IGNORE` for retry safety across partial chunk failures).
 - **Rationale**: Keeps all tuple state in `authorization_tuples` and OpenFGA synchronized, cleans up manual UI grants automatically on resource deletion, and respects OpenFGA's hard 100-tuple write limit.
@@ -182,7 +182,7 @@ CREATE INDEX idx_backfill_role_mapping_mapping_id
     ON authorization_backfill_role_mapping (mapping_id);
 
 CREATE TABLE authorization_resources (
-    seq_id      BIGINT      GENERATED ALWAYS AS IDENTITY UNIQUE,
+    seq_id      BIGINT      GENERATED ALWAYS AS IDENTITY,
     tenant      TEXT        NOT NULL DEFAULT '',
     service     TEXT        NOT NULL,
     object_type TEXT        NOT NULL,

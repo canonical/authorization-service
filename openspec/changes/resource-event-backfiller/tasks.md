@@ -20,7 +20,7 @@
 
 ## 5. Listener Validation and System Role Protection (`internal/service/listen`, `internal/service/management`)
 
-- [ ] 5.1 Update `internal/service/listen/validator.go` to validate `resource_events` (`CREATED`, `DELETED`), `tenant` presence when multitenancy is enabled, and scoped `<service>/*` namespace isolation, verified by `internal/service/listen/validator_test.go`.
+- [ ] 5.1 Update `internal/service/listen/validator.go` to validate `resource_events` (`CREATED`, `DELETED`), `object` and optional `actor` syntax, and scoped `<service>/*` namespace isolation, verified by `internal/service/listen/validator_test.go`.
 - [ ] 5.2 Update `internal/service/management/service.go` to call `EnsureSystemRoles` on `ListRoles` and reject rename or delete on `is_system = true` roles, verified by `internal/service/management/service_test.go`.
 
 ## 6. Worker Backfill Expansion, Chunking, and Metrics (`internal/metrics`, `internal/service/worker`)
