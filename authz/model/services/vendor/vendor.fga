@@ -1,0 +1,28 @@
+module vendor
+
+# Objects: workspace, vendorManagement, vendorDetails, bankDetails, approvals,
+# groupManagement, vendorCreation, vendorStatus, vendorRisk,
+# invitationCancellation, assessmentHub.
+type vendor/feature
+  relations
+    define can_access: [user, role#assignee, group#member, vendor/group#member]
+
+# Objects: vendor (supplier) ids.
+type vendor/supplier
+  relations
+    define admin: [user]
+    define member: [user]
+    define editor: [vendor/group#member]
+    define can_edit: admin or editor
+
+# Objects: invitation tokens.
+type vendor/invitation
+  relations
+    define claimant: [user]
+    define can_claim: claimant
+
+# Objects: procurementCoE, accountsPayable, accounting, financialController,
+# procurementExecutive, procurementLead, legal, authorizers.
+type vendor/group
+  relations
+    define member: [user, role#assignee]

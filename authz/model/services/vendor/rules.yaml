@@ -1,0 +1,383 @@
+version: "1"
+service: vendor
+revision: "2026.12.07.1"
+description: |
+  Route protection rules for the vendor app, mirroring the Zeus gateway
+  resources, which are exact matches. The API is served under /gateway/vendor
+  (rewritten by the Istio gateway to /vendor/api). Pages and assets come from the
+  frontend and never reach AS. Priorities: 500 area catch-alls, 200 placeholder
+  rules that share a segment count with exact rules, 100 exact rules.
+
+rules:
+  # ─── Vendor self-service (current user) ─────────────────────────────────────
+  - method: GET
+    match: '/gateway/vendor/vendor/current'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: workspace
+
+  - method: GET
+    match: '/gateway/vendor/contact/current'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: workspace
+
+  - method: GET
+    match: '/gateway/vendor/bankAccount/current'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: workspace
+
+  - method: GET
+    match: '/gateway/vendor/entity/current'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: workspace
+
+  - method: GET
+    match: '/gateway/vendor/invitation/current-user/active'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: workspace
+
+  # ─── Invitations ────────────────────────────────────────────────────────────
+  - method: GET
+    match: '/gateway/vendor/invitation'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorManagement
+
+  - method: POST
+    match: '/gateway/vendor/invitation'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorManagement
+
+  - method: GET
+    match: '/gateway/vendor/invitation/{invitationToken}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_claim
+        object_resource_type: vendor/invitation
+        object_resource_id: '{invitationToken}'
+
+  - method: PUT
+    match: '/gateway/vendor/invitation/{invitationToken}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_claim
+        object_resource_type: vendor/invitation
+        object_resource_id: '{invitationToken}'
+
+  - method: POST
+    match: '/gateway/vendor/invitation/{invitationToken}/new-vendor/form'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_claim
+        object_resource_type: vendor/invitation
+        object_resource_id: '{invitationToken}'
+
+  - method: POST
+    match: '/gateway/vendor/invitation/{invitationToken}/cancel'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: invitationCancellation
+
+  # ─── Vendors ────────────────────────────────────────────────────────────────
+  - method: GET
+    match: '/gateway/vendor/vendor/list'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorManagement
+
+  - method: POST
+    match: '/gateway/vendor/vendor'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorCreation
+
+  # Same segment count as /gateway/vendor/vendor/{current,list}, which must win.
+  - method: GET
+    match: '/gateway/vendor/vendor/{vendor}'
+    priority: 200
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorDetails
+
+  - method: PUT
+    match: '/gateway/vendor/vendor/{vendor}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_edit
+        object_resource_type: vendor/supplier
+        object_resource_id: '{vendor}'
+
+  - method: GET
+    match: '/gateway/vendor/vendor/{vendor}/locks'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_edit
+        object_resource_type: vendor/supplier
+        object_resource_id: '{vendor}'
+
+  # ─── Contacts ───────────────────────────────────────────────────────────────
+  - method: GET
+    match: '/gateway/vendor/contact/vendor/{vendor}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorDetails
+
+  - method: POST
+    match: '/gateway/vendor/contact/vendor/{vendor}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_edit
+        object_resource_type: vendor/supplier
+        object_resource_id: '{vendor}'
+
+  - method: PUT
+    match: '/gateway/vendor/contact/vendor/{vendor}/{id}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_edit
+        object_resource_type: vendor/supplier
+        object_resource_id: '{vendor}'
+
+  - method: DELETE
+    match: '/gateway/vendor/contact/vendor/{vendor}/{id}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_edit
+        object_resource_type: vendor/supplier
+        object_resource_id: '{vendor}'
+
+  # ─── Bank accounts ──────────────────────────────────────────────────────────
+  - method: GET
+    match: '/gateway/vendor/bankAccount/vendor/{vendor}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: bankDetails
+
+  - method: POST
+    match: '/gateway/vendor/bankAccount/vendor/{vendor}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_edit
+        object_resource_type: vendor/supplier
+        object_resource_id: '{vendor}'
+
+  - method: PUT
+    match: '/gateway/vendor/bankAccount/vendor/{vendor}/{id}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_edit
+        object_resource_type: vendor/supplier
+        object_resource_id: '{vendor}'
+
+  - method: DELETE
+    match: '/gateway/vendor/bankAccount/vendor/{vendor}/{id}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_edit
+        object_resource_type: vendor/supplier
+        object_resource_id: '{vendor}'
+
+  # ─── Entities ───────────────────────────────────────────────────────────────
+  - method: GET
+    match: '/gateway/vendor/entity'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: approvals
+
+  - method: GET
+    match: '/gateway/vendor/entity/vendor/{vendor}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorDetails
+
+  - method: POST
+    match: '/gateway/vendor/entity/vendor/{vendor}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: approvals
+
+  - method: DELETE
+    match: '/gateway/vendor/entity/vendor/{vendor}/{entity}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: approvals
+
+  # ─── Approvals ──────────────────────────────────────────────────────────────
+  - method: GET
+    match: '/gateway/vendor/approval'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: approvals
+
+  # {vendor}/{edition}/approve, {vendor}/{edition}/reject, {vendor}/approve-all
+  # and {vendor}/reject-all.
+  - method: POST
+    match: '/gateway/vendor/approval/**'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: approvals
+
+  # ─── Tags ───────────────────────────────────────────────────────────────────
+  - method: PUT
+    match: '/gateway/vendor/tag/{vendor}/status'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorStatus
+
+  - method: PUT
+    match: '/gateway/vendor/tag/{vendor}/risk'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorRisk
+
+  - method: PUT
+    match: '/gateway/vendor/tag/{vendor}/supplyComplexity'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: vendorRisk
+
+  # ─── External assessment (Assessment Hub) ───────────────────────────────────
+  - method: POST
+    match: '/gateway/vendor/externalAssessment/vendors/{id}/search'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: assessmentHub
+
+  - method: POST
+    match: '/gateway/vendor/externalAssessment/vendors/{id}/create'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: assessmentHub
+
+  - method: POST
+    match: '/gateway/vendor/externalAssessment/vendors/{id}/not-assessed'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: approvals
+
+  - method: DELETE
+    match: '/gateway/vendor/externalAssessment/vendors/{id}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: assessmentHub
+
+  # ─── Authorization management ───────────────────────────────────────────────
+  - method: GET
+    match: '/gateway/vendor/authorization/group/{group}/user'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: groupManagement
+
+  - method: POST
+    match: '/gateway/vendor/authorization/group/{group}/user'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: groupManagement
+
+  - method: DELETE
+    match: '/gateway/vendor/authorization/group/{group}/user'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: groupManagement
