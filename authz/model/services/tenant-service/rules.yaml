@@ -1,19 +1,10 @@
 version: "1"
 service: tenant-service
-revision: "2026.11.30.1"
+revision: "2026.12.07.1"
 description: |
   Route protection rules for the tenant service.
 
 rules:
-  - method: GET
-    match: '/api/v0/tenants/{tenant_id}'
-    priority: 100
-    tuples:
-      - user_resource_type: user
-        permission: can_view
-        object_resource_type: tenant
-        object_resource_id: '{tenant_id}'
-
   - method: PATCH
     match: '/api/v0/tenants/{tenant_id}'
     priority: 100
@@ -49,16 +40,6 @@ rules:
         permission: assignee
         object_resource_type: role
         object_resource_id: 'admin'
-
-  - method: PATCH
-    match: '/api/v0/tenants/{tenant_id}/users/{user_id}'
-    priority: 100
-    tuples:
-      - user_resource_type: user
-        permission: can_edit
-        object_resource_type: tenant
-        object_resource_id: '{tenant_id}'
-
 
   - method: DELETE
     match: '/api/v0/tenants/{tenant_id}/users/{user_id}'
@@ -101,9 +82,9 @@ rules:
     priority: 100
     tuples:
       - user_resource_type: user
-        permission: assignee
-        object_resource_type: role
-        object_resource_id: 'admin'
+        permission: can_access
+        object_resource_type: service
+        object_resource_id: portal
 
   - method: GET
     match: '/api/v0/tenants'
