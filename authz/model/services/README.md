@@ -54,10 +54,11 @@ To isolate authorization models and resource types to a specific service scope a
 - **Namespace Boundary**: The `serviceSlug` acts as the primary namespace preventing collisions across federated services (e.g., `dummy`).
 
 #### Scoped vs. Unscoped OpenFGA Types
-- **Unscoped OpenFGA Types**: The core module of the model provides global, unscoped OpenFGA types (e.g., `user`, `group`) intended for shared use across the entire platform. Other services may propose their own unscoped types for global use.
+- **Unscoped OpenFGA Types**: The core module (`authz/model/core/core.fga`) defines global, unscoped types: `user`, `group` (`member: [user]`), `role` (`assignee: [user, group#member]`), `generic-asset`, and `service`. During Envoy `Check`, `serve` injects STS `TokenClaims.groups` as ephemeral contextual `(user:<sub>, member, group:<gid>)` tuples so federated resources accepting `[user, role#assignee]` resolve group-assigned roles without persisting `user -> group` tuples (persisted writes targeting `object = "group:*"` are rejected at ingestion and in `worker`).
 - **Scoped OpenFGA Types**: Services define domain-specific OpenFGA types scoped with their `serviceSlug` (e.g., `dummy/testGroup`, `dummy/domainAdmin`) for their internal domain logic.
 - **Multitenancy Scope**: When multitenancy is enabled, the nomenclature extends to include the tenant identifier as a prefix:
   - `tenantX/dummy/testGroup`
+- **Model Rollout Ordering**: `canonical/hook-service#458` (`IAM-2505`) tracks emitting tenant-scoped group UUIDs from `hook-service` (required before `serve` evaluates production tokens carrying `groups`; strict UUID validation in `serve` is tracked in `#156`). Publish `core.fga` and service `.fga` updates with `./bin/app authz write-model <store-id>` before deploying `serve` and `worker` instances configured with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
 
 #### Event Topic ACLs & Ingestion Validation
 - **Topic Write Isolation**: Each federated service will have an ACL granting write access strictly to a single event topic matching `permissions.<serviceSlug>`. Meanwhile, Authorization-service maintains read access to all available service topics following this slug-based nomenclature.

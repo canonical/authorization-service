@@ -214,6 +214,7 @@ Provides utilities for checking permissions and writing models to OpenFGA direct
   ```bash
   ./bin/app authz write-model <store-id>
   ```
+  Publish updated authorization models with `authz write-model` before rolling out `serve` and `worker` instances configured with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
 
 ### `version` - Show Version
 ```bash
@@ -399,15 +400,15 @@ The service supports two distinct credential mechanisms:
 
 1. **User Session Authentication**:
    - **Credential**: `Cookie: session_id=<cookie_value>`.
-   - **Flow**: The session cookie is exchanged with the Secure Token Service (STS) via `ExchangeSession`. The returned STS JWT is verified against `ext_authz_service.jwk_set_url`.
-   - **Identity Mapping**: The user subject (`sub`) is extracted from the internal STS JWT and mapped to OpenFGA tuple subject `user:<user_id>`.
+   - **Flow**: `serve` exchanges the session cookie with the Secure Token Service (STS) via `ExchangeSession`, verifies the returned ES256 JWT against `ext_authz_service.jwk_set_url`, and decodes `sts.v1.TokenClaims` (`sub`, `tenant_id`, `groups`) with `DiscardUnknown: true`.
+   - **Identity & Contextual Group Mapping**: `serve` maps `sub` to `user:<user_id>`, skips empty entries, injects each validated deduplicated `groups` entry (`canonical/hook-service#458` / `IAM-2505` tracks emitting tenant-scoped group UUIDs from `hook-service`, and `#156` tracks strict UUID enforcement in `serve`) as an ephemeral contextual tuple `(user:<user_id>, member, group:<group_id>)`, and rejects malformed group IDs or more than 100 unique groups fail-closed (`403` / `invalid_groups_claim`, logged at `Warn` with `subject`/`tenant` and raw values redacted) before calling OpenFGA. Sessions that omit `groups` (such as Ubuntu One OpenID 2.0 or deployments without `hook-service`) authorize solely via `user:<user_id>`.
    - **Downstream Header**: On successful evaluation, Envoy's `OkHttpResponse` injects `Authorization: Bearer <sts_jwt>`.
 
 2. **Machine-to-Machine (M2M) Authentication**:
    - **Credential**: `Authorization: Bearer <token>` (case-insensitive header extraction).
-   - **Flow**: The raw bearer token is forwarded directly to the Secure Token Service (STS) via `ExchangeToken` without edge signature or issuer verification in Authorization Service. STS validates the token against its upstream identity provider (e.g., Ory Hydra) and returns an internal STS JWT.
-   - **Internal Verification**: The returned STS JWT is cryptographically verified against the local STS JWKS endpoint (`ext_authz_service.jwk_set_url`).
-   - **Zero-Bypass Policy Evaluation**: The machine client ID (`sub`) is extracted from the internal STS JWT and evaluated directly in OpenFGA as `user:<client_id>`. Machine identities share the exact same relationship model and policy checks as human users without any bypass or shortcut.
+   - **Flow**: `serve` forwards the raw bearer token directly to STS via `ExchangeToken` without edge signature or issuer verification. STS validates the token against its upstream identity provider (e.g., Ory Hydra) and returns an internal STS JWT.
+   - **Internal Verification**: `serve` verifies the returned STS JWT against `ext_authz_service.jwk_set_url` and decodes `sts.v1.TokenClaims`.
+   - **Zero-Bypass Policy Evaluation**: `serve` extracts the machine client ID (`sub`) and evaluates OpenFGA checks directly as `user:<client_id>` without any bypass or shortcut. If the machine `TokenClaims` carries `groups`, `serve` applies the same validation and contextual `(user:<client_id>, member, group:<group_id>)` tuple injection as for user sessions.
    - **Downstream Header**: Envoy's `OkHttpResponse` injects the minted internal STS token as `Authorization: Bearer <sts_jwt>`, giving downstream services a uniform token format regardless of caller type.
 
 ### Strict Mutual Exclusivity (Option B)
