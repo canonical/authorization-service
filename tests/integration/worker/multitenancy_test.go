@@ -39,7 +39,7 @@ func TestWorker_MultitenancyEnabled_Integration(t *testing.T) {
 	subject := "user:u-" + suffix
 	serviceName := "payments"
 
-	insertReceivedRow(t, repo, serviceName, idem, writeOperation(subject, "member", "group:g1"))
+	insertReceivedRow(t, repo, serviceName, idem, writeOperation(subject, "assignee", "role:r1"))
 
 	applier := &multitenancyFakeApplier{}
 	// Create Processor with multitenancyEnabled = true
@@ -91,7 +91,7 @@ func TestWorker_MultitenancyDisabled_Integration(t *testing.T) {
 	subject := "user:u-" + suffix
 	serviceName := "payments"
 
-	insertReceivedRow(t, repo, serviceName, idem, writeOperation(subject, "member", "group:g1"))
+	insertReceivedRow(t, repo, serviceName, idem, writeOperation(subject, "assignee", "role:r1"))
 
 	applier := &multitenancyFakeApplier{}
 	// Create Processor with multitenancyEnabled = false
