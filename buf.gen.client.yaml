@@ -6,6 +6,7 @@ inputs:
   - directory: client/proto
     paths:
       - client/proto/v1/sts/sts.proto
+      - client/proto/v1/sts/token.proto
 
 plugins:
   - local: protoc-gen-go
