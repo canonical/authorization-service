@@ -105,6 +105,70 @@ func TestWriteModel_Integration(t *testing.T) {
 		if _, ok := expectedTypes[td.GetType()]; ok {
 			expectedTypes[td.GetType()] = true
 		}
+		switch td.GetType() {
+		case "group":
+			rels := td.GetRelations()
+			if _, ok := rels["member"]; !ok {
+				t.Error("expected group type to define 'member' relation")
+			}
+			if _, ok := rels["owner"]; ok {
+				t.Error("expected group type not to define 'owner' relation")
+			}
+			meta := td.GetMetadata()
+			relsMeta := meta.GetRelations()
+			if relsMeta == nil {
+				t.Fatal("expected group metadata relations to be present")
+			}
+			memberMeta, ok := relsMeta["member"]
+			if !ok {
+				t.Fatal("expected group.member relation metadata to be present")
+			}
+			refs := memberMeta.GetDirectlyRelatedUserTypes()
+			if len(refs) != 1 {
+				t.Fatalf("expected exactly 1 directly related user type on group.member, got %d", len(refs))
+			}
+			ref := refs[0]
+			if ref.GetType() != "user" || ref.GetRelation() != "" || ref.GetCondition() != "" || ref.HasWildcard() {
+				t.Errorf("expected group.member to allow only unconditioned user without wildcard, got type=%q rel=%q cond=%q wildcard=%t",
+					ref.GetType(), ref.GetRelation(), ref.GetCondition(), ref.HasWildcard())
+			}
+		case "role":
+			rels := td.GetRelations()
+			if _, ok := rels["assignee"]; !ok {
+				t.Error("expected role type to define 'assignee' relation")
+			}
+			if _, ok := rels["owner"]; ok {
+				t.Error("expected role type not to define 'owner' relation")
+			}
+			meta := td.GetMetadata()
+			relsMeta := meta.GetRelations()
+			if relsMeta == nil {
+				t.Fatal("expected role metadata relations to be present")
+			}
+			relMeta, ok := relsMeta["assignee"]
+			if !ok {
+				t.Fatal("expected role.assignee relation metadata to be present")
+			}
+			refs := relMeta.GetDirectlyRelatedUserTypes()
+			if len(refs) != 2 {
+				t.Fatalf("expected exactly 2 directly related user types on role.assignee, got %d", len(refs))
+			}
+			var hasUserWithCond, hasGroupMemberWithCond bool
+			for _, ref := range refs {
+				switch {
+				case ref.GetType() == "user" && ref.GetRelation() == "" && ref.GetCondition() == "tenant_match" && !ref.HasWildcard():
+					hasUserWithCond = true
+				case ref.GetType() == "group" && ref.GetRelation() == "member" && ref.GetCondition() == "tenant_match" && !ref.HasWildcard():
+					hasGroupMemberWithCond = true
+				default:
+					t.Errorf("unexpected relation reference on role.assignee: type=%q rel=%q cond=%q wildcard=%t",
+						ref.GetType(), ref.GetRelation(), ref.GetCondition(), ref.HasWildcard())
+				}
+			}
+			if !hasUserWithCond || !hasGroupMemberWithCond {
+				t.Errorf("expected role.assignee to allow user and group#member with tenant_match, got user=%t group#member=%t", hasUserWithCond, hasGroupMemberWithCond)
+			}
+		}
 	}
 
 	for typeName, found := range expectedTypes {

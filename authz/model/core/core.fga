@@ -4,13 +4,11 @@ type user
 
 type group
   relations
-    define member: [user with tenant_match]
-    define owner: [user with tenant_match]
+    define member: [user]
 
 type role
   relations
-    define assignee: [user with tenant_match]
-    define owner: [user with tenant_match]
+    define assignee: [user with tenant_match, group#member with tenant_match]
 
 type generic-asset
   relations
