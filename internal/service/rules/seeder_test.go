@@ -599,7 +599,7 @@ func TestSeedService(t *testing.T) {
 
 		// Insert new rule
 		pool.ExpectExec("INSERT INTO authorization_rule").
-			WithArgs(pgxmock.AnyArg(), sf.Revision, serviceID, "GET", 4, "/api/v1/dummy/", `^/api/v1/dummy/(?P<dummy_id>[^/]+)$`, 100).
+			WithArgs(pgxmock.AnyArg(), sf.Revision, serviceID, "GET", 4, "/api/v1/dummy/", `^/api/v1/dummy/(?P<dummy_id>[^/]+)$`, 100, false).
 			WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 		// Insert tuple
@@ -680,7 +680,7 @@ func TestSeedService(t *testing.T) {
 			WillReturnResult(pgxmock.NewResult("DELETE", 1))
 
 		pool.ExpectExec("INSERT INTO authorization_rule").
-			WithArgs(pgxmock.AnyArg(), sf.Revision, serviceID, "GET", 4, "/api/v1/dummy/", `^/api/v1/dummy/(?P<dummy_id>[^/]+)$`, 100).
+			WithArgs(pgxmock.AnyArg(), sf.Revision, serviceID, "GET", 4, "/api/v1/dummy/", `^/api/v1/dummy/(?P<dummy_id>[^/]+)$`, 100, false).
 			WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
 		pool.ExpectExec("INSERT INTO authorization_rule_tuple").

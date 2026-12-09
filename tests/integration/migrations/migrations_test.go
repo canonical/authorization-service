@@ -49,6 +49,9 @@ func TestMigrations_Lifecycle(t *testing.T) {
 		"authorization_rule_tuple",
 		"permission_update_work",
 		"authorization_tuples",
+		"roles",
+		"user_roles",
+		"group_roles",
 	}
 
 	for _, tbl := range expectedTables {

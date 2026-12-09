@@ -2,22 +2,22 @@
 
 ## 1. Protobuf and OpenAPI Definitions (`api/proto/v1`, `api/v1`, `openapi`)
 
-- [ ] 1.1 Add `optional string tenant = 9` in `api/proto/v1/messages.proto` and verify `make protogen` succeeds.
-- [ ] 1.2 Create `api/proto/v1/management.proto` (including `groups/{group_id}/roles` CRUD and read-only `groups/{group_id}/permissions`, with direct-only permission listing responses), enable `allow_delete_body=true` in `buf.gen.yaml`, and verify `make protogen && make openapi-v3` generates `api/v1/management*.go` and `openapi/api.yaml`.
+- [x] 1.1 Add `optional string tenant = 9` in `api/proto/v1/messages.proto` and verify `make protogen` succeeds.
+- [x] 1.2 Create `api/proto/v1/management.proto` (including `groups/{group_id}/roles` CRUD and read-only `groups/{group_id}/permissions`, with direct-only permission listing responses), enable `allow_delete_body=true` in `buf.gen.yaml`, and verify `make protogen && make openapi-v3` generates `api/v1/management*.go` and `openapi/api.yaml`.
 
 ## 2. Authorization Model and Route Rules (`authz/model`, `internal/model/rules`, `internal/service/rules`)
 
-- [ ] 2.1 Building on PR #149's `core.fga` (`group.member: [user]`, `role.assignee: [user with tenant_match, group#member with tenant_match]`, no `owner`), add `with tenant_match` on `generic-asset` direct `[user]` relations in `authz/model/core/core.fga`, add computed `can_grant` aliases in `core.fga`, `authz/model/services/tenant-service/tenant-service.fga`, and `authz/model/services/support/support.fga`, and verify compilation in `tests/integration/writemodel/writemodel_test.go`.
-- [ ] 2.2 Add optional `TenantMatch bool` (`tenant_match` / `tenantMatch`, default `false`) to `SeedRule`, `CompiledRuleWithTuples`, and `RuleWithTuples` in `internal/model/rules/` and `internal/service/rules/seeder.go`, create `authz/model/services/authorization-service/rules.yaml`, and verify unit tests in `internal/service/rules/seeder_test.go` and `go run . authz validate` pass.
+- [x] 2.1 Building on PR #149's `core.fga` (`group.member: [user]`, `role.assignee: [user with tenant_match, group#member with tenant_match]`, no `owner`), add `with tenant_match` on `generic-asset` direct `[user]` relations in `authz/model/core/core.fga`, add computed `can_grant` aliases in `core.fga`, `authz/model/services/tenant-service/tenant-service.fga`, and `authz/model/services/support/support.fga`, and verify compilation in `tests/integration/writemodel/writemodel_test.go`.
+- [x] 2.2 Add optional `TenantMatch bool` (`tenant_match` / `tenantMatch`, default `false`) to `SeedRule`, `CompiledRuleWithTuples`, and `RuleWithTuples` in `internal/model/rules/` and `internal/service/rules/seeder.go`, create `authz/model/services/authorization-service/rules.yaml`, and verify unit tests in `internal/service/rules/seeder_test.go` and `go run . authz validate` pass.
 
 ## 3. Database Migration (`migrations`)
 
-- [ ] 3.1 Create `migrations/00004_rebac_management_schema.sql` adding `authorization_rule.tenant_match`, `roles`, `user_roles (user_id, role_id)`, `group_roles (group_id, role_id)`, and `authorization_tuples` `seq_id`, `tenant`, generated columns, `CHECK` constraint, and `INCLUDE` keyset indexes (leaving `permission_update_work` untouched), and verify up/down migrations pass in `tests/integration/migrations/`.
+- [x] 3.1 Create `migrations/00004_rebac_management_schema.sql` adding `authorization_rule.tenant_match`, `roles`, `user_roles (user_id, role_id)`, `group_roles (group_id, role_id)`, and `authorization_tuples` `seq_id`, `tenant`, generated columns, `CHECK` constraint, and `INCLUDE` keyset indexes (leaving `permission_update_work` untouched), and verify up/down migrations pass in `tests/integration/migrations/`.
 
 ## 4. Domain Models and Model Inspector (`internal/model/permissions`)
 
-- [ ] 4.1 Add role, user-role, group-role, direct grant, and operation domain structs in `internal/model/permissions/management.go` and `internal/model/permissions/work.go`, and verify unit tests in `internal/model/permissions/work_test.go` pass.
-- [ ] 4.2 Create `ModelInspector` in `internal/model/permissions/model_inspector.go` with unit tests in `internal/model/permissions/model_inspector_test.go` verifying catalog extraction, concentric implied relation and `can_grant` expansion, and `tenant_match` condition detection.
+- [x] 4.1 Add role, user-role, group-role, direct grant, and operation domain structs in `internal/model/permissions/management.go` and `internal/model/permissions/work.go`, and verify unit tests in `internal/model/permissions/work_test.go` pass.
+- [x] 4.2 Create `ModelInspector` in `internal/model/permissions/model_inspector.go` with unit tests in `internal/model/permissions/model_inspector_test.go` verifying catalog extraction, concentric implied relation and `can_grant` expansion, and `tenant_match` condition detection.
 
 ## 5. PostgreSQL Repositories (`internal/repository`)
 

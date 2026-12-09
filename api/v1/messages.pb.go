@@ -124,6 +124,7 @@ type PermissionUpdateEnvelope struct {
 	IngestionTime  *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=ingestion_time,json=ingestionTime,proto3" json:"ingestion_time,omitempty"`       // populated by Authorization-service listener at ingestion
 	CorrelationId  *string                `protobuf:"bytes,7,opt,name=correlation_id,json=correlationId,proto3,oneof" json:"correlation_id,omitempty"` // optional trace/correlation id
 	Operations     []*PermissionOperation `protobuf:"bytes,8,rep,name=operations,proto3" json:"operations,omitempty"`                                  // list of atomic operations to apply
+	Tenant         *string                `protobuf:"bytes,9,opt,name=tenant,proto3,oneof" json:"tenant,omitempty"`                                    // optional target tenant scope (defaults to "" global)
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -214,6 +215,13 @@ func (x *PermissionUpdateEnvelope) GetOperations() []*PermissionOperation {
 	return nil
 }
 
+func (x *PermissionUpdateEnvelope) GetTenant() string {
+	if x != nil && x.Tenant != nil {
+		return *x.Tenant
+	}
+	return ""
+}
+
 // Single operation that maps to one or more OpenFGA tuple writes/deletes
 type PermissionOperation struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -288,7 +296,7 @@ var File_v1_messages_proto protoreflect.FileDescriptor
 const file_v1_messages_proto_rawDesc = "" +
 	"\n" +
 	"\x11v1/messages.proto\x12\x1cauthorization.service.api.v1\x1a\x1fgoogle/protobuf/timestamp.proto\" \n" +
-	"\x1eIngestPermissionUpdateResponse\"\xa6\x03\n" +
+	"\x1eIngestPermissionUpdateResponse\"\xce\x03\n" +
 	"\x18PermissionUpdateEnvelope\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x18\n" +
 	"\aservice\x18\x02 \x01(\tR\aservice\x12\x1d\n" +
@@ -301,8 +309,10 @@ const file_v1_messages_proto_rawDesc = "" +
 	"\x0ecorrelation_id\x18\a \x01(\tH\x00R\rcorrelationId\x88\x01\x01\x12Q\n" +
 	"\n" +
 	"operations\x18\b \x03(\v21.authorization.service.api.v1.PermissionOperationR\n" +
-	"operationsB\x11\n" +
-	"\x0f_correlation_id\"\x9f\x01\n" +
+	"operations\x12\x1b\n" +
+	"\x06tenant\x18\t \x01(\tH\x01R\x06tenant\x88\x01\x01B\x11\n" +
+	"\x0f_correlation_idB\t\n" +
+	"\a_tenant\"\x9f\x01\n" +
 	"\x13PermissionOperation\x12:\n" +
 	"\x02op\x18\x01 \x01(\x0e2*.authorization.service.api.v1.PermissionOpR\x02op\x12\x18\n" +
 	"\asubject\x18\x02 \x01(\tR\asubject\x12\x1a\n" +
