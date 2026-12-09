@@ -17,7 +17,6 @@ import (
 	"unsafe"
 
 	"github.com/coreos/go-oidc/v3/oidc"
-	openfga "github.com/openfga/go-sdk"
 	"github.com/openfga/go-sdk/client"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -131,23 +130,11 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 			User:     "user:alice",
 			Relation: "assignee",
 			Object:   "role:r1",
-			Condition: &openfga.RelationshipCondition{
-				Name: "tenant_match",
-				Context: &map[string]interface{}{
-					"tenant": "Canonical",
-				},
-			},
 		},
 		{
 			User:     "group:g-eng#member",
 			Relation: "assignee",
 			Object:   "role:r-eng",
-			Condition: &openfga.RelationshipCondition{
-				Name: "tenant_match",
-				Context: &map[string]interface{}{
-					"tenant": "Canonical",
-				},
-			},
 		},
 		{
 			User:     "role:r-eng#assignee",
@@ -179,7 +166,6 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 
 	// Configure mock expectations for STS cookie-to-token exchange and verifier verification
 	accessTokenAlice := "alice.token"
-	accessTokenBob := "bob.token"
 	accessTokenCharlieGroups := "charlie.groups.token"
 	accessTokenCharlieNoGroups := "charlie.nogroups.token"
 	accessTokenCharlieBadGroup := "charlie.badgroup.token"
@@ -191,8 +177,6 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 			switch req.GetSessionCookie() {
 			case "valid-session-alice":
 				return &stsv1.ExchangeResponse{AccessToken: accessTokenAlice}, nil
-			case "valid-session-bob":
-				return &stsv1.ExchangeResponse{AccessToken: accessTokenBob}, nil
 			case "valid-session-charlie-groups":
 				return &stsv1.ExchangeResponse{AccessToken: accessTokenCharlieGroups}, nil
 			case "valid-session-charlie-nogroups":
@@ -211,12 +195,6 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 	mockVerifier.EXPECT().
 		Verify(gomock.Any(), accessTokenAlice).
 		Return(newTestIDToken(t, claimsAliceJSON), nil).
-		AnyTimes()
-
-	claimsBobJSON, _ := json.Marshal(map[string]any{"sub": "bob@example.com", "tenant_id": "Ubuntu"})
-	mockVerifier.EXPECT().
-		Verify(gomock.Any(), accessTokenBob).
-		Return(newTestIDToken(t, claimsBobJSON), nil).
 		AnyTimes()
 
 	claimsCharlieGroupsJSON, _ := json.Marshal(map[string]any{
@@ -270,13 +248,6 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 		Return([]client.ClientBatchCheckItem{
 			{User: "user:alice", Relation: "assignee", Object: "role:r1", CorrelationId: "corr-alice"},
 		}, &rules.RuleWithTuples{Id: "rule-alice", Tenant: &tenantCanonical}, nil).
-		AnyTimes()
-
-	mockResourceMapper.EXPECT().
-		Map(gomock.Any(), "bob@example.com", "GET", "/ready").
-		Return([]client.ClientBatchCheckItem{
-			{User: "user:alice", Relation: "assignee", Object: "role:r1", CorrelationId: "corr-bob"}, // bob tries to evaluate Alice's access
-		}, &rules.RuleWithTuples{Id: "rule-bob", Tenant: &tenantCanonical}, nil).
 		AnyTimes()
 
 	mockResourceMapper.EXPECT().
@@ -421,7 +392,7 @@ static_resources:
 
 	// 6. Run Test Cases
 
-	// --- Case A: Multitenancy Enabled - Matching tenant (Canonical) ---
+	// --- Case A: Authenticated allow (alice -> role:r1 assignee) ---
 	reqA, _ := http.NewRequest("GET", envoyAddr+"/ready", nil)
 	reqA.Header.Set("Cookie", "session_id=valid-session-alice")
 	respA, err := http.DefaultClient.Do(reqA)
@@ -440,26 +411,6 @@ static_resources:
 	}
 	if got := metrics.reset(); !reflect.DeepEqual(got, []recordedCheckMetric{{result: "allow", reason: "ok", authType: "cookie"}}) {
 		t.Errorf("Case A: recorded metrics = %+v, want allow/ok", got)
-	}
-
-	// --- Case B: Multitenancy Enabled - Mismatched tenant (Ubuntu) ---
-	reqB, _ := http.NewRequest("GET", envoyAddr+"/ready", nil)
-	reqB.Header.Set("Cookie", "session_id=valid-session-bob")
-	respB, err := http.DefaultClient.Do(reqB)
-	if err != nil {
-		t.Fatalf("Case B failed: %v", err)
-	}
-	defer respB.Body.Close()
-
-	if respB.StatusCode != http.StatusForbidden {
-		t.Errorf("Case B: expected status %d, got %d", http.StatusForbidden, respB.StatusCode)
-	} else {
-		body, _ := io.ReadAll(respB.Body)
-		expectedBody := "access denied for user bob@example.com"
-		if string(body) != expectedBody {
-			t.Errorf("Case B: expected body %q, got %q", expectedBody, string(body))
-		}
-		t.Log("Case B: successfully blocked access with 403 Forbidden on tenant mismatch")
 	}
 
 	// --- Case D: Contextual groups (deduplicated) -> role#assignee -> generic-asset ---
@@ -508,86 +459,5 @@ static_resources:
 		if got := metrics.reset(); !reflect.DeepEqual(got, []recordedCheckMetric{{result: "deny", reason: "invalid_groups_claim", authType: "cookie"}}) {
 			t.Errorf("Case F (%s): recorded metrics = %+v, want deny/invalid_groups_claim", cookie, got)
 		}
-	}
-
-	// 7. Tear down the multitenant server and spin up a non-multitenant one to test bypass
-	grpcServer.Stop()
-
-	l2, err := net.Listen("tcp", "0.0.0.0:0")
-	if err != nil {
-		t.Fatalf("failed to listen on all interfaces: %v", err)
-	}
-	grpcPort2 := l2.Addr().(*net.TCPAddr).Port
-
-	grpcServer2 := grpc.NewServer()
-
-	extSvcSingleTenant := authz.NewExternalAuthzService(
-		mockVerifier,
-		mockSTS,
-		mockResourceMapper,
-		fgaClient,
-		false, // multitenancyEnabled = false
-		nil,
-		suite.TestLogger,
-		noop.NewTracerProvider().Tracer("test"),
-	)
-	extSvcSingleTenant.Register(grpcServer2)
-
-	go func() {
-		if err := grpcServer2.Serve(l2); err != nil {
-			t.Logf("gRPC server 2 stopped: %v", err)
-		}
-	}()
-	defer grpcServer2.GracefulStop()
-
-	// Start a second Envoy pointing to the non-multitenant gRPC port
-	envoyConfigYAML2 := strings.ReplaceAll(envoyConfigYAML, fmt.Sprintf("port_value: %d", grpcPort), fmt.Sprintf("port_value: %d", grpcPort2))
-	envoyReq2 := testcontainers.ContainerRequest{
-		Image:           "envoyproxy/envoy:v1.30.0",
-		ExposedPorts:    []string{"10000/tcp"},
-		HostAccessPorts: []int{grpcPort2},
-		Files: []testcontainers.ContainerFile{
-			{
-				Reader:            strings.NewReader(envoyConfigYAML2),
-				ContainerFilePath: "/etc/envoy/envoy.yaml",
-				FileMode:          0644,
-			},
-		},
-		WaitingFor: wait.ForLog("starting workers").WithStartupTimeout(30 * time.Second),
-	}
-
-	envoyCtr2, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: envoyReq2,
-		Started:          true,
-	})
-	if err != nil {
-		t.Fatalf("failed to start Envoy 2: %v", err)
-	}
-	defer func() { _ = envoyCtr2.Terminate(ctx) }()
-
-	envoyHost2, err := envoyCtr2.Host(ctx)
-	if err != nil {
-		t.Fatalf("failed to get Envoy 2 host: %v", err)
-	}
-	envoyPort2, err := envoyCtr2.MappedPort(ctx, "10000/tcp")
-	if err != nil {
-		t.Fatalf("failed to get Envoy 2 mapped port: %v", err)
-	}
-	envoyAddr2 := fmt.Sprintf("http://%s", net.JoinHostPort(envoyHost2, envoyPort2.Port()))
-
-	// --- Case C: Multitenancy Disabled - Bob's token (Ubuntu) bypasses match constraint ---
-	reqC, _ := http.NewRequest("GET", envoyAddr2+"/ready", nil)
-	reqC.Header.Set("Cookie", "session_id=valid-session-bob")
-	respC, err := http.DefaultClient.Do(reqC)
-	if err != nil {
-		t.Fatalf("Case C failed: %v", err)
-	}
-	defer respC.Body.Close()
-
-	if respC.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(respC.Body)
-		t.Errorf("Case C: expected status %d, got %d. Body: %s", http.StatusOK, respC.StatusCode, string(body))
-	} else {
-		t.Log("Case C: successfully bypassed tenant mismatch check because global tenancy is disabled")
 	}
 }

@@ -162,7 +162,7 @@ func TestWorker_HappyPath(t *testing.T) {
 	insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "member", "group:g1"))
 
 	applier := &fakeApplier{}
-	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, false, nil, suite.TestLogger)
+	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, nil, suite.TestLogger)
 	w := worker.NewWorker(repo, proc, 50, 100*time.Millisecond, time.Minute, nil, suite.TestLogger)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -193,7 +193,7 @@ func TestWorker_UsersetSubject(t *testing.T) {
 	insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "member", "group:g1"))
 
 	applier := &fakeApplier{}
-	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, false, nil, suite.TestLogger)
+	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, nil, suite.TestLogger)
 	w := worker.NewWorker(repo, proc, 50, 100*time.Millisecond, time.Minute, nil, suite.TestLogger)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -234,7 +234,7 @@ func TestWorker_PermanentFailure(t *testing.T) {
 	}
 
 	applier := &fakeApplier{}
-	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, false, nil, suite.TestLogger)
+	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, nil, suite.TestLogger)
 	w := worker.NewWorker(repo, proc, 50, 100*time.Millisecond, time.Minute, nil, suite.TestLogger)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -349,7 +349,7 @@ func TestWorker_HealthzEndpoint(t *testing.T) {
 			insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "member", "group:g1"))
 
 			applier := &fakeApplier{}
-			proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, false, nil, suite.TestLogger)
+			proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, nil, suite.TestLogger)
 			w := worker.NewWorker(repo, proc, 50, 100*time.Millisecond, time.Minute, nil, suite.TestLogger)
 
 			ctx, cancel := context.WithCancel(context.Background())

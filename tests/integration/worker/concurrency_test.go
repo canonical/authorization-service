@@ -33,7 +33,7 @@ func TestWorker_ParallelConcurrency(t *testing.T) {
 	}
 
 	applier := &fakeApplier{}
-	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 10, false, nil, suite.TestLogger)
+	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 10, nil, suite.TestLogger)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

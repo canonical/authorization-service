@@ -8,7 +8,7 @@ type group
 
 type role
   relations
-    define assignee: [user with tenant_match, group#member with tenant_match]
+    define assignee: [user, group#member]
 
 type generic-asset
   relations
@@ -20,7 +20,3 @@ type generic-asset
 type service
   relations
     define can_access: [user:*, user, role#assignee]
-
-condition tenant_match(tenant_enabled: bool, tenant: string, user_tenant: string) {
-  !tenant_enabled || tenant == "" || tenant == user_tenant
-}

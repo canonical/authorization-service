@@ -1634,22 +1634,6 @@ func TestExternalAuthzService_Check_Multitenancy(t *testing.T) {
 			// BatchCheck is invoked once with the mapped tuples and no Context.
 			mockOpenFGA.EXPECT().
 				BatchCheck(gomock.Any()).
-				Do(func(ctx context.Context) {
-					// We can check that the context has been set on tuples
-					if len(tuples) != 1 {
-						t.Fatalf("expected 1 tuple, got %d", len(tuples))
-					}
-					if tuples[0].Context == nil {
-						t.Fatal("expected Context on tuple but got nil")
-					}
-					ctxMap := *tuples[0].Context
-					if ctxMap["tenant_enabled"] != tc.expectedEnabled {
-						t.Errorf("expected tenant_enabled to be %t, got %v", tc.expectedEnabled, ctxMap["tenant_enabled"])
-					}
-					if ctxMap["user_tenant"] != orgID {
-						t.Errorf("expected user_tenant to be %q, got %v", orgID, ctxMap["user_tenant"])
-					}
-				}).
 				Return(batchReqMock).
 				Times(1)
 

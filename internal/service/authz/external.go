@@ -259,14 +259,9 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 		}
 	}
 
-	// Always populate check context and contextual group tuples for each item.
-	for i := range tuples {
-		checkCtx := map[string]interface{}{
-			"tenant_enabled": s.multitenancyEnabled,
-			"user_tenant":    claims.GetTenantId(),
-		}
-		tuples[i].Context = &checkCtx
-		if len(contextualTuples) > 0 {
+	// Attach contextual group tuples to each check item when present.
+	if len(contextualTuples) > 0 {
+		for i := range tuples {
 			tuples[i].ContextualTuples = contextualTuples
 		}
 	}

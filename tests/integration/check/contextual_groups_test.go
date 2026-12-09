@@ -16,7 +16,6 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	envoyAuth "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	envoyType "github.com/envoyproxy/go-control-plane/envoy/type/v3"
-	openfga "github.com/openfga/go-sdk"
 	"github.com/openfga/go-sdk/client"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -87,10 +86,6 @@ func TestCheck_ContextualGroups_Integration(t *testing.T) {
 			User:     "group:g-eng#member",
 			Relation: "assignee",
 			Object:   "role:r-eng",
-			Condition: &openfga.RelationshipCondition{
-				Name:    "tenant_match",
-				Context: &map[string]interface{}{"tenant": "Canonical"},
-			},
 		},
 		{
 			User:     "role:r-eng#assignee",
@@ -129,7 +124,6 @@ func TestCheck_ContextualGroups_Integration(t *testing.T) {
 	tokens := map[string]*oidc.IDToken{
 		"jwt-ok":          newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{"g-other", "g-other", "g-eng"}})),
 		"jwt-otheronly":   newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{"g-other"}})),
-		"jwt-mismatch":    newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Ubuntu", "groups": []string{"g-eng"}})),
 		"jwt-nogroups":    newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical"})),
 		"jwt-emptygroups": newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{}})),
 		"jwt-crosstenant": newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "t-b", "groups": []string{"g-tenant-a"}})),

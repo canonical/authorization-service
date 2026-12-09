@@ -8,8 +8,8 @@
 
 - Vendor `sts.v1.TokenClaims` in `client/proto/v1/sts/token.proto` and generate `client/v1/sts/token.pb.go`.
 - Decode verified STS JWT payloads into `sts.v1.TokenClaims` using `DiscardUnknown: true` (`sub`, `tenant_id`, and `groups`), replacing `{Sub, Org}`.
-- Update `authz/model/core/core.fga` to define `group.member: [user]`, define `role.assignee: [user with tenant_match, group#member with tenant_match]`, and remove `owner` from `group` and `role`.
-- Build one deduplicated `[]client.ClientContextualTupleKey` slice (`user:{sub} -> member -> group:{g}`) per `ExternalAuthzService.Check` call when `groups` contains valid non-empty IDs, and attach it to every `ClientBatchCheckItem` alongside `user_tenant = claims.GetTenantId()`.
+- Update `authz/model/core/core.fga` to define `group.member: [user]`, define `role.assignee: [user, group#member]`, and remove `owner` from `group` and `role`.
+- Build one deduplicated `[]client.ClientContextualTupleKey` slice (`user:{sub} -> member -> group:{g}`) per `ExternalAuthzService.Check` call when `groups` contains valid non-empty IDs, and attach it to every `ClientBatchCheckItem`.
 
 ## Non-goals
 

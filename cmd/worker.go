@@ -64,11 +64,6 @@ func runWorker(cmd *cobra.Command, _ []string) error {
 
 	reg := metrics.NewRegistry()
 
-	conditionPolicy, err := worker.EmbeddedConditionPolicy()
-	if err != nil {
-		return fmt.Errorf("failed to initialize worker condition policy: %w", err)
-	}
-
 	workRepo := repository.NewPostgresPermissionWorkRepository(integrations.Postgres, metrics.NewRepositoryRecorder(reg))
 	applier := worker.NewOpenFGAApplier(integrations.OpenFGA, cfg.OpenFGA.AuthorizationModelID)
 	processor := worker.NewProcessor(
@@ -76,10 +71,8 @@ func runWorker(cmd *cobra.Command, _ []string) error {
 		applier,
 		listen.NewDecoder(),
 		cfg.Worker.MaxAttempts,
-		cfg.MultitenancyEnabled,
 		metrics.NewProcessorRecorder(reg),
 		logger,
-		worker.WithConditionPolicy(conditionPolicy),
 	)
 	w := worker.NewWorker(
 		workRepo,

@@ -178,14 +178,14 @@ func deleteOp(subject, relation, object string) *messagesv1.PermissionOperation 
 }
 
 func newTestProcessor(repo *fakeRepo, applier *fakeApplier, maxAttempts int, metrics Metrics) *Processor {
-	return NewProcessor(repo, applier, listenDecoder(), maxAttempts, false, metrics, testLogger())
+	return NewProcessor(repo, applier, listenDecoder(), maxAttempts, metrics, testLogger())
 }
 
-func TestProcessRow_Success_Multitenancy(t *testing.T) {
+func TestProcessRow_Success(t *testing.T) {
 	repo := &fakeRepo{}
 	applier := &fakeApplier{}
 	metrics := &fakeMetrics{}
-	p := NewProcessor(repo, applier, listenDecoder(), 5, true, metrics, testLogger())
+	p := NewProcessor(repo, applier, listenDecoder(), 5, metrics, testLogger())
 
 	row := permissions.ClaimedRow{
 		ID:      "row-1",
@@ -205,15 +205,8 @@ func TestProcessRow_Success_Multitenancy(t *testing.T) {
 	if writeTuple.User != "user:u1" || writeTuple.Relation != "viewer" || writeTuple.Object != "doc:d1" {
 		t.Fatalf("unexpected mapped tuple: %+v", writeTuple)
 	}
-	if writeTuple.Condition == nil {
-		t.Fatal("expected tuple to have a condition but got nil")
-	}
-	if writeTuple.Condition.Name != "tenant_match" {
-		t.Errorf("expected condition name 'tenant_match', got %q", writeTuple.Condition.Name)
-	}
-	ctxMap := *writeTuple.Condition.Context
-	if ctxMap["tenant"] != "payments" {
-		t.Errorf("expected condition context tenant to be 'payments', got %v", ctxMap["tenant"])
+	if writeTuple.Condition != nil {
+		t.Errorf("expected no condition on write tuple, got %+v", writeTuple.Condition)
 	}
 	assertIncProcessed(t, metrics, "payments")
 }
@@ -409,7 +402,7 @@ func TestProcessRow_LogsCorrelationID_OnSuccess(t *testing.T) {
 	applier := &fakeApplier{}
 	metrics := &fakeMetrics{}
 	logger, buf := debugCapturingLogger(t)
-	p := NewProcessor(repo, applier, listenDecoder(), 5, false, metrics, logger)
+	p := NewProcessor(repo, applier, listenDecoder(), 5, metrics, logger)
 
 	corrID := "corr-1"
 	row := permissions.ClaimedRow{
@@ -433,7 +426,7 @@ func TestProcessRow_LogsCorrelationID_OnPermanentFailure(t *testing.T) {
 	applier := &fakeApplier{}
 	metrics := &fakeMetrics{}
 	logger, buf := testutil.CapturingLogger(t)
-	p := NewProcessor(repo, applier, listenDecoder(), 5, false, metrics, logger)
+	p := NewProcessor(repo, applier, listenDecoder(), 5, metrics, logger)
 
 	corrID := "corr-2"
 	row := permissions.ClaimedRow{
@@ -457,7 +450,7 @@ func TestProcessRow_LogsCorrelationID_OnRetry(t *testing.T) {
 	applier := &fakeApplier{err: fgaSdk.FgaApiRateLimitExceededError{}}
 	metrics := &fakeMetrics{}
 	logger, buf := testutil.CapturingLogger(t)
-	p := NewProcessor(repo, applier, listenDecoder(), 5, false, metrics, logger)
+	p := NewProcessor(repo, applier, listenDecoder(), 5, metrics, logger)
 
 	corrID := "corr-3"
 	row := permissions.ClaimedRow{
@@ -477,89 +470,3 @@ func TestProcessRow_LogsCorrelationID_OnRetry(t *testing.T) {
 	}
 }
 
-func TestProcessRow_ModelAwareConditions_MultitenancyEnabled(t *testing.T) {
-	repo := &fakeRepo{}
-	applier := &fakeApplier{}
-	metrics := &fakeMetrics{}
-	p := NewProcessor(repo, applier, listenDecoder(), 5, true, metrics, testLogger())
-
-	row := permissions.ClaimedRow{
-		ID:      "row-model-on",
-		Service: "payments",
-		Payload: encodeEnvelope(t,
-			writeOp("user:u1", "member", "group:g1"),
-			writeOp("user:u1", "assignee", "role:r1"),
-			writeOp("group:g1#member", "assignee", "role:r1"),
-			writeOp("role:r1#assignee", "editor", "generic-asset:doc-1"),
-			writeOp("group:g1#member", "can_edit", "tenant:t1"),
-			writeOp("user:*", "can_access", "service:portal"),
-		),
-	}
-	if err := p.ProcessRow(context.Background(), row); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(applier.writes) != 6 {
-		t.Fatalf("expected 6 writes, got %d", len(applier.writes))
-	}
-
-	// 0: group.member -> unconditioned
-	if applier.writes[0].Condition != nil {
-		t.Errorf("expected nil condition on group.member, got %+v", applier.writes[0].Condition)
-	}
-	// 1: role.assignee (user) -> conditioned
-	if applier.writes[1].Condition == nil || applier.writes[1].Condition.Name != "tenant_match" {
-		t.Errorf("expected tenant_match on user role.assignee, got %+v", applier.writes[1].Condition)
-	}
-	// 2: role.assignee (group#member) -> conditioned
-	if applier.writes[2].Condition == nil || applier.writes[2].Condition.Name != "tenant_match" {
-		t.Errorf("expected tenant_match on group#member role.assignee, got %+v", applier.writes[2].Condition)
-	}
-	if got := (*applier.writes[2].Condition.Context)["tenant"]; got != "payments" {
-		t.Errorf("expected tenant 'payments', got %v", got)
-	}
-	// 3: generic-asset.editor -> unconditioned
-	if applier.writes[3].Condition != nil {
-		t.Errorf("expected nil condition on generic-asset.editor, got %+v", applier.writes[3].Condition)
-	}
-	// 4: tenant.can_edit -> unconditioned
-	if applier.writes[4].Condition != nil {
-		t.Errorf("expected nil condition on tenant.can_edit, got %+v", applier.writes[4].Condition)
-	}
-	// 5: service.can_access (user:*) -> unconditioned
-	if applier.writes[5].Condition != nil {
-		t.Errorf("expected nil condition on service.can_access, got %+v", applier.writes[5].Condition)
-	}
-}
-
-func TestProcessRow_ModelAwareConditions_MultitenancyDisabled(t *testing.T) {
-	repo := &fakeRepo{}
-	applier := &fakeApplier{}
-	metrics := &fakeMetrics{}
-	p := NewProcessor(repo, applier, listenDecoder(), 5, false, metrics, testLogger())
-
-	row := permissions.ClaimedRow{
-		ID:      "row-model-off",
-		Service: "payments",
-		Payload: encodeEnvelope(t,
-			writeOp("user:u1", "member", "group:g1"),
-			writeOp("group:g1#member", "assignee", "role:r1"),
-		),
-	}
-	if err := p.ProcessRow(context.Background(), row); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(applier.writes) != 2 {
-		t.Fatalf("expected 2 writes, got %d", len(applier.writes))
-	}
-
-	if applier.writes[0].Condition != nil {
-		t.Errorf("expected nil condition on group.member, got %+v", applier.writes[0].Condition)
-	}
-	cond := applier.writes[1].Condition
-	if cond == nil || cond.Name != "tenant_match" {
-		t.Fatalf("expected tenant_match condition on role.assignee even with multitenancy disabled, got %+v", cond)
-	}
-	if cond.Context == nil || (*cond.Context)["tenant"] != "" {
-		t.Errorf("expected empty global tenant in condition context when multitenancy disabled, got %+v", cond.Context)
-	}
-}

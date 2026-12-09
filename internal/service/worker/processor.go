@@ -40,26 +40,14 @@ type TupleApplier interface {
 	ApplyTuples(ctx context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error
 }
 
-// ProcessorOption configures optional Processor dependencies.
-type ProcessorOption func(*Processor)
-
-// WithConditionPolicy overrides the OpenFGA condition policy used by Processor.
-func WithConditionPolicy(policy *ConditionPolicy) ProcessorOption {
-	return func(p *Processor) {
-		p.conditionPolicy = policy
-	}
-}
-
 // Processor applies a single claimed work row to OpenFGA and records the outcome.
 type Processor struct {
-	repo                repository.PermissionWorkRepository
-	applier             TupleApplier
-	decoder             *listen.Decoder
-	metrics             Metrics
-	maxAttempts         int
-	multitenancyEnabled bool
-	conditionPolicy     *ConditionPolicy
-	logger              *slog.Logger
+	repo        repository.PermissionWorkRepository
+	applier     TupleApplier
+	decoder     *listen.Decoder
+	metrics     Metrics
+	maxAttempts int
+	logger      *slog.Logger
 	// now is injectable for tests; defaults to time.Now.
 	now func() time.Time
 }
@@ -70,37 +58,21 @@ func NewProcessor(
 	applier TupleApplier,
 	decoder *listen.Decoder,
 	maxAttempts int,
-	multitenancyEnabled bool,
 	metrics Metrics,
 	logger *slog.Logger,
-	opts ...ProcessorOption,
 ) *Processor {
 	if metrics == nil {
 		metrics = NoopMetrics{}
 	}
-	p := &Processor{
-		repo:                repo,
-		applier:             applier,
-		decoder:             decoder,
-		metrics:             metrics,
-		maxAttempts:         maxAttempts,
-		multitenancyEnabled: multitenancyEnabled,
-		logger:              logger,
-		now:                 time.Now,
+	return &Processor{
+		repo:        repo,
+		applier:     applier,
+		decoder:     decoder,
+		metrics:     metrics,
+		maxAttempts: maxAttempts,
+		logger:      logger,
+		now:         time.Now,
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(p)
-		}
-	}
-	if p.conditionPolicy == nil {
-		if policy, err := EmbeddedConditionPolicy(); err == nil {
-			p.conditionPolicy = policy
-		} else if logger != nil {
-			logger.Warn("Failed to compile embedded authorization model for worker condition policy", "error", err)
-		}
-	}
-	return p
 }
 
 // ProcessRow decodes a claimed row, applies its operations to OpenFGA
@@ -155,10 +127,9 @@ func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupl
 		switch op.GetOp() {
 		case messagesv1.PermissionOp_PERMISSION_OP_WRITE:
 			writes = append(writes, client.ClientTupleKey{
-				User:      op.GetSubject(),
-				Relation:  op.GetRelation(),
-				Object:    op.GetObject(),
-				Condition: p.writeCondition(row.Service, op),
+				User:     op.GetSubject(),
+				Relation: op.GetRelation(),
+				Object:   op.GetObject(),
 			})
 		case messagesv1.PermissionOp_PERMISSION_OP_DELETE:
 			deletes = append(deletes, client.ClientTupleKeyWithoutCondition{
@@ -172,40 +143,6 @@ func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupl
 		}
 	}
 	return writes, deletes, nil
-}
-
-func (p *Processor) writeCondition(service string, op *messagesv1.PermissionOperation) *fgaSdk.RelationshipCondition {
-	req := p.conditionPolicy.Requirement(op.GetSubject(), op.GetRelation(), op.GetObject())
-	switch req {
-	case ConditionDisallowed:
-		return nil
-	case ConditionRequired:
-		tenantID := ""
-		if p.multitenancyEnabled {
-			tenantID = p.getTenantID(service)
-		}
-		return &fgaSdk.RelationshipCondition{
-			Name: tenantMatchConditionName,
-			Context: &map[string]interface{}{
-				"tenant": tenantID,
-			},
-		}
-	default: // ConditionOptional, ConditionUnknown
-		if !p.multitenancyEnabled {
-			return nil
-		}
-		return &fgaSdk.RelationshipCondition{
-			Name: tenantMatchConditionName,
-			Context: &map[string]interface{}{
-				"tenant": p.getTenantID(service),
-			},
-		}
-	}
-}
-
-// getTenantID is a placeholder implementation
-func (p *Processor) getTenantID(service string) string {
-	return service
 }
 
 // classifyAndRecord decides whether an OpenFGA write error is permanent or

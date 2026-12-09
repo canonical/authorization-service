@@ -27,7 +27,7 @@ sequenceDiagram
     Authorization-service->>STS: ExchangeSession(Cookie)
     STS-->>Authorization-service: Access Token (JWT)
     Note over Authorization-service: Extract 'sub', 'tenant_id', and 'groups' from TokenClaims
-    Authorization-service->>FGA: BatchCheck (with tenant context and contextual group tuples)
+    Authorization-service->>FGA: BatchCheck (with contextual group tuples)
     FGA-->>Authorization-service: BatchCheckResponse (Allowed)
     Authorization-service-->>Envoy: gRPC CheckResponse (OK, adds Authorization Bearer)
     Envoy->>Client: HTTP 200 OK (forwarded upstream)
@@ -40,7 +40,7 @@ sequenceDiagram
 ### 1. OpenFGA Container
 - A temporary, real OpenFGA docker container is spawned.
 - The compiled modular authorization model is uploaded to a temporary test store.
-- Relationship tuples `(user:alice, assignee, role:r1)` and `(group:g-eng#member, assignee, role:r-eng)` (both conditioned on `tenant_match`), plus unconditioned `(role:r-eng#assignee, editor, generic-asset:doc-1)`, are persisted in OpenFGA.
+- Relationship tuples `(user:alice, assignee, role:r1)`, `(group:g-eng#member, assignee, role:r-eng)`, and `(role:r-eng#assignee, editor, generic-asset:doc-1)` are persisted in OpenFGA without conditions.
 
 ### 2. Local gRPC Server
 - Authorization-service's `ExternalAuthzService` is instantiated on the host machine.
@@ -57,10 +57,10 @@ sequenceDiagram
 
 ## Scenarios Tested
 
-The suite verifies six distinct behaviours:
+The suite verifies four distinct behaviours:
 
-### Scenario A: Multitenancy Enabled - Matching Tenant
-- **Setup:** Global tenancy is enabled. The mocked user token contains `"tenant_id": "Canonical"`.
+### Scenario A: Authenticated Allow
+- **Setup:** The mocked user token contains `"sub": "alice@example.com"` and `"tenant_id": "Canonical"`.
 - **Action:** An HTTP request with a valid cookie is sent to Envoy.
 - **Assertion:** The persisted `(user:alice, assignee, role:r1)` tuple satisfies the OpenFGA check, `allow`/`ok` is recorded, and Envoy returns `200 OK`.
 

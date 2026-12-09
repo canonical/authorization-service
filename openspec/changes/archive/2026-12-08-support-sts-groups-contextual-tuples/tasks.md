@@ -6,15 +6,15 @@
 
 ## 2. Core OpenFGA Model Update (`authz/model/core`)
 
-- [x] 2.1 Update `authz/model/core/core.fga` (`group.member: [user]`, `role.assignee: [user with tenant_match, group#member with tenant_match]`, remove `owner`), and verify with `go run . authz validate` and `cmd/authz/validate_test.go`.
+- [x] 2.1 Update `authz/model/core/core.fga` (`group.member: [user]`, `role.assignee: [user, group#member]`, remove `owner`), and verify with `go run . authz validate` and `cmd/authz/validate_test.go`.
 
 ## 3. Envoy External Authorization Contextual Group Tuples (`internal/service/authz`)
 
-- [x] 3.1 Update `internal/service/authz/external.go` to decode `stsv1.TokenClaims`, map `user_tenant` from `claims.GetTenantId()`, and attach deduplicated contextual group tuples (fail-closed validation), with unit tests in `internal/service/authz/external_test.go`.
+- [x] 3.1 Update `internal/service/authz/external.go` to decode `stsv1.TokenClaims` and attach deduplicated contextual group tuples (fail-closed validation), with unit tests in `internal/service/authz/external_test.go`.
 
 ## 4. Testcontainers Integration Tests (`tests/integration`)
 
-- [x] 4.1 Update `tests/integration/check/tenant_match_test.go`, `tests/integration/worker/multitenancy_test.go`, and `tests/integration/writemodel/writemodel_test.go` to test `tenant_match` on `role:r1#assignee` and `owner`-free `core.fga` compilation.
+- [x] 4.1 Update `tests/integration/check/`, `tests/integration/worker/multitenancy_test.go`, and `tests/integration/writemodel/writemodel_test.go` to write `role:r1#assignee` tuples without conditions and verify `owner`-free `core.fga` compilation.
 - [x] 4.2 Extend `tests/integration/check/check_integration_test.go` and add `tests/integration/check/contextual_groups_test.go` to verify `user -> contextual group -> persistent role#assignee -> resource`, deduplication, empty groups, and fail-closed denials against OpenFGA.
 
 ## 5. Documentation and Rollout (`README.md`, `authz/model/services/README.md`)
@@ -29,5 +29,4 @@
 
 - **Validation without trimming**: `buildGroupContextualTuples` skips exact `""` entries without calling `strings.TrimSpace`. It rejects IDs equal to `*`, IDs longer than 250 bytes, and IDs containing `#`, `:`, whitespace, or control characters (`401` / `invalid_groups_claim`, logged at `WarnContext` with `subject` and `tenant`, raw group values redacted).
 - **RFC 7519 `aud`/`iat`/`exp` tolerance**: `extractJWTClaims` strips only array `aud` or fractional `iat`/`exp` via strict top-level JSON decoding (`normalizeRFC7519Claims`) that preserves duplicate-key rejection.
-- **Worker condition compatibility**: `worker.Processor` resolves `tenant_match` per model type restriction (`internal/service/worker/condition.go`), verified against a real OpenFGA container in `TestWorker_OpenFGAConditionCompatibility_Integration`.
 - **Local environment exceptions**: `make lint` failed locally because `golangci-lint` (`v1.64.8`, built with `go1.26.0`) cannot read `go1.27.1` export data; CI runs `make lint` under matching Go tooling. Full `make test-int` passes locally via `HostAccessPorts` on rootless Podman.
