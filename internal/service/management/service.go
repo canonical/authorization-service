@@ -35,9 +35,31 @@ const (
 	maxContextualGroups = 100
 )
 
-// tokenVerifier verifies an STS JWT and returns its raw claims JSON.
+// TokenClaimsCarrier is the minimal verified-token surface the management
+// service needs to read raw claims JSON (satisfied by *oidc.IDToken).
+type TokenClaimsCarrier interface {
+	Claims(v interface{}) error
+}
+
+// tokenVerifier verifies an STS JWT and returns a claims carrier.
 type tokenVerifier interface {
-	Verify(ctx context.Context, token string) (json.RawMessage, error)
+	Verify(ctx context.Context, token string) (TokenClaimsCarrier, error)
+}
+
+// oidcVerifierAdapter adapts a go-oidc verifier (whose Verify returns
+// *oidc.IDToken) to the tokenVerifier contract.
+type oidcVerifierAdapter struct {
+	verify func(ctx context.Context, token string) (TokenClaimsCarrier, error)
+}
+
+// NewOIDCVerifierAdapter wraps a function that verifies a token and returns a
+// claims carrier (for example config's OIDC verifier) for the management service.
+func NewOIDCVerifierAdapter(verify func(ctx context.Context, token string) (TokenClaimsCarrier, error)) tokenVerifier {
+	return &oidcVerifierAdapter{verify: verify}
+}
+
+func (a *oidcVerifierAdapter) Verify(ctx context.Context, token string) (TokenClaimsCarrier, error) {
+	return a.verify(ctx, token)
 }
 
 // Service implements the ReBAC management domain logic shared by the gRPC and
@@ -97,8 +119,13 @@ type caller struct {
 
 // authenticate verifies the Bearer token and resolves the target tenant.
 func (s *Service) authenticate(ctx context.Context, bearerToken, tenantParam string) (*caller, error) {
-	raw, err := s.verifier.Verify(ctx, bearerToken)
+	tok, err := s.verifier.Verify(ctx, bearerToken)
 	if err != nil {
+		return nil, errUnauthenticated
+	}
+
+	var raw json.RawMessage
+	if err := tok.Claims(&raw); err != nil {
 		return nil, errUnauthenticated
 	}
 

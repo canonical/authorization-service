@@ -5,16 +5,19 @@ package config
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/openfga/go-sdk/client"
 	"github.com/openfga/go-sdk/credentials"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/canonical/authorization-service/authz/model"
 	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
@@ -24,9 +27,11 @@ import (
 	"github.com/canonical/authorization-service/internal/integration/sts"
 	"github.com/canonical/authorization-service/internal/integration/valkey"
 	"github.com/canonical/authorization-service/internal/metrics"
+	permissions_model "github.com/canonical/authorization-service/internal/model/permissions"
 	ruleRepository "github.com/canonical/authorization-service/internal/repository"
 	"github.com/canonical/authorization-service/internal/service/authz"
 	"github.com/canonical/authorization-service/internal/service/listen"
+	"github.com/canonical/authorization-service/internal/service/management"
 	"github.com/canonical/authorization-service/internal/service/permissions"
 	"github.com/canonical/authorization-service/internal/service/rules"
 )
@@ -38,13 +43,15 @@ type ClosableClientConnInterface interface {
 
 // Services holds all business logic services
 type Services struct {
-	Permissions   *permissions.Service
-	ExternalAuthz *authz.ExternalAuthzService
+	Permissions     *permissions.Service
+	ExternalAuthz   *authz.ExternalAuthzService
+	RebacManagement *management.GRPCServer
 }
 
 // Integrations holds all external service clients
 type Integrations struct {
 	jwkSetUrl       string
+	openFGAModelID  string
 	OpenFGA         openfga.OpenFGAClientInterface
 	Valkey          valkey.CacheClientInterface
 	STS             stsv1.SecurityTokenServiceClient
@@ -97,6 +104,7 @@ func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Trace
 		}
 
 		integrations.OpenFGA = openfgaClient
+		integrations.openFGAModelID = cfg.OpenFGA.AuthorizationModelID
 	}
 
 	// Initialize Valkey
@@ -211,6 +219,36 @@ func (i *Integrations) InitServiceRegistry(cfg *Config) error {
 	return nil
 }
 
+// openfgaModelReader adapts the OpenFGA SDK client to the ModelInspector's
+// AuthorizationModelReader contract by reading a specific model by ID.
+type openfgaModelReader struct {
+	client openfga.OpenFGAClientInterface
+}
+
+// ReadAuthorizationModel reads the authorization model with the given ID.
+func (r *openfgaModelReader) ReadAuthorizationModel(ctx context.Context, modelID string) (*openfgav1.AuthorizationModel, error) {
+	resp, err := r.client.ReadAuthorizationModelExecute(
+		r.client.ReadAuthorizationModel(ctx).Options(client.ClientReadAuthorizationModelOptions{
+			AuthorizationModelId: &modelID,
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read authorization model %q: %w", modelID, err)
+	}
+	// The SDK model type aliases the proto model's JSON shape; round-trip through
+	// protojson into the proto type the ModelInspector consumes.
+	sdkModel := resp.GetAuthorizationModel()
+	raw, err := json.Marshal(sdkModel)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal authorization model %q: %w", modelID, err)
+	}
+	var model openfgav1.AuthorizationModel
+	if err := protojson.Unmarshal(raw, &model); err != nil {
+		return nil, fmt.Errorf("failed to decode authorization model %q: %w", modelID, err)
+	}
+	return &model, nil
+}
+
 // NewOIDCVerifier constructs an OIDC token verifier backed by the remote JWKS URL.
 func NewOIDCVerifier(ctx context.Context, jwkSetURL string) authz.OidcVerifier {
 	keySet := oidc.NewRemoteKeySet(ctx, jwkSetURL)
@@ -275,10 +313,36 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 
 	extAuthz := authz.NewExternalAuthzService(verifier, i.STS, resourceMapper, i.OpenFGA, metrics.NewCheckRecorder(reg), serviceLogger, tracer)
 
-	return &Services{
+	services := &Services{
 		Permissions:   permissions.NewService(i.Valkey, metrics.NewPermissionsRecorder(reg), serviceLogger),
 		ExternalAuthz: extAuthz,
 	}
+
+	// ReBAC management service is only constructed when OpenFGA, Postgres, and a
+	// configured authorization model are all present (serve component).
+	if i.OpenFGA != nil && i.Postgres != nil && i.openFGAModelID != "" {
+		insp, inspErr := permissions_model.NewModelInspectorFromReader(context.Background(), &openfgaModelReader{client: i.OpenFGA}, i.openFGAModelID)
+		if inspErr != nil {
+			serviceLogger.Error("Failed to build authorization model inspector; ReBAC management service disabled", "error", inspErr)
+		} else {
+			mgmtRepo := ruleRepository.NewPostgresManagementRepository(i.Postgres, metrics.NewRepositoryRecorder(reg))
+			workRepo := ruleRepository.NewPostgresPermissionWorkRepository(i.Postgres, metrics.NewRepositoryRecorder(reg))
+			mgmtSvc := management.NewService(
+				management.NewOIDCVerifierAdapter(func(ctx context.Context, token string) (management.TokenClaimsCarrier, error) {
+					return verifier.Verify(ctx, token)
+				}),
+				i.OpenFGA,
+				mgmtRepo,
+				workRepo,
+				insp,
+				metrics.NewManagementRecorder(reg),
+				serviceLogger,
+			)
+			services.RebacManagement = management.NewGRPCServer(mgmtSvc)
+		}
+	}
+
+	return services
 }
 
 func (i *Integrations) CleanupIntegrations(logger *slog.Logger) {

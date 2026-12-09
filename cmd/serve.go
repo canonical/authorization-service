@@ -72,12 +72,18 @@ func serve(cmd *cobra.Command, args []string) error {
 	services := integrations.InitializeServices(tracer, logger, reg)
 
 	// Start gRPC server with functional options
+	grpcOpts := []grpc.ServerOption{
+		grpc.WithPermissionsService(services.Permissions),
+		grpc.WithExternalAuthz(services.ExternalAuthz),
+	}
+	if services.RebacManagement != nil {
+		grpcOpts = append(grpcOpts, grpc.WithRebacManagementService(services.RebacManagement))
+	}
 	grpcServer, err := grpc.NewServer(
 		cfg.Server,
 		logger,
 		reg,
-		grpc.WithPermissionsService(services.Permissions),
-		grpc.WithExternalAuthz(services.ExternalAuthz),
+		grpcOpts...,
 	)
 	if err != nil {
 		logger.Error("Failed to create gRPC server", "error", err)

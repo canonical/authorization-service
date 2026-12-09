@@ -18,16 +18,18 @@ import (
 	"github.com/canonical/authorization-service/internal/metrics"
 	"github.com/canonical/authorization-service/internal/service/authz"
 	"github.com/canonical/authorization-service/internal/service/listen"
+	"github.com/canonical/authorization-service/internal/service/management"
 	"github.com/canonical/authorization-service/internal/service/permissions"
 )
 
 // Server represents the gRPC server
 type Server struct {
-	grpcServer         *grpc.Server
-	listener           net.Listener
-	permissionsService *permissions.Service
-	externalAuthz      *authz.ExternalAuthzService
+	grpcServer          *grpc.Server
+	listener            net.Listener
+	permissionsService  *permissions.Service
+	externalAuthz       *authz.ExternalAuthzService
 	permissionIngestion *listen.GRPCIngestionServer
+	rebacManagement     *management.GRPCServer
 
 	logger *slog.Logger
 }
@@ -53,6 +55,13 @@ func WithExternalAuthz(svc *authz.ExternalAuthzService) ServerOption {
 func WithPermissionIngestionService(svc *listen.GRPCIngestionServer) ServerOption {
 	return func(s *Server) {
 		s.permissionIngestion = svc
+	}
+}
+
+// WithRebacManagementService sets the ReBAC management service
+func WithRebacManagementService(svc *management.GRPCServer) ServerOption {
+	return func(s *Server) {
+		s.rebacManagement = svc
 	}
 }
 
@@ -101,6 +110,11 @@ func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Re
 	if server.permissionIngestion != nil {
 		server.permissionIngestion.Register(grpcServer)
 		logger.Info("Registered Permission Ingestion service")
+	}
+
+	if server.rebacManagement != nil {
+		server.rebacManagement.Register(grpcServer)
+		logger.Info("Registered ReBAC Management service")
 	}
 
 	return server, nil

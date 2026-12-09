@@ -16,7 +16,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 
+	messagesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/internal/health"
 	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/metrics"
@@ -49,6 +51,7 @@ type Gateway struct {
 func NewGateway(cfg ServerConfig, reg *prometheus.Registry, logger *slog.Logger) (*Gateway, error) {
 	mux := runtime.NewServeMux(
 		runtime.WithMetadata(requestIDAnnotator),
+		runtime.WithForwardResponseOption(acceptedStatusModifier),
 	)
 	if err := mux.HandlePath(http.MethodGet, "/healthz", func(w http.ResponseWriter, r *http.Request, _ map[string]string) {
 		health.HandleHealthz(w, r)
@@ -84,11 +87,12 @@ func (g *Gateway) Start(grpcAddress string) error {
 	}
 	defer conn.Close()
 
-	// TODO: Register gRPC gateway handlers when proto is generated
-	// err = authzv1.RegisterPermissionsServiceHandler(context.Background(), g.mux, conn)
-	// if err != nil {
-	//     return fmt.Errorf("failed to register permissions service handler: %w", err)
-	// }
+	// Register the ReBAC management service handler, mapping async mutations to
+	// HTTP 202 Accepted with a Location header pointing at the operation.
+	err = messagesv1.RegisterRebacManagementServiceHandler(context.Background(), g.mux, conn)
+	if err != nil {
+		return fmt.Errorf("failed to register ReBAC management service handler: %w", err)
+	}
 
 	g.logger.Info("REST gateway listening", "address", g.server.Addr)
 	return g.server.ListenAndServe()
@@ -98,6 +102,23 @@ func (g *Gateway) Start(grpcAddress string) error {
 func (g *Gateway) Shutdown(ctx context.Context) error {
 	g.logger.Info("Shutting down REST gateway")
 	return g.server.Shutdown(ctx)
+}
+
+// acceptedStatusModifier translates the gRPC `x-http-status: 202` header set by
+// asynchronous management mutations into an HTTP 202 Accepted response and
+// surfaces the operation Location header set alongside it.
+func acceptedStatusModifier(ctx context.Context, w http.ResponseWriter, _ proto.Message) error {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return nil
+	}
+	if loc := md.Get("location"); len(loc) > 0 {
+		w.Header().Set("Location", loc[0])
+	}
+	if st := md.Get("x-http-status"); len(st) > 0 && st[0] == "202" {
+		w.WriteHeader(http.StatusAccepted)
+	}
+	return nil
 }
 
 // requestIDMiddleware sets the request ID for the request if not present in

@@ -25,16 +25,29 @@ import (
 
 // ── Fakes ─────────────────────────────────────────────────────────────────
 
+// fakeToken carries claims for tests.
+type fakeToken struct {
+	claims map[string]any
+}
+
+func (f *fakeToken) Claims(v interface{}) error {
+	raw, err := json.Marshal(f.claims)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, v)
+}
+
 type fakeVerifier struct {
 	claims map[string]any
 	err    error
 }
 
-func (f *fakeVerifier) Verify(context.Context, string) (json.RawMessage, error) {
+func (f *fakeVerifier) Verify(context.Context, string) (tokenClaimsCarrier, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
-	return json.Marshal(f.claims)
+	return &fakeToken{claims: f.claims}, nil
 }
 
 // fakeBatchCheckRequest satisfies client.SdkClientBatchCheckRequestInterface.
