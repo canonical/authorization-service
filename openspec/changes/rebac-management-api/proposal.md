@@ -2,37 +2,36 @@
 
 ## Why
 
-Portal applications and user interfaces need domain-level APIs to manage roles, role assignments, and resource permissions without exposing raw authorization-engine tuples. Hosting these APIs on `serve` and routing writes through the existing work queue keeps one consistent pipeline for database queries and mesh enforcement.
+Portal applications need domain APIs to manage roles, user-role links, group-role links, and resource permissions without exposing raw tuples. Hosting these APIs on `serve` and routing writes through the work queue preserves one pipeline for database queries and mesh enforcement.
 
 ## What Changes
 
-- Expose gRPC and REST management APIs on `serve` for roles, user-role assignments, role permissions, direct user permissions, permission catalog discovery, and asynchronous operation status.
-- Remove `owner` relations from `core.fga`, add computed `can_grant` aliases and `with tenant_match` on direct resource grants, remove the global `multitenancy_enabled` flag, and disable `tenant_match` enforcement by default (`tenant_enabled = false`) unless enabled per decision (`tenant_match: true` on route rules or tenant-scoped resource grant checks).
-- Serve `/api/v1/users/{user_id}/permissions` and `/api/v1/roles/{role_id}/permissions` from `roles`, `user_roles`, and `authorization_tuples` using `seq_id` keyset pagination and model-aware `permission_type` expansion (`can_grant` and concentric relations, with optional `exact=true`).
-- Inspect write payloads synchronously in `serve` before queueing work so callers mutate roles and grant permissions only when authorized for the target resource and scope (`tenant:{tenant}` or global `role:admin`).
-- Enqueue all mutations into `permission_update_work` without modifying its table schema (carrying `tenant` in `PermissionUpdateEnvelope`) and return `202 Accepted` with `operation_id` and `Location: /api/v1/operations/{operation_id}`.
+- Expose gRPC and REST APIs on `serve` for roles, user-role assignments, group-role assignments (`/api/v1/groups/{group_id}/roles`), direct role/user/group permission listings, role/user grants and revocations, permission catalog discovery, and operation status.
+- Build on PR #149 (`sts.v1.TokenClaims` with `sub`, `tenant_id`, ephemeral contextual `groups`, and `owner`-free `core.fga`), add computed `can_grant` aliases and `with tenant_match` on direct `generic-asset` grants, drop global `multitenancy_enabled`, and disable `tenant_match` unless opted in per decision (#154).
+- Serve `GET /api/v1/{users,roles,groups}/{id}/permissions` as direct-link `authorization_tuples` projections with `seq_id` keyset pagination and `permission_type` filtering (`can_grant`, concentric expansion, optional `exact=true`).
+- Persist soft links in `roles`, `user_roles`, and `group_roles` while keeping `user -> group` membership ephemeral in STS tokens.
+- Inspect write payloads synchronously in `serve` (with caller contextual `groups`) before queueing into unchanged `permission_update_work`, returning `202 Accepted` with `Location: /api/v1/operations/{operation_id}`.
 
 ## Non-goals
 
-- Resource-creation event ingestion and automatic role-template backfill (covered in Phase 2).
-- Adding gRPC or REST servers or operating modes to `worker`.
-- Introducing a dual-JWKS verifier for direct external identity providers that bypass STS.
-- Exposing raw tuple or raw authorization-model endpoints to API consumers.
+- Persisting `user -> group` memberships or exposing `POST`/`DELETE /api/v1/groups/{group_id}/permissions`.
+- Modeling `type group` as a full OpenFGA resource type (#153) or removing `condition tenant_match` (#154).
+- Resource-creation backfill (Phase 2, #138), `worker` API modes, dual-JWKS verification, or raw tuple/model endpoints.
 
 ## Capabilities
 
 ### New Capabilities
-- `rebac-management-api`: Domain gRPC and REST endpoints on `serve` for role management, user and role permission management, authorized resource search, payload authorization, and operation status tracking.
+- `rebac-management-api`: Domain gRPC and REST APIs on `serve` for roles, user-role and group-role links, direct permission listing with filtering, role/user grants, payload authorization, and operation status.
 
 ### Modified Capabilities
-- `permission-update-ingestion`: Carries `tenant` in `PermissionUpdateEnvelope`, attaches `tenant_match` whenever declared in the model, and syncs `user_roles` and decomposed `authorization_tuples` columns.
-- `external-authorization`: Disables `tenant_match` across the board by default (`tenant_enabled = false`) and enables it per route decision when `tenant_match: true` is configured on the matched rule.
+- `permission-update-ingestion`: Carries `tenant` in `PermissionUpdateEnvelope`, attaches `tenant_match` per active model, and syncs `user_roles`, `group_roles`, and decomposed `authorization_tuples`.
+- `external-authorization`: Disables `tenant_match` by default (`tenant_enabled = false`) and enables it per route when `tenant_match: true`, using `TokenClaims.tenant_id`.
 - `authz-model-and-rules-validation`: Supports optional per-rule `tenant_match` boolean in `rules.yaml` and seeding.
 
 ## Impact
 
 - **Affected packages**: `api/proto/v1`, `api/v1`, `openapi`, `authz/model`, `migrations`, `config`, `cmd`, `server/grpc`, `server/rest`, `internal/model/rules`, `internal/model/permissions`, `internal/repository`, `internal/service/rules`, `internal/service/authz`, `internal/service/management`, `internal/service/worker`, `internal/metrics`, `tests/integration`.
-- **Backward compatibility**: Additive protobuf fields, additive database migrations, default-off `tenant_match` route flag, and new `/api/v1/*` routes preserve existing `serve`, `listen`, and `worker` behavior while removing unused `owner` relations and broken global `multitenancy_enabled` gating.
+- **Backward compatibility**: Additive protos, migrations, default-off `tenant_match` flag, and `/api/v1/*` routes preserve existing behavior while aligning with PR #149.
 
 ## Success Metrics
 
