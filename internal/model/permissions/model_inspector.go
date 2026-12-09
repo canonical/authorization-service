@@ -6,7 +6,9 @@ package permissions
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
+	"sync"
 
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 )
@@ -23,41 +25,49 @@ type AuthorizationModelReader interface {
 // expansion, synchronous payload validation, and model-aware tenant_match
 // detection for the worker.
 type ModelInspector struct {
-	model *openfgav1.AuthorizationModel
 	// types maps object type name to its parsed relation metadata.
 	types map[string]*typeInfo
+	// impliedMu guards lazy implied-relation resolution.
+	impliedMu sync.Mutex
 }
 
 type relationInfo struct {
-	// assignable is true when the relation declares a direct [user] or
-	// [role#assignee] type restriction (i.e., it is a stored, assignable
-	// relation rather than a computed-only alias).
+	// stored is true when the relation has any directly related user type,
+	// including group#member. Stored relations are the concrete relations a
+	// concentric filter can match in SQL, regardless of subject kind.
+	stored bool
+	// userAssignable is true when the relation accepts a direct [user] subject.
+	userAssignable bool
+	// roleAssignable is true when the relation accepts a [role#assignee] subject.
+	roleAssignable bool
+	// assignable is true when either subject kind can be stored directly. It is
+	// used for the catalog and payload validation, where the subject kind is
+	// irrelevant.
 	assignable bool
-	// implied lists the concrete stored relations a computed relation expands
-	// to through same-object concentric unions and computedUserset chains
-	// (for example can_view -> [can_view can_edit can_delete]). For a stored
-	// relation it contains only itself.
-	implied []string
-	// requiresTenantMatch reports whether any directly related user type on
-	// the relation declares the tenant_match condition.
-	requiresTenantMatch bool
+	// rewrite is the relation's userset rewrite tree, if any.
+	rewrite *openfgav1.Userset
+	// implied caches the lazily resolved stored relations for this relation.
+	// impliedMu on ModelInspector guards these fields.
+	implied         []string
+	impliedErr      error
+	impliedResolved bool
 }
 
 type typeInfo struct {
-	relations map[string]*relationInfo
+	relations   map[string]*relationInfo
+	hasCanGrant bool
 }
 
 // NewModelInspector builds a ModelInspector from a compiled authorization model.
-// It returns an error when a computed can_grant alias resolves to a
-// non-concentric expression (such as tupleToUserset via "from parent"), which
-// Phase 1 does not support.
+// It records direct relation metadata only; implied concentric relations are
+// resolved lazily so unsupported rewrites on unrelated relations do not prevent
+// the management API from starting.
 func NewModelInspector(model *openfgav1.AuthorizationModel) (*ModelInspector, error) {
 	if model == nil {
 		return nil, fmt.Errorf("authorization model cannot be nil")
 	}
 
 	insp := &ModelInspector{
-		model: model,
 		types: make(map[string]*typeInfo, len(model.GetTypeDefinitions())),
 	}
 
@@ -66,36 +76,25 @@ func NewModelInspector(model *openfgav1.AuthorizationModel) (*ModelInspector, er
 		insp.types[td.GetType()] = ti
 
 		meta := td.GetMetadata().GetRelations()
-		for relName := range td.GetRelations() {
-			ri := &relationInfo{}
+		for relName, rewrite := range td.GetRelations() {
+			ri := &relationInfo{rewrite: rewrite}
 			if rm, ok := meta[relName]; ok {
 				for _, drut := range rm.GetDirectlyRelatedUserTypes() {
+					ri.stored = true
 					t := drut.GetType()
 					usersetRel := drut.GetRelation()
 					if t == "user" && usersetRel == "" {
-						ri.assignable = true
+						ri.userAssignable = true
 					}
 					if t == "role" && usersetRel == "assignee" {
-						ri.assignable = true
-					}
-					if drut.GetCondition() == "tenant_match" {
-						ri.requiresTenantMatch = true
+						ri.roleAssignable = true
 					}
 				}
 			}
+			ri.assignable = ri.userAssignable || ri.roleAssignable
 			ti.relations[relName] = ri
 		}
-	}
-
-	// Resolve implied concentric relations per type.
-	for typeName, ti := range insp.types {
-		for relName, ri := range ti.relations {
-			implied, err := insp.resolveImplied(typeName, relName, map[string]bool{})
-			if err != nil {
-				return nil, fmt.Errorf("resolving implied relations for %s#%s: %w", typeName, relName, err)
-			}
-			ri.implied = implied
-		}
+		_, ti.hasCanGrant = ti.relations["can_grant"]
 	}
 
 	return insp, nil
@@ -112,12 +111,16 @@ func NewModelInspectorFromReader(ctx context.Context, reader AuthorizationModelR
 }
 
 // AssignableCatalog returns the assignable resource types and permission types
-// defined in the model, excluding computed-only relations such as can_grant.
-// When resourceType is non-empty it filters to that type.
+// defined in the model, excluding computed-only relations such as can_grant
+// and types that do not define can_grant (which cannot be granted through the
+// management API). When resourceType is non-empty it filters to that type.
 func (m *ModelInspector) AssignableCatalog(resourceType string) map[string][]string {
 	out := make(map[string][]string)
 	for typeName, ti := range m.types {
 		if resourceType != "" && typeName != resourceType {
+			continue
+		}
+		if !ti.hasCanGrant {
 			continue
 		}
 		var perms []string
@@ -146,85 +149,140 @@ func (m *ModelInspector) ExpandPermissionType(resourceType, permissionType strin
 	if !ok {
 		return nil, fmt.Errorf("unknown resource_type %q", resourceType)
 	}
-	ri, ok := ti.relations[permissionType]
-	if !ok {
+	if _, ok := ti.relations[permissionType]; !ok {
 		return nil, fmt.Errorf("unknown permission_type %q on resource_type %q", permissionType, resourceType)
 	}
-	if len(ri.implied) == 0 {
+	implied, err := m.resolveImplied(resourceType, permissionType)
+	if err != nil {
+		return nil, err
+	}
+	if len(implied) == 0 {
 		return []string{permissionType}, nil
 	}
-	out := append([]string(nil), ri.implied...)
-	sort.Strings(out)
-	return out, nil
+	return implied, nil
 }
 
-// IsAssignable reports whether (resourceType, permissionType) is a directly
-// assignable relation (not a computed-only alias). Unknown types/relations
-// return false.
-func (m *ModelInspector) IsAssignable(resourceType, permissionType string) bool {
+// ExpandPermissionTypeAll resolves a permission_type filter across every
+// resource type that defines it. It returns the sorted, deduplicated concrete
+// stored relations. It returns an error when no resource type defines the
+// permission type or when a matching relation uses an unsupported rewrite.
+func (m *ModelInspector) ExpandPermissionTypeAll(permissionType string) ([]string, error) {
+	var out []string
+	found := false
+	for typeName, ti := range m.types {
+		if _, ok := ti.relations[permissionType]; !ok {
+			continue
+		}
+		found = true
+		implied, err := m.resolveImplied(typeName, permissionType)
+		if err != nil {
+			return nil, err
+		}
+		if len(implied) == 0 {
+			out = append(out, permissionType)
+			continue
+		}
+		out = append(out, implied...)
+	}
+	if !found {
+		return nil, fmt.Errorf("unknown permission_type %q", permissionType)
+	}
+	return dedupeSorted(out), nil
+}
+
+// IsAssignable reports whether (resourceType, permissionType) can be granted
+// to the given subject kind ("user" or "role"). With no subject kind it reports
+// whether either kind is directly assignable. Unknown types/relations and
+// types without a can_grant relation return false.
+func (m *ModelInspector) IsAssignable(resourceType, permissionType string, subjectKind ...string) bool {
 	ti, ok := m.types[resourceType]
-	if !ok {
+	if !ok || !ti.hasCanGrant {
 		return false
 	}
 	ri, ok := ti.relations[permissionType]
-	return ok && ri.assignable
-}
-
-// RequiresTenantMatch reports whether the (object_type, relation) pair declares
-// the tenant_match condition on any directly related user type in the model.
-// Unknown types/relations return false.
-func (m *ModelInspector) RequiresTenantMatch(objectType, relation string) bool {
-	ti, ok := m.types[objectType]
 	if !ok {
 		return false
 	}
-	ri, ok := ti.relations[relation]
-	return ok && ri.requiresTenantMatch
+	if len(subjectKind) == 0 {
+		return ri.assignable
+	}
+	switch subjectKind[0] {
+	case "user":
+		return ri.userAssignable
+	case "role":
+		return ri.roleAssignable
+	default:
+		return false
+	}
 }
 
-// resolveImplied walks same-object union and computedUserset chains from
-// relName and returns the concrete stored (directly assignable) relations it
-// reaches. A stored relation resolves to itself.
-func (m *ModelInspector) resolveImplied(typeName, relName string, seen map[string]bool) ([]string, error) {
+// resolveImplied returns the concrete stored relations reachable from relName
+// through same-object union and computedUserset rewrites. A stored relation
+// resolves to itself. Results are computed lazily on first use and cached, so an
+// unsupported rewrite only fails the relation that needs it.
+func (m *ModelInspector) resolveImplied(typeName, relName string) ([]string, error) {
 	ti, ok := m.types[typeName]
 	if !ok {
 		return nil, fmt.Errorf("unknown type %q", typeName)
+	}
+	ri, ok := ti.relations[relName]
+	if !ok {
+		return nil, fmt.Errorf("unknown relation %q on type %q", relName, typeName)
+	}
+
+	m.impliedMu.Lock()
+	defer m.impliedMu.Unlock()
+
+	if ri.impliedResolved {
+		return slices.Clone(ri.implied), ri.impliedErr
+	}
+	implied, err := m.computeImplied(typeName, relName, make(map[string]bool))
+	ri.implied = implied
+	ri.impliedErr = err
+	ri.impliedResolved = true
+	return slices.Clone(implied), err
+}
+
+// computeImplied walks same-object union and computedUserset chains from
+// relName and returns the concrete stored relations it reaches. The seen set is
+// scoped to one top-level resolution so cached results never depend on the
+// relation that triggered the walk.
+func (m *ModelInspector) computeImplied(typeName, relName string, seen map[string]bool) ([]string, error) {
+	ti, ok := m.types[typeName]
+	if !ok {
+		return nil, fmt.Errorf("unknown type %q", typeName)
+	}
+	ri, ok := ti.relations[relName]
+	if !ok {
+		return nil, fmt.Errorf("unknown relation %q on type %q", relName, typeName)
 	}
 	if seen[relName] {
 		return nil, nil
 	}
 	seen[relName] = true
 
-	ri, ok := ti.relations[relName]
-	if !ok {
-		return nil, fmt.Errorf("unknown relation %q on type %q", relName, typeName)
-	}
-
-	// Always start with the relation itself when it is stored/assignable.
 	var out []string
-	if ri.assignable {
+	if ri.stored {
 		out = append(out, relName)
 	}
 
-	// Follow the rewrite tree to surface any concentric union children (for
-	// example can_view: [...] or can_edit where can_edit is itself stored).
-	us := m.relationRewrite(typeName, relName)
-	if us == nil {
-		if !ri.assignable {
+	if ri.rewrite == nil {
+		if !ri.stored {
 			return nil, fmt.Errorf("relation %q on type %q has no userset rewrite", relName, typeName)
 		}
 		return dedupeSorted(out), nil
 	}
 
-	if err := m.collectConcentric(typeName, us, seen, &out); err != nil {
+	if err := m.collectConcentric(typeName, ri.rewrite, seen, &out); err != nil {
 		return nil, err
 	}
 	return dedupeSorted(out), nil
 }
 
 // collectConcentric walks a userset rewrite tree and accumulates reachable
-// stored relations. It returns an error on tupleToUserset ("from parent")
-// references, which Phase 1 cannot resolve into a same-object relation set.
+// stored relations. It returns an error on tupleToUserset ("from parent"),
+// intersection, and difference references, which cannot be represented as a
+// direct-relation filter.
 func (m *ModelInspector) collectConcentric(typeName string, us *openfgav1.Userset, seen map[string]bool, out *[]string) error {
 	switch v := us.GetUserset().(type) {
 	case *openfgav1.Userset_This:
@@ -234,7 +292,7 @@ func (m *ModelInspector) collectConcentric(typeName string, us *openfgav1.Userse
 		if ref == "" {
 			return fmt.Errorf("computed userset on type %q has empty relation reference", typeName)
 		}
-		sub, err := m.resolveImplied(typeName, ref, seen)
+		sub, err := m.computeImplied(typeName, ref, seen)
 		if err != nil {
 			return err
 		}
@@ -248,32 +306,14 @@ func (m *ModelInspector) collectConcentric(typeName string, us *openfgav1.Userse
 		}
 		return nil
 	case *openfgav1.Userset_Intersection:
-		for _, child := range v.Intersection.GetChild() {
-			if err := m.collectConcentric(typeName, child, seen, out); err != nil {
-				return err
-			}
-		}
-		return nil
+		return fmt.Errorf("intersection rewrite on type %q is not supported for managed filter expansion", typeName)
 	case *openfgav1.Userset_Difference:
-		if err := m.collectConcentric(typeName, v.Difference.GetBase(), seen, out); err != nil {
-			return err
-		}
-		return m.collectConcentric(typeName, v.Difference.GetSubtract(), seen, out)
+		return fmt.Errorf("difference rewrite on type %q is not supported for managed filter expansion", typeName)
 	case *openfgav1.Userset_TupleToUserset:
 		return fmt.Errorf("tupleToUserset (from parent) relation on type %q is not supported by ModelInspector in Phase 1", typeName)
 	default:
 		return nil
 	}
-}
-
-// relationRewrite returns the userset rewrite tree for (typeName, relName).
-func (m *ModelInspector) relationRewrite(typeName, relName string) *openfgav1.Userset {
-	for _, td := range m.model.GetTypeDefinitions() {
-		if td.GetType() == typeName {
-			return td.GetRelations()[relName]
-		}
-	}
-	return nil
 }
 
 // dedupeSorted removes duplicates and returns a sorted slice.

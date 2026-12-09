@@ -363,7 +363,6 @@ func (s *RuleSeeder) SeedService(ctx context.Context, file rules.SeedFile) (inse
 			StaticPrefix: cp.StaticPrefix,
 			PathRegex:    cp.PathRegex,
 			Priority:     r.Priority,
-			TenantMatch:  r.TenantMatch,
 			Tuples:       tuples,
 		})
 	}
