@@ -2,38 +2,40 @@
 
 ## Why
 
-Federated services create and delete tenant resources at runtime, and standard tenant roles (`admin`, `editor`, `viewer`) plus the creating actor need automatic permissions on every resource without coupling leaf services to internal role identifiers. Building Phase 2 on top of `rebac-management-api` lets services emit high-level resource events that the worker expands across database projections and OpenFGA.
+Federated services create and delete tenant resources at runtime, and standard tenant roles (`admin`, `editor`, `viewer`) need automatic permissions on every new resource without coupling leaf services to internal role UUIDs. Modeling platform `role_types` with a many-to-many `role_role_types` link supports role-only backfilling now while preparing for GCP-IAM-style custom role composition later.
 
 ## What Changes
 
-- Support an optional `backfill` section in federated `rules.yaml` files mapping resource types to `actor_permission` and standard tenant roles (`admin`, `editor`, `viewer`), validated offline by `seed validate` and `authz validate` and seeded atomically by `seed`.
-- Extend `PermissionUpdateEnvelope` (`api/proto/v1/messages.proto`) with additive `ResourceLifecycleEvent` (`CREATED` and `DELETED`) entries and enforce service-namespace ownership during ingestion.
-- Provision system-managed standard roles (`admin`, `editor`, `viewer`, `is_system = true`) per tenant idempotently on role listing and worker processing, and protect system roles from rename or deletion via `/api/v1/roles/{role_id}`.
-- Expand `CREATED` events in `worker.Processor` into creator and standard-role permissions, track live resources in `authorization_resources`, purge all permissions on `DELETED` events, and chunk OpenFGA writes into batches of at most 100 tuples.
-- Add `authorization-service backfill --service <slug>` to enqueue chunked backfill work rows for existing resources when a service updates its `backfill` rules.
-
-## Non-goals
-
-- Tenant-defined custom role auto-assignment rules (Model 2; custom roles receive explicit resource grants only).
-- Automatic historical backfill execution inside `authorization-service seed`.
-- Cross-service tuple writes outside a federated service's own resource namespace.
+- Introduce first-class `role_types` (`admin`, `editor`, `viewer`) and a `role_role_types` junction table linking tenant `roles` to one or more `role_types`.
+- Expose read-only `GET /api/v1/role-types` and `GET /api/v1/role-types/{slug}` discovery endpoints on `serve`, plus `is_system` and `role_types` metadata on role responses.
+- Support an optional `backfill` block in federated `rules.yaml` files mapping each `object_resource_type` to `role_types` relation lists (`admin`, `editor`, `viewer`), validated offline for single-service ownership and `role#assignee` compatibility, and seeded atomically into `role_type_mappings`.
+- Extend `PermissionUpdateEnvelope` (`api/proto/v1/messages.proto`) with additive `ResourceLifecycleEvent` (`CREATED` and `DELETED`) entries (`op`, `object`) without `actor`, single-user, or group backfilling.
+- Materialize protected per-tenant system roles (`is_system = true`) idempotently on `GET /api/v1/roles` and worker `CREATED` processing.
+- Expand `CREATED` events in `worker.Processor` across `roles -> role_role_types -> role_types -> role_type_mappings` into OpenFGA (without `tenant_match`) and `authorization_tuples`, track resources in `authorization_resources`, purge all object tuples on `DELETED`, and chunk OpenFGA writes at `<= 100` tuples.
+- Add `authorization-service backfill --service <slug>` to enqueue chunked backfill work for existing resources.
 
 ## Capabilities
 
 ### New Capabilities
-- `resource-event-backfiller`: System role provisioning, resource lifecycle expansion (`CREATED` and `DELETED`) in the worker, live resource catalog tracking, and CLI backfill replay.
+- `resource-event-backfiller`: First-class `role_types`, `role_role_types` composition, read-only role-type catalog endpoints, resource lifecycle expansion for roles only, live resource catalog tracking, and CLI backfill replay.
 
 ### Modified Capabilities
-- `authz-model-and-rules-validation`: Offline syntax, standard-role allowlist, namespace, and OpenFGA model cross-validation for optional `backfill` mappings in `rules.yaml`.
-- `permission-update-ingestion`: Ingestion and service-namespace validation of `ResourceLifecycleEvent` items alongside tuple operations in `PermissionUpdateEnvelope`.
+- `authz-model-and-rules-validation`: Offline syntax, single-service type ownership, `role_types` validation, and `role#assignee` OpenFGA cross-validation for `backfill` blocks in `rules.yaml`.
+- `permission-update-ingestion`: Ingestion and service-namespace validation of `ResourceLifecycleEvent` (`op`, `object`) alongside `PermissionOperation` entries in `PermissionUpdateEnvelope`.
 
 ## Impact
 
-- **Affected packages**: `api/proto/v1`, `api/v1`, `migrations`, `cmd`, `config`, `internal/model/rules`, `internal/model/permissions`, `internal/repository`, `internal/service/rules`, `internal/service/listen`, `internal/service/management`, `internal/service/worker`, `internal/metrics`, `tests/integration`.
-- **Backward compatibility**: Optional `backfill` YAML blocks and additive protobuf fields preserve compatibility with existing `rules.yaml` files and ingestion producers.
+- **Affected packages**: `api/proto/v1`, `api/v1`, `openapi`, `migrations`, `cmd`, `config`, `internal/model/rules`, `internal/model/permissions`, `internal/repository`, `internal/service/rules`, `internal/service/listen`, `internal/service/management`, `internal/service/worker`, `internal/metrics`, `tests/integration`.
+- **Backward compatibility**: Optional `backfill` YAML blocks, read-only `/api/v1/role-types` routes, and additive protobuf fields preserve compatibility with existing `rules.yaml` files and ingestion producers.
+
+## Non-goals
+
+- Backfilling single-user (`actor`) or group permissions on `CREATED` events (use `PermissionOperation` instead).
+- Exposing REST or gRPC write APIs for `role_types`, `role_type_mappings`, or `role_role_types` composition.
+- Allowing two federated services to own backfill mappings for the same `object_resource_type`.
 
 ## Success Metrics
 
-- 100% of unit, CLI validation, and testcontainers integration tests pass with race detection enabled.
-- `CREATED` events populate both OpenFGA and `authorization_tuples` for the actor and tenant `admin`, `editor`, and `viewer` roles, and `DELETED` events leave zero orphan tuples.
+- 100% of unit, CLI validation, and testcontainers integration tests pass with `-race`.
+- `CREATED` events materialize `(role:<uuid>#assignee, <relation>, <object>)` tuples across OpenFGA and `authorization_tuples`, and `DELETED` events leave zero orphan tuples.
 - Batches exceeding 100 expanded tuples succeed via chunked idempotent OpenFGA writes.
