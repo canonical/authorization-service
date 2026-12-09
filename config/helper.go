@@ -44,23 +44,20 @@ type Services struct {
 
 // Integrations holds all external service clients
 type Integrations struct {
-	jwkSetUrl           string
-	MultitenancyEnabled bool
-	OpenFGA             openfga.OpenFGAClientInterface
-	Valkey              valkey.CacheClientInterface
-	STS                 stsv1.SecurityTokenServiceClient
-	Postgres            postgres.DBClientInterface
-	KafkaConsumer       kafkaintegration.ConsumerInterface
-	ServiceRegistry     *listen.ServiceRegistry
+	jwkSetUrl       string
+	OpenFGA         openfga.OpenFGAClientInterface
+	Valkey          valkey.CacheClientInterface
+	STS             stsv1.SecurityTokenServiceClient
+	Postgres        postgres.DBClientInterface
+	KafkaConsumer   kafkaintegration.ConsumerInterface
+	ServiceRegistry *listen.ServiceRegistry
 
 	stsConn ClosableClientConnInterface
 }
 
 func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Tracer) (*Integrations, error) {
 	var err error
-	integrations := &Integrations{
-		MultitenancyEnabled: cfg.MultitenancyEnabled,
-	}
+	integrations := &Integrations{}
 
 	if cfg.ExtAuthzService != nil && (cfg.HasComponent(ComponentExtAuthz) || cfg.HasComponent(ComponentListener)) {
 		integrations.jwkSetUrl = cfg.ExtAuthzService.JwkSetURL
@@ -276,7 +273,7 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 
 	verifier := NewOIDCVerifier(context.Background(), i.jwkSetUrl)
 
-	extAuthz := authz.NewExternalAuthzService(verifier, i.STS, resourceMapper, i.OpenFGA, i.MultitenancyEnabled, metrics.NewCheckRecorder(reg), serviceLogger, tracer)
+	extAuthz := authz.NewExternalAuthzService(verifier, i.STS, resourceMapper, i.OpenFGA, metrics.NewCheckRecorder(reg), serviceLogger, tracer)
 
 	return &Services{
 		Permissions:   permissions.NewService(i.Valkey, metrics.NewPermissionsRecorder(reg), serviceLogger),

@@ -164,7 +164,7 @@ func TestCheck_ContextualGroups_Integration(t *testing.T) {
 	}
 	grpcServer := grpc.NewServer()
 	extSvc := authz.NewExternalAuthzService(
-		mockVerifier, mockSTS, mockMapper, fgaClient, true, nil, suite.TestLogger, noop.NewTracerProvider().Tracer("test"),
+		mockVerifier, mockSTS, mockMapper, fgaClient, nil, suite.TestLogger, noop.NewTracerProvider().Tracer("test"),
 	)
 	extSvc.Register(grpcServer)
 	go func() { _ = grpcServer.Serve(l) }()

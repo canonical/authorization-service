@@ -31,19 +31,19 @@ import (
 type Component string
 
 const (
-	ComponentServer              Component = "server"
-	ComponentExtAuthz            Component = "ext_authz_service"
-	ComponentOpenFGA             Component = "openfga"
+	ComponentServer             Component = "server"
+	ComponentExtAuthz           Component = "ext_authz_service"
+	ComponentOpenFGA            Component = "openfga"
 	ComponentOpenFGAModelWriter Component = "openfga_model_writer"
-	ComponentValkey              Component = "valkey"
-	ComponentSTS                 Component = "sts"
-	ComponentPostgres            Component = "postgres"
-	ComponentLogging             Component = "logging"
-	ComponentTelemetry           Component = "telemetry"
-	ComponentKafka               Component = "kafka"
-	ComponentWorker              Component = "worker"
-	ComponentMetrics             Component = "metrics"
-	ComponentListener            Component = "listener"
+	ComponentValkey             Component = "valkey"
+	ComponentSTS                Component = "sts"
+	ComponentPostgres           Component = "postgres"
+	ComponentLogging            Component = "logging"
+	ComponentTelemetry          Component = "telemetry"
+	ComponentKafka              Component = "kafka"
+	ComponentWorker             Component = "worker"
+	ComponentMetrics            Component = "metrics"
+	ComponentListener           Component = "listener"
 )
 
 var AllComponents = []Component{
@@ -69,19 +69,18 @@ const (
 
 // Config represents the application configuration
 type Config struct {
-	MultitenancyEnabled bool                   `validate:"" envconfig:"MULTITENANCY_ENABLED" mapstructure:"multitenancy_enabled" default:"false"`
-	Server              *ServerConfig          `validate:"" mapstructure:"server"`
-	ExtAuthzService     *ExtAuthzServiceConfig `validate:"" mapstructure:"ext_authz_service"`
-	OpenFGA             *OpenFGAConfig         `validate:"" mapstructure:"openfga"`
-	Valkey              *ValkeyConfig          `validate:"" mapstructure:"valkey"`
-	STS                 *STSConfig             `validate:"" mapstructure:"sts"`
-	Postgres            *PostgresConfig        `validate:"" mapstructure:"postgres"`
-	Logging             *LoggingConfig         `validate:"" mapstructure:"logging"`
-	Telemetry           *TelemetryConfig       `validate:"" mapstructure:"telemetry"`
-	Kafka               *KafkaConfig           `validate:"" mapstructure:"kafka"`
-	Listener            *ListenerConfig        `validate:"" mapstructure:"listener"`
-	Worker              *WorkerConfig          `validate:"" mapstructure:"worker"`
-	Metrics             *MetricsConfig         `validate:"" mapstructure:"metrics"`
+	Server          *ServerConfig          `validate:"" mapstructure:"server"`
+	ExtAuthzService *ExtAuthzServiceConfig `validate:"" mapstructure:"ext_authz_service"`
+	OpenFGA         *OpenFGAConfig         `validate:"" mapstructure:"openfga"`
+	Valkey          *ValkeyConfig          `validate:"" mapstructure:"valkey"`
+	STS             *STSConfig             `validate:"" mapstructure:"sts"`
+	Postgres        *PostgresConfig        `validate:"" mapstructure:"postgres"`
+	Logging         *LoggingConfig         `validate:"" mapstructure:"logging"`
+	Telemetry       *TelemetryConfig       `validate:"" mapstructure:"telemetry"`
+	Kafka           *KafkaConfig           `validate:"" mapstructure:"kafka"`
+	Listener        *ListenerConfig        `validate:"" mapstructure:"listener"`
+	Worker          *WorkerConfig          `validate:"" mapstructure:"worker"`
+	Metrics         *MetricsConfig         `validate:"" mapstructure:"metrics"`
 
 	activeComponents map[Component]bool
 }

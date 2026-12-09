@@ -58,12 +58,11 @@ var _ ExternalAuthzServiceInterface = (*ExternalAuthzService)(nil)
 type ExternalAuthzService struct {
 	envoyAuth.UnimplementedAuthorizationServer
 
-	verifier            oidcVerifier
-	sts                 stsv1.SecurityTokenServiceClient
-	resourceMapper      rules.ResourceMapperInterface
-	fga                 openfga.OpenFGAClientInterface
-	multitenancyEnabled bool
-	metrics             Metrics
+	verifier       oidcVerifier
+	sts            stsv1.SecurityTokenServiceClient
+	resourceMapper rules.ResourceMapperInterface
+	fga            openfga.OpenFGAClientInterface
+	metrics        Metrics
 
 	logger *slog.Logger
 	tracer trace.Tracer
@@ -76,7 +75,6 @@ func NewExternalAuthzService(
 	sts stsv1.SecurityTokenServiceClient,
 	resourceMapper rules.ResourceMapperInterface,
 	fga openfga.OpenFGAClientInterface,
-	multitenancyEnabled bool,
 	metrics Metrics,
 	logger *slog.Logger,
 	tracer trace.Tracer,
@@ -85,14 +83,13 @@ func NewExternalAuthzService(
 		metrics = NoopMetrics{}
 	}
 	return &ExternalAuthzService{
-		verifier:            verifier,
-		sts:                 sts,
-		resourceMapper:      resourceMapper,
-		fga:                 fga,
-		multitenancyEnabled: multitenancyEnabled,
-		metrics:             metrics,
-		logger:              logger,
-		tracer:              tracer,
+		verifier:       verifier,
+		sts:            sts,
+		resourceMapper: resourceMapper,
+		fga:            fga,
+		metrics:        metrics,
+		logger:         logger,
+		tracer:         tracer,
 	}
 }
 
@@ -214,10 +211,7 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 		return unauthorized("issue with STS JWT"), checkOutcome{result: "deny", reason: "jwt_invalid", authType: authType}, nil
 	}
 	userIdentity := claims.GetSub()
-	tenant := ""
-	if s.multitenancyEnabled {
-		tenant = claims.GetTenantId()
-	}
+	tenant := claims.GetTenantId()
 
 	contextualTuples, err := buildGroupContextualTuples(userIdentity, claims.GetGroups())
 	if err != nil {
@@ -250,13 +244,6 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 	if matchedRule == nil {
 		s.logger.ErrorContext(ctx, "No matching rule was returned found")
 		return nil, checkOutcome{result: "error", reason: "internal_error", authType: authType, subject: userIdentity, tenant: tenant}, fmt.Errorf("no matching rule found")
-	}
-
-	if s.multitenancyEnabled {
-		if matchedRule.Tenant == nil || *matchedRule.Tenant == "" {
-			s.logger.ErrorContext(ctx, "Rule does not have an associated tenant, but multitenancy is enabled", "rule_id", matchedRule.Id)
-			return nil, checkOutcome{result: "error", reason: "internal_error", authType: authType, subject: userIdentity, tenant: tenant}, fmt.Errorf("rule %s has no tenant but multitenancy is enabled", matchedRule.Id)
-		}
 	}
 
 	// Attach contextual group tuples to each check item when present.
