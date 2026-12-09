@@ -264,15 +264,13 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 		}, &rules.RuleWithTuples{Id: "rule-docs", Tenant: &tenantCanonical}, nil).
 		AnyTimes()
 
-	// Instantiate ExternalAuthzService with MultitenancyEnabled = true and register
-	metrics := &recordingAuthzMetrics{}
+	// Instantiate ExternalAuthzService and register it.
 	extSvcMultitenant := authz.NewExternalAuthzService(
 		mockVerifier,
 		mockSTS,
 		mockResourceMapper,
 		fgaClient,
-		true, // multitenancyEnabled = true
-		metrics,
+		nil,
 		suite.TestLogger,
 		noop.NewTracerProvider().Tracer("test"),
 	)

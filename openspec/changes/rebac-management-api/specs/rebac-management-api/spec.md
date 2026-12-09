@@ -14,7 +14,6 @@ Non-goals:
 - Persisting `user -> group` membership in PostgreSQL or OpenFGA (kept ephemeral in STS `TokenClaims.groups` per PR #149).
 - Exposing `POST` or `DELETE` on `/api/v1/groups/{group_id}/permissions`.
 - Modeling `type group` as a full OpenFGA resource type with `can_view`/`can_edit` relations (deferred to #153).
-- Removing `condition tenant_match` or redesigning cross-tenant resource access (deferred to #154).
 - Hosting management APIs or operating modes on `worker`, introducing a second JWKS verifier, or automatic resource-creation backfill (Phase 2).
 
 Key decisions:
@@ -24,11 +23,11 @@ Key decisions:
 - **Interim group read gate until #153**: Until `type group` defines resource access relations in OpenFGA, `GET /api/v1/groups/{group_id}/roles` and `GET /api/v1/groups/{group_id}/permissions` authorize callers who hold `member` on `group:{group_id}` (via contextual `TokenClaims.groups`) or hold tenant/global admin access.
 - **Asynchronous queue writes over synchronous dual writes**: Queueing atomic envelopes avoids holding database transactions across external RPCs (alternative: synchronous write-through, deferred).
 - **Computed `can_grant` alias without `owner`**: Builds on PR #149's `owner`-free `core.fga` and maps `can_grant` to each resource's top relation (`can_delete`, `can_administer`, or `editor`).
-- **Decision-basis `tenant_match` kept for Phase 1**: `tenant_match` stays disabled (`tenant_enabled = false`) unless a decision opts in; removal and cross-tenant resource implications are tracked in #154.
+- **No `condition tenant_match`**: Building on PR #149's removal of `condition tenant_match`, this change carries no per-rule or per-decision tenant condition enforcement (resolving #154). Tenant scoping is carried by the `tenant` envelope field, tenant-scoped role UUIDs, and `tenant:{tenant}` / global `role:admin` admin gates.
 - **Natural-key batch revocation over surrogate grant IDs**: Clients revoke permissions by `(resource_type, resource_id, permission_type)` without requiring a database row lookup first.
 
 Backward compatibility:
-- Additive `/api/v1/*` endpoints and gRPC service definitions preserve `/healthz`, `listen`, and `worker` behavior while building on PR #149's `TokenClaims` and `core.fga` model contract and replacing process-wide `multitenancy_enabled` gating.
+- Additive `/api/v1/*` endpoints and gRPC service definitions preserve `/healthz`, `listen`, and `worker` behavior while building on PR #149's `TokenClaims` and `core.fga` model contract and removing process-wide `multitenancy_enabled` gating.
 
 ## ADDED Requirements
 
@@ -93,14 +92,14 @@ The service SHALL expose `GET /api/v1/permissions` returning the resource types 
 - **THEN** `serve` returns HTTP `200 OK` listing each matching resource type and its assignable permission types while omitting computed-only relations
 
 ### Requirement: Payload Inspection and Anti-Escalation on Resource Grants
-Before enqueueing `POST` or `DELETE` on `/api/v1/roles/{role_id}/permissions` or `/api/v1/users/{user_id}/permissions`, `serve` SHALL validate 1 to 50 assignable items and verify that the caller holds `can_grant` and `permission_type` on every target resource with `tenant_enabled = (tenant != "")` and `user_tenant = tenant`.
+Before enqueueing `POST` or `DELETE` on `/api/v1/roles/{role_id}/permissions` or `/api/v1/users/{user_id}/permissions`, `serve` SHALL validate 1 to 50 assignable items and verify that the caller holds `can_grant` and `permission_type` on every target resource.
 
 #### Scenario: Granting permissions on resources the caller controls
 - **WHEN** an authenticated caller holds `can_grant` and `can_edit` on `svc-x/contract:1` under the target `tenant` and sends `POST /api/v1/users/{user_id}/permissions` for an eligible `user_id` with `(svc-x/contract, 1, can_edit)`
 - **THEN** `serve` enqueues the atomic write operation into `permission_update_work` and returns HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` and `operation_id`
 
-#### Scenario: Denying grant when caller lacks can_grant or matching tenant role
-- **WHEN** a caller lacks `can_grant` on `svc-x/contract:1` or holds `can_grant` only through a conditioned tuple for a different tenant when `tenant != ""`
+#### Scenario: Denying grant when caller lacks can_grant
+- **WHEN** a caller lacks `can_grant` on `svc-x/contract:1`
 - **THEN** `serve` rejects the entire request with HTTP `403 Forbidden` / gRPC `PermissionDenied` and enqueues nothing
 
 #### Scenario: Denying grant to a user or role outside a non-empty tenant

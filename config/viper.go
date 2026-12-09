@@ -196,9 +196,6 @@ func bindFlagIfChanged(v *viper.Viper, flags *pflag.FlagSet, flagName string, vi
 // bindEnvVars explicitly registers environment variable keys and aliases with Viper so
 // that v.Unmarshal can bind environment variables into struct fields reliably.
 func bindEnvVars(v *viper.Viper) {
-	// Multitenancy
-	_ = v.BindEnv("multitenancy_enabled", "MULTITENANCY_ENABLED")
-
 	// Server
 	_ = v.BindEnv("server.grpc_port", "GRPC_PORT", "SERVER_GRPC_PORT")
 	_ = v.BindEnv("server.http_port", "HTTP_PORT", "SERVER_HTTP_PORT")

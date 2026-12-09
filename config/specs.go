@@ -69,7 +69,6 @@ const (
 
 // Config represents the application configuration
 type Config struct {
-	MultitenancyEnabled bool                   `validate:"" envconfig:"MULTITENANCY_ENABLED" mapstructure:"multitenancy_enabled" default:"false"`
 	Server              *ServerConfig          `validate:"" mapstructure:"server"`
 	ExtAuthzService     *ExtAuthzServiceConfig `validate:"" mapstructure:"ext_authz_service"`
 	OpenFGA             *OpenFGAConfig         `validate:"" mapstructure:"openfga"`
