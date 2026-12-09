@@ -1,0 +1,74 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: Tenant Propagation in Permission Update Envelopes
+`PermissionUpdateEnvelope` SHALL carry an optional `tenant` identifier (defaulting to `""` when unset) inside the queued `permission_update_work` payload from ingestion through worker execution without adding tenant columns to `permission_update_work`.
+
+#### Scenario: Enqueueing an envelope with a tenant identifier
+- **WHEN** `serve` or `listen` persists a `PermissionUpdateEnvelope` carrying `tenant = "300"`
+- **THEN** `permission_update_work` stores the serialized envelope in `payload` without tenant columns and supplies `tenant = "300"` when the worker decodes the claimed row
+
+#### Scenario: Enqueueing a legacy envelope without a tenant field
+- **WHEN** `listen` persists a `PermissionUpdateEnvelope` that omits `tenant`
+- **THEN** ingestion succeeds and the worker decodes `tenant = ""` without breaking existing producers
+
+### Requirement: Normalized Tuple Projection and Role Assignment Bookkeeping
+When recording a processed work row, the worker SHALL persist `tenant` and generated subject/object parts in `authorization_tuples` and SHALL synchronize user and group `role` `assignee` operations with `user_roles (user_id, role_id)` and `group_roles (group_id, role_id)` in one transaction. Tuple writes and deletes SHALL use the tenant-less OpenFGA natural key. The worker SHALL create role links only for active roles.
+
+#### Scenario: Mirroring resource permission writes and deletes with decomposed columns
+- **WHEN** the worker records a processed write or delete for `(role:<uuid>#assignee, can_edit, svc-x/contract:1)` under `tenant = "300"`
+- **THEN** `authorization_tuples` upserts the row with `tenant = "300"` and generated `subject_type`, `subject_id`, `object_type`, and `object_id` columns, or deletes the row matching the tenant-less natural key `(subject, user_set_subject_relation, relation, object)`
+
+#### Scenario: Deleting a tuple under a different tenant label
+- **WHEN** a tuple was mirrored under `tenant = "300"` and a delete for the same natural key arrives under `tenant = "400"`
+- **THEN** the worker deletes the mirror row and does not leave a phantom row under either tenant label
+
+#### Scenario: Synchronizing user_roles on user role assignment changes
+- **WHEN** the worker records a processed write or delete for `(user:u1, assignee, role:<uuid>)` where `<uuid>` matches an active row in `roles`
+- **THEN** the bookkeeping transaction idempotently inserts into or deletes from `user_roles (user_id, role_id)` in lockstep with the authorization engine state
+
+#### Scenario: Synchronizing group_roles on group role assignment changes
+- **WHEN** the worker records a processed write or delete for `(group:<gid>#member, assignee, role:<uuid>)` where `<uuid>` matches an active row in `roles`
+- **THEN** the bookkeeping transaction idempotently inserts into or deletes from `group_roles (group_id, role_id)` in lockstep with the authorization engine state while never storing `user -> group` memberships
+
+#### Scenario: Ignoring role links for a soft-deleted role
+- **WHEN** the worker records a role-assignment write whose role has been soft-deleted
+- **THEN** the worker does not create a `user_roles` or `group_roles` row
+
+### Requirement: Role Deletion Cleanup Convergence
+When a role is soft-deleted, the worker SHALL remove all user assignments, group assignments, and resource grants associated with that role. Cleanup SHALL be bounded per OpenFGA request and SHALL resume until no role tuples remain. A write that races with role deletion SHALL NOT leave effective access after cleanup completes.
+
+#### Scenario: Cleaning up a role with more tuples than one OpenFGA request allows
+- **WHEN** a soft-deleted role has more assignments or grants than the OpenFGA per-request tuple limit
+- **THEN** the worker applies bounded cleanup batches and continues until no tuples for the role remain
+
+#### Scenario: Retrying cleanup after a partial failure
+- **WHEN** a cleanup batch fails after earlier batches succeeded
+- **THEN** retrying the cleanup is idempotent and completes the remaining deletes without restoring earlier tuples
+
+#### Scenario: Write racing with role deletion
+- **WHEN** a role write passes the deleted-role check, the role is soft-deleted, and the write is then applied to OpenFGA
+- **THEN** subsequent cleanup removes the assignment or grant and the role-link projection does not retain it
+
+### Requirement: Retry Compensation for Applied Writes
+If OpenFGA application succeeds but bookkeeping fails, the retry SHALL converge OpenFGA and the projection. Writes that must be dropped because the target role is now deleted SHALL be converted into idempotent compensating deletes.
+
+#### Scenario: Bookkeeping failure followed by role deletion
+- **WHEN** a role write is applied to OpenFGA, bookkeeping fails, the role is soft-deleted, and the work row is retried
+- **THEN** the retry removes the previously applied tuple from OpenFGA and leaves no role-link row
+
+#### Scenario: Bookkeeping failure without role deletion
+- **WHEN** a write is applied to OpenFGA, bookkeeping fails, and the work row is retried while the role remains active
+- **THEN** the retry re-applies the write idempotently and records the projection and role links
+
+### Requirement: Atomic Tuple Application per Work Row
+A work row SHALL NOT leave an unrecorded prefix of writes or deletes in OpenFGA. Each work row SHALL fit within one OpenFGA transaction, or the worker SHALL reconcile the applied prefix before marking the row failed.
+
+#### Scenario: Work exceeds the OpenFGA transaction limit
+- **WHEN** a queued operation contains more tuples than OpenFGA accepts in one request
+- **THEN** the operation is split into independently processable work rows before application
+
+#### Scenario: A later batch fails
+- **WHEN** a batch fails after an earlier batch for the same logical operation succeeded
+- **THEN** the worker records or compensates the successful prefix before reporting failure

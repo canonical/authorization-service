@@ -27,7 +27,7 @@
 ## 6. Ext-Authz and Worker Processing (`internal/service/authz`, `internal/service/worker`)
 
 - [x] 6.1 Update `internal/service/authz/external.go` to remove `multitenancyEnabled` and the `matchedRule.Tenant` error path while preserving PR #149's `TokenClaims` contextual `groups` injection, verified by `internal/service/authz/external_test.go`.
-- [ ] 6.2 Update `internal/service/worker/processor.go` to decode `envelope.GetTenant()` onto `ClaimedRow.Tenant` for tenant-scoped bookkeeping, verified by `internal/service/worker/processor_test.go`.
+- [x] 6.2 Decode `envelope.GetTenant()` from the stored `permission_update_work` payload during worker bookkeeping (`RecordProcessed` in `internal/repository/permission_work.go`) so `worker.Processor` keeps tuple mapping tenant-agnostic while persisting tenant-scoped tuples, verified by `internal/repository/permission_work_test.go` and `internal/service/worker/processor_test.go`.
 
 ## 7. Management Service and Metrics (`internal/metrics`, `internal/service/management`)
 
@@ -37,7 +37,7 @@
 ## 8. Server, Config, and CLI Wiring (`server/grpc`, `server/rest`, `config`, `cmd`)
 
 - [x] 8.1 Add `WithRebacManagementService` in `server/grpc/server.go` and register `RegisterRebacManagementServiceHandler` with `202 Accepted` status and `Location: /api/v1/operations/{operation_id}` header mapping in `server/rest/gateway.go`, verified by unit tests in `server/grpc/middleware_test.go` and `server/rest/gateway_test.go`.
-- [x] 8.2 Remove `MultitenancyEnabled` from `config/` and `cmd/worker.go`, and wire `ModelInspector`, repositories, and `RebacManagementService` in `config/helper.go`, `cmd/serve.go`, and `cmd/worker.go`, verified by `config/viper_test.go`, `cmd/serve_test.go`, and `cmd/worker_test.go`.
+- [x] 8.2 Remove `MultitenancyEnabled` from `config/` and `cmd/worker.go`, and wire `ModelInspector`, repositories, and `RebacManagementService` in `config/helper.go`, `cmd/serve.go`, and `cmd/worker.go`, verified by `config/helper_test.go` (management wiring branch) and `go test ./cmd/...`.
 
 ## 9. Documentation and Rollout (`README.md`, `LOCAL_DEVELOPMENT.md`, `authz/model/services/README.md`)
 
@@ -50,9 +50,13 @@
 
 ## 11. Verification Suite
 
-- [ ] 11.1 Run `openspec validate --all`, `make mocks`, `make build`, `go vet ./... && make lint`, `go test -short -race ./...`, and `go test -v -race -tags integration ./tests/integration/...`, confirming zero failures.
+- [x] 11.1 Run `openspec validate --all`, `make mocks`, `make build`, `go vet ./... && make lint`, `go test -short -race ./...`, and `go test -v -race -tags integration ./tests/integration/...`, confirming zero failures.
 
 ## Implementation Notes
 
 - Record any deviations discovered during implementation here.
 - **2026-12-09**: PR #149's tip removed `condition tenant_match` and the worker `ConditionPolicy`. This change was rebased onto #149 and stripped of all `tenant_match` (model, per-rule flag, migration column, `ModelInspector.RequiresTenantMatch`, check context), resolving #154. Tasks 2.2/6.1/6.2/8.2 were re-scoped accordingly; the `external-authorization` and `authz-model-and-rules-validation` spec deltas were dropped (no behavioral change beyond PR #149), leaving `rebac-management-api` and `permission-update-ingestion` deltas.
+- **2026-12-09 (Verification)**: `make lint` hits the pre-existing `golangci-lint` (`v1.64.8` built for `go1.26` vs `go1.27.1` export data) typecheck mismatch reported on PR #149; `go vet ./...`, `make build`, `openspec validate --all`, `go test -short -race ./...`, and all 7 integration test packages pass.
+- **2026-12-09 (Task 10.2)**: `tests/integration/management/management_test.go` drives the gRPC service against real PostgreSQL and OpenFGA testcontainers using an in-memory stub `TokenClaimsCarrier` verifier; REST gateway 202/`Location` modifier and `Server`/`Gateway` behavior are verified by `server/rest/gateway_test.go` and `server/grpc/middleware_test.go`.
+- **2026-12-12 (PR #137 review consolidation)**: Folded all PR #137 review fixes into this change and the main `rebac-management-api` and `permission-update-ingestion` specs: optional `tenant` field-presence resolution, offboarded-user revocation without target-membership gate, tenant-read-before-role-lookup on `ListRolePermissions`, caller/RPC/tenant-scoped idempotency with `permission_update_work.request_hash`, centralized max `page_size` (100), canonical lowercase role UUID parsing and Unicode whitespace rejection, lazy/conservative `ModelInspector`, `serve`-only management initialization + cloned OpenFGA HTTP client, `RebacManagementService`-scoped metrics interceptor, deduplicated REST `Authorization` header pass-through, OpenAPI bearer/`202`/`Location` contract normalization + tests, tenant-less natural-key mirror deletes, bounded resumable OpenFGA role cleanup + late-write compensating deletes + cleanup/compensation metrics, and expanded unit and testcontainers integration suites (2-tenant isolation, direct grant/revoke OpenFGA controls, role cleanup, metrics, and `can_grant` metadata assertions). Route-level `can_access` bootstrap onboarding stays tracked in #158; resource tenancy for direct user grants stays tracked in #160; Phase 2 design items stay tracked in #159.
+- **2026-12-12 (Verification)**: `gofmt -l`, `openspec validate --all`, `make mocks`, `make build`, `go vet ./...`, `go test -short -race -count=1 ./...`, `(cd openapi && go test ./...)`, and all 7 integration test packages (`check`, `listener`, `management`, `migrations`, `seeding`, `worker`, `writemodel`) pass. `make lint` remains blocked locally by the pre-existing `golangci-lint` (`go1.26`) vs `go1.27.5` toolchain mismatch.

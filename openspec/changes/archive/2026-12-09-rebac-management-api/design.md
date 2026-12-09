@@ -16,16 +16,19 @@ See `proposal.md` for motivation and `specs/` for behavioral requirements.
 **Goals:**
 - Define `RebacManagementService` in `api/proto/v1/management.proto` and expose it on `cmd/serve.go` over both gRPC and `grpc-gateway` REST (`/api/v1/*`) with generated OpenAPI v2 and v3 specs.
 - Reuse PR #149's STS OIDC verifier and `sts.v1.TokenClaims` (`sub`, `tenant_id`, `groups`), inject contextual `(user:{sub}, member, group:{g})` tuples on management `BatchCheck` calls, and drop process-wide `MULTITENANCY_ENABLED` and any per-rule `tenant_match` (resolving #154).
-- Route all permission, user-role, and group-role writes through `permission_update_work` without altering its table schema, returning `202 Accepted` with `operation_id` (`UUIDv7`) and `Location: /api/v1/operations/{operation_id}`.
-- Cache an in-memory `ModelInspector` from `ReadAuthorizationModel` to serve `GET /api/v1/permissions`, expand `permission_type=can_grant` and concentric filters, and validate writes synchronously.
-- Support direct-only keyset pagination (`seq_id > after`) across `roles`, `user_roles`, `group_roles`, and `authorization_tuples` with single-table Index-Only Scan coverage under expanded `relation = ANY(...)` filters.
+- Route all permission, user-role, and group-role writes through `permission_update_work` (adding nullable `request_hash` for caller/RPC/tenant-scoped idempotency), returning `202 Accepted` with `operation_id` (`UUIDv7`) and `Location: /api/v1/operations/{operation_id}`.
+- Cache an in-memory `ModelInspector` from `ReadAuthorizationModel` (initialized only on `serve`) to serve `GET /api/v1/permissions`, lazily expand `permission_type=can_grant` and concentric filters (including group-only stored relations and rejecting unsupported intersection/difference), and validate writes synchronously.
+- Support direct-only keyset pagination (`seq_id > after`, max `page_size` 100) across `roles`, `user_roles`, `group_roles`, and `authorization_tuples` with single-table Index-Only Scan coverage under expanded `relation = ANY(...)` filters.
+- Converge role soft-deletion via resumable bounded OpenFGA cleanup and compensating deletes for late role writes.
 
 **Non-Goals:**
 - Persisting `user -> group` memberships in PostgreSQL or OpenFGA.
 - Exposing `POST` or `DELETE` on `/api/v1/groups/{group_id}/permissions`.
 - Promoting `type group` to a first-class OpenFGA resource type with `can_view`/`can_edit` relations (tracked in #153).
+- Bootstrapping route-level `can_access` grants on `service:authorization-service` (#158).
+- Deriving resource tenancy for direct user grants on tenant-ambiguous resources (#160).
 - Adding HTTP/gRPC servers, operating modes, or dual-JWKS configuration to `cmd/worker.go`.
-- Ingesting `resource.created` lifecycle events or running role-template backfills (Phase 2, #138).
+- Ingesting `resource.created` lifecycle events or running role-template backfills (Phase 2, #138) or Phase 2 design changes (#159).
 - Server-side `UNION ALL` expansion across `user_roles`/`group_roles` in permission-listing endpoints or calling OpenFGA `ListObjects`.
 
 ## Architecture & Data Flow
@@ -51,7 +54,7 @@ flowchart TD
     end
 
     subgraph Stores["PostgreSQL & OpenFGA"]
-        QUEUE[("permission_update_work (unchanged DDL)")]
+        QUEUE[("permission_update_work (+ request_hash)")]
         ROLES[("roles + user_roles + group_roles")]
         TUPLES[("authorization_tuples (seq_id, tenant, generated parts)")]
         FGA["OpenFGA (BatchCheck + contextual groups, Write, ReadAuthorizationModel)"]
@@ -78,7 +81,7 @@ flowchart TD
 
 ### Decision 1: Protobuf Contract (`management.proto`), `allow_delete_body`, and Hosting on `serve`
 - **Choice**:
-  - Define `RebacManagementService` in `api/proto/v1/management.proto` mapping HTTP routes under `/api/v1/*` (with optional `tenant` parameter on tenant-scoped RPCs defaulting to `claims.GetTenantId()`):
+  - Define `RebacManagementService` in `api/proto/v1/management.proto` mapping HTTP routes under `/api/v1/*` (with optional `tenant` parameter using field presence: omitted defaults to `claims.GetTenantId()` or `""`; explicitly empty `""` selects global scope):
     - Roles: `ListRoles` (`GET /api/v1/roles`), `GetRole` (`GET /api/v1/roles/{role_id}`), `UpsertRole` (`PUT /api/v1/roles/{role_id}`), `DeleteRole` (`DELETE /api/v1/roles/{role_id}`).
     - Catalog: `ListAvailablePermissions` (`GET /api/v1/permissions`).
     - Role permissions (direct): `ListRolePermissions` (`GET /api/v1/roles/{role_id}/permissions`), `GrantRolePermissions` (`POST /api/v1/roles/{role_id}/permissions`), `RevokeRolePermissions` (`DELETE /api/v1/roles/{role_id}/permissions`, `body: "*"`).
@@ -87,9 +90,9 @@ flowchart TD
     - User roles: `ListUserRoles` (`GET /api/v1/users/{user_id}/roles`), `AssignUserRole` (`POST /api/v1/users/{user_id}/roles`), `RemoveUserRole` (`DELETE /api/v1/users/{user_id}/roles/{role_id}`).
     - Group roles: `ListGroupRoles` (`GET /api/v1/groups/{group_id}/roles`), `AssignGroupRole` (`POST /api/v1/groups/{group_id}/roles`), `RemoveGroupRole` (`DELETE /api/v1/groups/{group_id}/roles/{role_id}`).
     - Operations: `GetOperation` (`GET /api/v1/operations/{operation_id}`).
-  - Add `allow_delete_body=true` to `protoc-gen-openapiv2` and `protoc-gen-grpc-gateway` options in `buf.gen.yaml` so batch natural-key `DELETE` endpoints generate valid Swagger v2, OpenAPI v3, and gateway handlers.
-  - Add `optional string tenant = 9;` to `PermissionUpdateEnvelope` in `api/proto/v1/messages.proto`.
-  - Register `RebacManagementService` in `server/grpc` and wire `RegisterRebacManagementServiceHandler` in `server/rest/gateway.go` from `cmd/serve.go`.
+  - Add `allow_delete_body=true` to `protoc-gen-openapiv2` and `protoc-gen-grpc-gateway` options in `buf.gen.yaml` and normalize generated OpenAPI (`openapi/convert.go`) so management operations declare bearer security, documented success schemas, `202 Accepted`, `Location`, and `Idempotency-Key`.
+  - Add `optional string tenant = 9;` and `optional string cleanup_role_id = 10;` to `PermissionUpdateEnvelope` in `api/proto/v1/messages.proto`.
+  - Register `RebacManagementService` in `server/grpc` (scoping the management metrics unary interceptor to `/authorization.service.api.v1.RebacManagementService/`) and wire `RegisterRebacManagementServiceHandler` in `server/rest/gateway.go` from `cmd/serve.go` (using grpc-gateway's built-in `Authorization` pass-through and forwarding `Idempotency-Key`).
 - **Rationale**: Reuses the existing `buf` + `grpc-gateway` + `openapi/convert.go` pipeline, keeps `worker` free of network API surface, and keeps group permission writes routed through roles while allowing read-only inspection of direct `group#member` tuples (such as `tenant` grants).
 - **Alternatives Considered**:
   - *Hosting on `worker` with `standalone`/`hybrid` modes*: Rejected because `serve` already owns external traffic, STS JWKS, Postgres, and OpenFGA clients.
@@ -101,11 +104,13 @@ flowchart TD
   - Build on PR #149's `core.fga` (`group.member: [user]`, `role.assignee: [user, group#member]`, no `owner`) and add computed `define can_grant: <top_relation>` aliases (`core.fga` `generic-asset`: `editor`; `tenant-service.fga` `tenant`: `can_delete`; `support.fga` `support/feature`: `can_administer`).
   - Remove `config.MultitenancyEnabled` (`MULTITENANCY_ENABLED`) and the broken `matchedRule.Tenant` check in `internal/service/authz/external.go`. Carry no `tenant_match` / `tenant_enabled` / `user_tenant` check context: route checks and management checks evaluate the graph directly against `user:{sub}` plus contextual `group#member` tuples (resolving #154).
   - Add `authz/model/services/authorization-service/rules.yaml` enforcing `can_access` on `service:authorization-service` and forwarding the STS JWT (`sub`, `tenant_id`, `groups`).
-  - Verify the STS Bearer JWT in `RebacManagementService` via `ext_authz_service.jwk_set_url`, decode `sts.v1.TokenClaims` (`sub`, `tenant_id`, `groups`), resolve `tenant` from the request's optional `tenant` field defaulting to `claims.GetTenantId()` (`""` when unset), validate/deduplicate `groups` with PR #149's fail-closed rules (`401` on invalid/excessive entries), and attach `(user:{sub}, member, group:{g})` contextual tuples to every management OpenFGA `BatchCheck` call.
+  - Verify the STS Bearer JWT in `RebacManagementService` via `ext_authz_service.jwk_set_url`, decode `sts.v1.TokenClaims` (`sub`, `tenant_id`, `groups`), resolve `tenant` from optional field presence (omitted defaults to `claims.GetTenantId()` or `""`; explicitly empty `""` selects global scope), validate/deduplicate `groups` with PR #149's fail-closed rules (`401` on invalid/excessive entries), and attach `(user:{sub}, member, group:{g})` contextual tuples to every management OpenFGA `BatchCheck` call.
+  - Enforce canonical lowercase UUID validation on role IDs (`ParseRoleUUID`), reject Unicode whitespace/control characters on `user_id`/`group_id`, and enforce centralized pagination limits (default 50, max 100).
   - Enforce handler-level OpenFGA `BatchCheck` (max 50 resource items per request):
     - Resource grant/revoke (`POST`/`DELETE .../permissions`): caller `user:{sub}` MUST pass both `can_grant` and `permission_type` on every target `resource_type:resource_id`.
     - Role & assignment admin gate (`PUT`/`DELETE /roles/{role_id}`, `POST`/`DELETE /roles/{role_id}/permissions`, `POST`/`DELETE /users/{user_id}/roles`, `POST`/`DELETE /groups/{group_id}/roles`, and `GET /users/{user_id}/...` when `user_id != sub`): when `tenant != ""`, caller MUST pass `can_edit` on `tenant:{tenant}`; when `tenant == ""`, caller MUST pass `assignee` on `role:admin`.
-    - Tenant user membership gate (`POST /users/{user_id}/permissions`, `POST /users/{user_id}/roles` when `tenant != ""`): target `user:{user_id}` MUST pass `can_view` on `tenant:{tenant}`.
+    - Tenant read gate (`GET /roles`, `GET /roles/{role_id}`, `GET /roles/{role_id}/permissions`): require `can_view` on `tenant:{tenant}` (or `assignee` on `role:admin` for global scope) before role lookup so unauthorized callers cannot probe role existence.
+    - Tenant user membership gate (`POST /users/{user_id}/permissions`, `POST /users/{user_id}/roles` when `tenant != ""`): target `user:{user_id}` MUST pass `can_view` on `tenant:{tenant}`. Revocations (`DELETE /users/{user_id}/permissions`, `DELETE /users/{user_id}/roles/{role_id}`) omit target membership so offboarded users can be cleaned up.
     - Group assignment validation (`POST`/`DELETE /groups/{group_id}/roles`): validate `group_id` against PR #149's group identifier rules (`400` on invalid) and require an active `role_id` in target `tenant` (`403` otherwise); no OpenFGA target-group tenant-membership check in Phase 1 because groups are global UUIDv7 containers.
     - Phase 1 interim group read gate (`GET /groups/{group_id}/roles`, `GET /groups/{group_id}/permissions`): caller MUST pass `member` on `group:{group_id}` (evaluated against contextual `TokenClaims.groups`) OR pass the tenant/global admin gate (`can_edit` on `tenant:{tenant}` / `assignee` on `role:admin`). Tracked in #153 to replace this with explicit OpenFGA `group` resource access checks (`can_view`) once `type group` becomes a first-class resource type.
 - **Rationale**: Reuses PR #149's ephemeral group contract without duplicating group storage, lets group-backed admins manage roles/permissions seamlessly, stays forward-compatible with #153's first-class `type group` model, and removes the `condition tenant_match` complexity that PR #149 already removed (resolving #154).
@@ -115,20 +120,21 @@ flowchart TD
   - *Blocking group-role API on full `type group` modeling*: Deferred to #153; the interim `member`-or-admin read gate is a forward-compatible subset of future `group#can_view`.
 
 ### Decision 3: Cached `ModelInspector` for Catalog, `can_grant` Filter Expansion, and Validation
-- **Choice**: Introduce `internal/model/permissions/model_inspector.go` that loads `ReadAuthorizationModel(AuthorizationModelID)` once and caches the parsed type/relation graph for the process lifetime:
-  1. **Assignable catalog (`GET /api/v1/permissions`)**: Returns relations that declare direct `[user]` or `[role#assignee]` type restrictions, excluding computed-only relations (`can_grant`).
-  2. **Concentric & computed filter expansion (`permission_type`, `exact`)**: By default (`exact=false`), resolves same-object concentric union and `computedUserset` chains (`can_grant -> ['can_delete']`, `can_view -> ['can_view', 'can_edit', 'can_delete']`) into concrete stored relation arrays for SQL `t.relation = ANY(...)` queries; when `exact=true`, matches only literal stored `t.relation = $permission_type`.
+- **Choice**: Introduce `internal/model/permissions/model_inspector.go` initialized only by `cmd/serve.go` (`InitializeServices` `Management: true`, disabled in `cmd/authz/check.go`), cloning the OpenFGA SDK HTTP client before setting `OPENFGA_TIMEOUT` so `http.DefaultClient` is never mutated:
+  1. **Assignable catalog (`GET /api/v1/permissions`)**: Separates stored relations (including `group#member`-only relations) from directly user- or role-assignable relations, excluding computed-only aliases (`can_grant`).
+  2. **Lazy concentric & computed filter expansion (`permission_type`, `exact`)**: Resolves same-object concentric union and `computedUserset` chains lazily per requested relation (including when `resource_type` is omitted), rejects intersection/difference/unsupported `tupleToUserset` only for managed operations instead of blocking startup on unrelated relations, and matches literal `t.relation = $permission_type` when `exact=true`.
   3. **Synchronous payload validation**: Rejects unknown `resource_type`s or non-assignable `permission_type`s with `InvalidArgument` (`400`) before queueing.
 - **Rationale**: Eliminates hardcoded per-service relation maps and powers filtered permission queries from SQL indexes without OpenFGA `ListObjects`.
 - **Alternatives Considered**:
   - *OpenFGA `ListObjects` for UI permission queries*: Rejected as the primary path because `ListObjects` lacks cursor pagination and caps unsorted results at 1000 items.
 
-### Decision 4: Asynchronous Queue Persistence & Soft-Delete Role Cleanup
+### Decision 4: Asynchronous Queue Persistence, Idempotent Replay, and Resumable Role Cleanup
 - **Choice**:
-  - Keep `permission_update_work` DDL completely untouched (`tenant` rides inside `PermissionUpdateEnvelope.tenant` in `payload`). Add `InsertReturningID(ctx, WorkRow) (string, error)` and `GetByID(ctx, id) (*OperationRecord, error)` to `PermissionWorkRepository`, using reserved service slug `"authorization-service"` and namespacing caller `Idempotency-Key` headers as `<tenant>:<key>` (defaulting `<key>` to a generated `UUIDv7` when omitted) so tenants cannot collide on `(service, idempotency_key)`.
-  - Return HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` (via `grpc.SetHeader` + `grpc-gateway` response modifier) containing `operation_id` and `status = "received"`. On `GET /api/v1/operations/{operation_id}`, verify `row.Service == "authorization-service"` and `decodedEnvelope.GetTenant() == callerTenant` (returning `404` otherwise).
-  - On `DELETE /api/v1/roles/{role_id}`: in a single Postgres transaction, set `roles.deleted_at = now()`, read the role's current `user_roles`, `group_roles`, and `authorization_tuples` rows to build delete `PermissionOperation`s (placing user and group `assignee` deletes before resource permission deletes), and enqueue one cleanup work row in `permission_update_work`.
-- **Rationale**: Soft-deleting `roles.deleted_at` immediately hides the role from `GET /api/v1/roles`, `GET /api/v1/users/{user_id}/roles`, and `GET /api/v1/groups/{group_id}/roles` (`WHERE r.deleted_at IS NULL`), while the worker cleans up OpenFGA tuples asynchronously without distributed transactions.
+  - Add nullable `request_hash TEXT` to `permission_update_work` (`tenant` and internal `cleanup_role_id` ride inside `PermissionUpdateEnvelope` in `payload`). Management writes use reserved service slug `"authorization-service"` (rejected unconditionally by `listen.NewServiceRegistry`), scope caller `Idempotency-Key` headers as `<tenant>:<caller_sub>:<rpc>:<client-key>` (defaulting to a generated `UUIDv7`), and store `SHA-256(canonical request)` in `request_hash`. On duplicate key conflict, matching `request_hash` returns the existing `operation_id` while mismatch returns `AlreadyExists` (`409`). Listener rows keep `request_hash` null.
+  - Return HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` (via `grpc.SetHeader` + `grpc-gateway` response modifier) containing `operation_id` and `status = "received"`. On `GET /api/v1/operations/{operation_id}`, verify `row.Service == "authorization-service"` and `decodedEnvelope.GetTenant() == callerTenant` (returning `404` otherwise), derive `updated_at` from all transition timestamps, and expose error fields only when `status == "failed"`.
+  - Enforce OpenFGA's 100-tuple transaction limit before enqueue and reject oversized rows in `openFGAApplier.ApplyTuples`.
+  - On `DELETE /api/v1/roles/{role_id}`: in one Postgres transaction, set `roles.deleted_at = now()` and enqueue a cleanup work row carrying `cleanup_role_id`. The worker repeatedly reads remaining role tuples from OpenFGA (querying `Object: role:<id>` plus `User: role:<id>#assignee` with `Object: <type>:` per relation-bearing model type) and deletes bounded batches from OpenFGA and the mirror until empty. Late writes for deleted roles are converted to idempotent compensating deletes before apply; if a role is deleted concurrently after apply, bookkeeping locks the role row, skips role-link creation, and enqueues follow-up cleanup.
+- **Rationale**: Soft-deleting `roles.deleted_at` immediately hides the role from list endpoints (`WHERE r.deleted_at IS NULL`), while OpenFGA-backed resumable cleanup and compensating deletes converge even across partial failures and concurrent writes.
 - **Alternatives Considered**:
   - *Synchronous PG transaction bracketing OpenFGA `Write`*: Rejected for Phase 1 to avoid holding DB connections across network RPCs and split-brain commit edge cases.
 
@@ -141,7 +147,7 @@ flowchart TD
     - `GET /api/v1/roles/{role_id}/permissions`: `tenant = $tenant AND subject_type = 'role' AND subject_id = $role_id AND user_set_subject_relation = 'assignee'`
     - `GET /api/v1/groups/{group_id}/permissions`: `tenant = $tenant AND subject_type = 'group' AND subject_id = $group_id AND user_set_subject_relation = 'member' AND object_type != 'role'`
     UIs compose effective views from these direct endpoints plus `GET /api/v1/users/{user_id}/roles` and `GET /api/v1/groups/{group_id}/roles`.
-  - In `RecordProcessed`, scope `authorization_tuples` deletes by `tenant = $tenant` and synchronize both `(user:<uid>, assignee, role:<uuid>)` into `user_roles (user_id, role_id)` and `(group:<gid>#member, assignee, role:<uuid>)` into `group_roles (group_id, role_id)` whenever `<uuid>` parses as a UUID matching a row in `roles` (non-UUID platform roles such as `role:admin` continue mirroring into `authorization_tuples` without FK errors).
+  - In `RecordProcessed`, delete `authorization_tuples` by the tenant-less OpenFGA natural key `(subject, user_set_subject_relation, relation, object)` (matching OpenFGA's single tuple space) and synchronize `(user:<uid>, assignee, role:<uuid>)` into `user_roles` and `(group:<gid>#member, assignee, role:<uuid>)` into `group_roles` only when `<uuid>` is a canonical UUID matching an active (`deleted_at IS NULL`) row in `roles`.
 - **Rationale**: Eliminates ephemeral-group asymmetry between self and admin queries, avoids `UNION ALL` duplicate rows and cursor instability, prevents raw `role#assignee` rows from leaking into direct resource permissions, keeps `relation = ANY(...)` scans sort-free, and mirrors `user_roles` and `group_roles` uniformly without cross-table tenant drift.
 - **Alternatives Considered**:
   - *Server-side 3-way `UNION ALL` expanding `user_roles` and caller `claims.Groups` in `GET /users/{user_id}/permissions`*: Rejected because admin queries for other users cannot see ephemeral JWT groups, producing inconsistent behavior and duplicate cursor rows.
@@ -212,6 +218,9 @@ ALTER TABLE authorization_tuples
     ADD CONSTRAINT chk_authorization_tuples_colon_delimited
         CHECK (strpos(subject, ':') > 1 AND strpos(object, ':') > 1);
 
+ALTER TABLE permission_update_work
+    ADD COLUMN request_hash TEXT;
+
 DROP INDEX IF EXISTS idx_authorization_tuples_subject_userset;
 
 CREATE INDEX idx_authz_tuples_subject_seq
@@ -224,6 +233,14 @@ CREATE INDEX idx_authz_tuples_subject_type_seq
 
 CREATE INDEX idx_authz_tuples_object_seq
     ON authorization_tuples (tenant, object_type, object_id, relation, seq_id);
+
+CREATE INDEX idx_authz_tuples_subject_natural
+    ON authorization_tuples (subject_type, subject_id, user_set_subject_relation, seq_id)
+    INCLUDE (tenant, relation, object_type, object_id, object, created_at);
+
+CREATE INDEX idx_authz_tuples_object_natural
+    ON authorization_tuples (object_type, object_id, seq_id)
+    INCLUDE (tenant, subject_type, subject_id, user_set_subject_relation, relation, created_at);
 -- +goose StatementEnd
 
 -- +goose Down
@@ -231,6 +248,11 @@ CREATE INDEX idx_authz_tuples_object_seq
 DROP INDEX IF EXISTS idx_authz_tuples_object_seq;
 DROP INDEX IF EXISTS idx_authz_tuples_subject_type_seq;
 DROP INDEX IF EXISTS idx_authz_tuples_subject_seq;
+DROP INDEX IF EXISTS idx_authz_tuples_object_natural;
+DROP INDEX IF EXISTS idx_authz_tuples_subject_natural;
+
+ALTER TABLE permission_update_work
+    DROP COLUMN IF EXISTS request_hash;
 
 CREATE INDEX idx_authorization_tuples_subject_userset
     ON authorization_tuples (subject, user_set_subject_relation);
