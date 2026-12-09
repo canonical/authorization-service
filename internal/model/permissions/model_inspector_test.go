@@ -26,12 +26,12 @@ type group
 
 type role
   relations
-    define assignee: [user with tenant_match, group#member with tenant_match]
+    define assignee: [user, group#member]
 
 type generic-asset
   relations
-    define viewer: [user with tenant_match, role#assignee] or editor
-    define editor: [user with tenant_match, role#assignee]
+    define viewer: [user, role#assignee] or editor
+    define editor: [user, role#assignee]
     define can_grant: editor
 
 type tenant
@@ -50,10 +50,6 @@ type support/feature
     define can_administer: [user, role#assignee, support/group#member]
     define can_access: [user, support/group#member] or can_administer
     define can_grant: can_administer
-
-condition tenant_match(tenant_enabled: bool, tenant: string, user_tenant: string) {
-  !tenant_enabled || tenant == "" || tenant == user_tenant
-}
 `
 
 func compileTestModel(t *testing.T) *ModelInspector {
@@ -133,25 +129,4 @@ func TestModelInspector_Validation(t *testing.T) {
 
 	_, err = insp.ExpandPermissionType("tenant", "unknown-rel", false)
 	assert.Error(t, err)
-}
-
-func TestModelInspector_TenantMatchDetection(t *testing.T) {
-	insp := compileTestModel(t)
-
-	// role#assignee declares tenant_match on user and group#member.
-	assert.True(t, insp.RequiresTenantMatch("role", "assignee"))
-
-	// generic-asset direct user relations declare tenant_match.
-	assert.True(t, insp.RequiresTenantMatch("generic-asset", "viewer"))
-	assert.True(t, insp.RequiresTenantMatch("generic-asset", "editor"))
-
-	// group#member is unconditioned.
-	assert.False(t, insp.RequiresTenantMatch("group", "member"))
-
-	// tenant relations are unconditioned.
-	assert.False(t, insp.RequiresTenantMatch("tenant", "can_view"))
-
-	// Unknown types/relations return false.
-	assert.False(t, insp.RequiresTenantMatch("unknown-type", "assignee"))
-	assert.False(t, insp.RequiresTenantMatch("role", "unknown-rel"))
 }

@@ -27,7 +27,6 @@ type RuleWithTuples struct {
 	StaticPrefix string       `json:"static_prefix"`
 	PathRegex    string       `json:"path_regex"`
 	Priority     int          `json:"priority"`
-	TenantMatch  *bool        `json:"tenant_match"`
 	Tenant       *string      `json:"tenant"`
 	Revision     string       `json:"revision"`
 	RuleTuples   []*RuleTuple `json:"rule_tuples"`

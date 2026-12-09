@@ -182,51 +182,20 @@ func TestWriteModel_Integration(t *testing.T) {
 		t.Errorf("expected no conditions in the compiled model, got %v", conditions)
 	}
 
-	// Verify computed can_grant aliases and tenant_match on direct generic-asset grants
+	// Verify computed can_grant aliases.
 	foundCanGrant := map[string]bool{
 		"generic-asset":   false,
 		"tenant":          false,
 		"support/feature": false,
 	}
-	foundDirectUserTenantMatch := map[string]bool{
-		"generic-asset": false,
-		"role":          false,
-	}
 
 	for _, td := range model.GetTypeDefinitions() {
 		typeName := td.GetType()
 		relations := td.GetRelations()
-		metadata := td.GetMetadata()
 
 		if _, ok := foundCanGrant[typeName]; ok {
 			if _, exists := relations["can_grant"]; exists {
 				foundCanGrant[typeName] = true
-			}
-		}
-
-		if typeName == "generic-asset" {
-			for _, relName := range []string{"viewer", "editor"} {
-				relMeta, ok := metadata.GetRelations()[relName]
-				if !ok {
-					continue
-				}
-				for _, dirRel := range relMeta.GetDirectlyRelatedUserTypes() {
-					if dirRel.GetType() == "user" && dirRel.GetCondition() == "tenant_match" {
-						foundDirectUserTenantMatch["generic-asset"] = true
-					}
-				}
-			}
-		}
-
-		if typeName == "role" {
-			relMeta, ok := metadata.GetRelations()["assignee"]
-			if !ok {
-				continue
-			}
-			for _, dirRel := range relMeta.GetDirectlyRelatedUserTypes() {
-				if dirRel.GetType() == "user" && dirRel.GetCondition() == "tenant_match" {
-					foundDirectUserTenantMatch["role"] = true
-				}
 			}
 		}
 	}
@@ -234,12 +203,6 @@ func TestWriteModel_Integration(t *testing.T) {
 	for typeName, found := range foundCanGrant {
 		if !found {
 			t.Errorf("expected computed relation 'can_grant' not found on type %q", typeName)
-		}
-	}
-
-	for typeName, found := range foundDirectUserTenantMatch {
-		if !found {
-			t.Errorf("expected direct 'user with tenant_match' not found on type %q", typeName)
 		}
 	}
 }

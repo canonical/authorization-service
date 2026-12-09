@@ -5,15 +5,14 @@ description: |
   Route protection rules for the authorization service ReBAC management API.
 
   All management routes require the caller to hold can_access on
-  service:authorization-service with tenant_match disabled by default.
-  Handler-level payload inspection enforces can_grant, tenant:{tenant} can_edit,
-  or global role:admin checks on top of this route gate.
+  service:authorization-service. Handler-level payload inspection enforces
+  can_grant, tenant:{tenant} can_edit, or global role:admin checks on top of
+  this route gate.
 
 rules:
   - method: GET
     match: '/api/v1/roles'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -23,7 +22,6 @@ rules:
   - method: GET
     match: '/api/v1/roles/{role_id}'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -33,7 +31,6 @@ rules:
   - method: PUT
     match: '/api/v1/roles/{role_id}'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -43,7 +40,6 @@ rules:
   - method: DELETE
     match: '/api/v1/roles/{role_id}'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -53,7 +49,6 @@ rules:
   - method: GET
     match: '/api/v1/permissions'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -63,7 +58,6 @@ rules:
   - method: GET
     match: '/api/v1/roles/{role_id}/permissions'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -73,7 +67,6 @@ rules:
   - method: POST
     match: '/api/v1/roles/{role_id}/permissions'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -83,7 +76,6 @@ rules:
   - method: DELETE
     match: '/api/v1/roles/{role_id}/permissions'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -93,7 +85,6 @@ rules:
   - method: GET
     match: '/api/v1/users/{user_id}/permissions'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -103,7 +94,6 @@ rules:
   - method: POST
     match: '/api/v1/users/{user_id}/permissions'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -113,7 +103,6 @@ rules:
   - method: DELETE
     match: '/api/v1/users/{user_id}/permissions'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -123,7 +112,6 @@ rules:
   - method: GET
     match: '/api/v1/groups/{group_id}/permissions'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -133,7 +121,6 @@ rules:
   - method: GET
     match: '/api/v1/users/{user_id}/roles'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -143,7 +130,6 @@ rules:
   - method: POST
     match: '/api/v1/users/{user_id}/roles'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -153,7 +139,6 @@ rules:
   - method: DELETE
     match: '/api/v1/users/{user_id}/roles/{role_id}'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -163,7 +148,6 @@ rules:
   - method: GET
     match: '/api/v1/groups/{group_id}/roles'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -173,7 +157,6 @@ rules:
   - method: POST
     match: '/api/v1/groups/{group_id}/roles'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -183,7 +166,6 @@ rules:
   - method: DELETE
     match: '/api/v1/groups/{group_id}/roles/{role_id}'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access
@@ -193,7 +175,6 @@ rules:
   - method: GET
     match: '/api/v1/operations/{operation_id}'
     priority: 100
-    tenant_match: false
     tuples:
       - user_resource_type: user
         permission: can_access

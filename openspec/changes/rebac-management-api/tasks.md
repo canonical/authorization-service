@@ -31,8 +31,8 @@
 
 ## 7. Management Service and Metrics (`internal/metrics`, `internal/service/management`)
 
-- [ ] 7.1 Add Prometheus counters and latency histograms in `internal/metrics/management.go` and verify registration in `internal/metrics/management_test.go`.
-- [ ] 7.2 Create `internal/service/management/service.go` and `grpc.go` implementing STS `TokenClaims` auth + contextual `groups` injection (fail-closed validation), optional `tenant` scope resolution, `BatchCheck` payload inspection (`can_grant` + `tenant:{tenant}` vs global `role:admin`), interim group read gate (`member` on `group:{group_id}` or admin), `<tenant>:<key>` idempotency namespacing, role CRUD + soft-delete cleanup of user and group assignments, user-role and group-role assignments, direct-only filtered permission reads (`users`, `roles`, `groups`), and operation polling, verified by `go test -race ./internal/service/management/...`.
+- [x] 7.1 Add Prometheus counters and latency histograms in `internal/metrics/management.go` and verify registration in `internal/metrics/management_test.go`.
+- [x] 7.2 Create `internal/service/management/service.go` and `grpc.go` implementing STS `TokenClaims` auth + contextual `groups` injection (fail-closed validation), optional `tenant` scope resolution, `BatchCheck` payload inspection (`can_grant` + `tenant:{tenant}` vs global `role:admin`), interim group read gate (`member` on `group:{group_id}` or admin), `<tenant>:<key>` idempotency namespacing, role CRUD + soft-delete cleanup of user and group assignments, user-role and group-role assignments, direct-only filtered permission reads (`users`, `roles`, `groups`), and operation polling, verified by `go test -race ./internal/service/management/...`.
 
 ## 8. Server, Config, and CLI Wiring (`server/grpc`, `server/rest`, `config`, `cmd`)
 

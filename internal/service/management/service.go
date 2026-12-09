@@ -1,0 +1,422 @@
+// Copyright 2026 Canonical Ltd.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package management
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+	"unicode"
+
+	"github.com/google/uuid"
+	"github.com/openfga/go-sdk/client"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
+	"github.com/canonical/authorization-service/internal/model/permissions"
+	"github.com/canonical/authorization-service/internal/repository"
+)
+
+const (
+	// managementServiceSlug is the reserved service slug for management work rows.
+	managementServiceSlug = "authorization-service"
+	// maxBatchItems caps the number of permission items inspected in one request.
+	maxBatchItems = 50
+	// maxGroupIDLength bounds a group identifier ("group:" + id <= 256 bytes).
+	maxGroupIDLength = 250
+	// maxContextualGroups caps unique contextual group tuples per request.
+	maxContextualGroups = 100
+)
+
+// tokenVerifier verifies an STS JWT and returns its raw claims JSON.
+type tokenVerifier interface {
+	Verify(ctx context.Context, token string) (json.RawMessage, error)
+}
+
+// Service implements the ReBAC management domain logic shared by the gRPC and
+// REST transports. It verifies STS Bearer tokens, resolves the target tenant,
+// injects contextual group tuples, inspects write payloads against OpenFGA, and
+// persists mutations through the durable work queue.
+type Service struct {
+	verifier tokenVerifier
+	fga      openfgaChecker
+	mgmt     repository.ManagementRepository
+	work     repository.PermissionWorkRepository
+	insp     *permissions.ModelInspector
+	metrics  Recorder
+	logger   *slog.Logger
+}
+
+// Recorder is the management metrics surface (satisfied by metrics.ManagementRecorder).
+type Recorder interface {
+	IncOperation(operation string, err error)
+	ObserveOperation(operation string, duration time.Duration)
+	ObservePayloadInspection(operation string, duration time.Duration)
+}
+
+// openfgaChecker is the subset of the OpenFGA client used for payload inspection.
+type openfgaChecker interface {
+	BatchCheck(ctx context.Context) client.SdkClientBatchCheckRequestInterface
+}
+
+// NewService constructs a management Service.
+func NewService(
+	verifier tokenVerifier,
+	fga openfgaChecker,
+	mgmt repository.ManagementRepository,
+	work repository.PermissionWorkRepository,
+	insp *permissions.ModelInspector,
+	metrics Recorder,
+	logger *slog.Logger,
+) *Service {
+	return &Service{
+		verifier: verifier,
+		fga:      fga,
+		mgmt:     mgmt,
+		work:     work,
+		insp:     insp,
+		metrics:  metrics,
+		logger:   logger,
+	}
+}
+
+// caller holds the authenticated principal and its resolved tenant scope.
+type caller struct {
+	sub        string
+	tenantID   string
+	groups     []string
+	contextual []client.ClientContextualTupleKey
+}
+
+// authenticate verifies the Bearer token and resolves the target tenant.
+func (s *Service) authenticate(ctx context.Context, bearerToken, tenantParam string) (*caller, error) {
+	raw, err := s.verifier.Verify(ctx, bearerToken)
+	if err != nil {
+		return nil, errUnauthenticated
+	}
+
+	var claims stsv1.TokenClaims
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, &claims); err != nil {
+		return nil, errUnauthenticated
+	}
+	if claims.GetSub() == "" {
+		return nil, errUnauthenticated
+	}
+
+	tenant := claims.GetTenantId()
+	if tenantParam != "" {
+		tenant = tenantParam
+	}
+
+	ctxTuples, err := buildContextualTuples(claims.GetSub(), claims.GetGroups())
+	if err != nil {
+		s.logger.WarnContext(ctx, "Invalid groups claim in management token", "subject", claims.GetSub(), "tenant", tenant)
+		return nil, errUnauthenticated
+	}
+
+	return &caller{
+		sub:        claims.GetSub(),
+		tenantID:   tenant,
+		groups:     claims.GetGroups(),
+		contextual: ctxTuples,
+	}, nil
+}
+
+// resolveTenant returns the effective target tenant for a request.
+func (c *caller) resolveTenant(tenantParam string) string {
+	if tenantParam != "" {
+		return tenantParam
+	}
+	return c.tenantID
+}
+
+// Sentinel errors mapped to gRPC status codes by the transport layer.
+var (
+	errUnauthenticated = errors.New("unauthenticated")
+	errPermissionDenied = errors.New("permission denied")
+	errInvalidArgument  = errors.New("invalid argument")
+	errNotFound         = errors.New("not found")
+	errAlreadyExists    = errors.New("already exists")
+)
+
+// isValidGroupID mirrors the fail-closed group identifier validation used by
+// the external authorization service.
+func isValidGroupID(id string) bool {
+	if id == "" || id == "*" || len(id) > maxGroupIDLength {
+		return false
+	}
+	for _, r := range id {
+		if r == '#' || r == ':' || unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// buildContextualTuples builds deduplicated contextual group membership tuples.
+func buildContextualTuples(userSub string, groups []string) ([]client.ClientContextualTupleKey, error) {
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, min(len(groups), maxContextualGroups))
+	out := make([]client.ClientContextualTupleKey, 0, min(len(groups), maxContextualGroups))
+	user := "user:" + userSub
+	for _, g := range groups {
+		if g == "" {
+			continue
+		}
+		if !isValidGroupID(g) {
+			return nil, fmt.Errorf("invalid group identifier")
+		}
+		if _, ok := seen[g]; ok {
+			continue
+		}
+		if len(out) >= maxContextualGroups {
+			return nil, fmt.Errorf("group count exceeds maximum")
+		}
+		seen[g] = struct{}{}
+		out = append(out, client.ClientContextualTupleKey{User: user, Relation: "member", Object: "group:" + g})
+	}
+	return out, nil
+}
+
+// requireAdmin enforces the tenant/global admin gate for role and assignment
+// mutations and cross-user reads. When tenant != "" the caller must hold
+// can_edit on tenant:{tenant}; when tenant == "" it must hold assignee on
+// role:admin.
+func (s *Service) requireAdmin(ctx context.Context, c *caller, tenant string) error {
+	var relation, object string
+	if tenant != "" {
+		relation = "can_edit"
+		object = "tenant:" + tenant
+	} else {
+		relation = "assignee"
+		object = "role:admin"
+	}
+	allowed, err := s.check(ctx, c, "user:"+c.sub, relation, object)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return errPermissionDenied
+	}
+	return nil
+}
+
+// requireGroupRead enforces the Phase 1 interim group read gate: the caller must
+// be a contextual member of group:{groupID} or a tenant/global admin.
+func (s *Service) requireGroupRead(ctx context.Context, c *caller, tenant, groupID string) error {
+	// Fast path: caller's token lists the group.
+	for _, g := range c.groups {
+		if g == groupID {
+			return nil
+		}
+	}
+	return s.requireAdmin(ctx, c, tenant)
+}
+
+// requireActiveRole verifies roleID references an active role in the tenant.
+func (s *Service) requireActiveRole(ctx context.Context, tenant, roleID string) error {
+	role, err := s.mgmt.GetRole(ctx, tenant, roleID)
+	if err != nil {
+		return err
+	}
+	if role == nil {
+		return errPermissionDenied
+	}
+	return nil
+}
+
+// requireTenantUserMembership enforces that, for tenant != "", the target user
+// holds can_view on tenant:{tenant}. For tenant == "" there is no membership gate.
+func (s *Service) requireTenantUserMembership(ctx context.Context, c *caller, tenant, userID string) error {
+	if tenant == "" {
+		return nil
+	}
+	allowed, err := s.check(ctx, c, "user:"+userID, "can_view", "tenant:"+tenant)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return errPermissionDenied
+	}
+	return nil
+}
+
+// softDeleteRole soft-deletes a role and enqueues asynchronous cleanup of its
+// user and group assignments and direct resource permissions. Returns "" when
+// the role does not exist in the tenant.
+func (s *Service) softDeleteRole(ctx context.Context, tenant, roleID, idem string) (string, error) {
+	userIDs, groupIDs, grants, err := s.mgmt.SoftDeleteRole(ctx, tenant, roleID)
+	if err != nil {
+		return "", err
+	}
+	if userIDs == nil && groupIDs == nil && grants == nil {
+		// Role not found (already deleted or absent).
+		return "", nil
+	}
+
+	ops := make([]*messagesv1.PermissionOperation, 0, len(userIDs)+len(groupIDs)+len(grants))
+	// Membership edges disappear first so the role stops granting immediately.
+	for _, uid := range userIDs {
+		ops = append(ops, &messagesv1.PermissionOperation{
+			Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
+			Subject:  "user:" + uid,
+			Relation: "assignee",
+			Object:   "role:" + roleID,
+		})
+	}
+	for _, gid := range groupIDs {
+		ops = append(ops, &messagesv1.PermissionOperation{
+			Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
+			Subject:  "group:" + gid + "#member",
+			Relation: "assignee",
+			Object:   "role:" + roleID,
+		})
+	}
+	for _, g := range grants {
+		ops = append(ops, &messagesv1.PermissionOperation{
+			Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
+			Subject:  g.Subject,
+			Relation: g.Relation,
+			Object:   g.Object,
+		})
+	}
+
+	return s.enqueue(ctx, tenant, ops, idem)
+}
+
+// check runs a single OpenFGA check with the caller's contextual group tuples.
+func (s *Service) check(ctx context.Context, c *caller, user, relation, object string) (bool, error) {
+	item := client.ClientBatchCheckItem{
+		User:     user,
+		Relation: relation,
+		Object:   object,
+	}
+	if len(c.contextual) > 0 {
+		item.ContextualTuples = c.contextual
+	}
+	resp, err := s.fga.BatchCheck(ctx).Body(client.ClientBatchCheckRequest{
+		Checks: []client.ClientBatchCheckItem{item},
+	}).Execute()
+	if err != nil {
+		return false, fmt.Errorf("openfga batch check: %w", err)
+	}
+	results, ok := resp.GetResultOk()
+	if !ok {
+		return false, errors.New("openfga batch check returned no result")
+	}
+	for _, result := range *results {
+		if result.HasError() {
+			return false, fmt.Errorf("openfga check error: %v", result.GetError())
+		}
+		if allowed, ok := result.GetAllowedOk(); ok {
+			return *allowed, nil
+		}
+	}
+	return false, nil
+}
+
+// inspectGrantPayload validates and authorizes a permission grant/revoke payload:
+// 1-50 assignable items, and the caller must hold can_grant and permission_type
+// on every target resource.
+func (s *Service) inspectGrantPayload(ctx context.Context, c *caller, items []permissions.PermissionItem) error {
+	if len(items) == 0 || len(items) > maxBatchItems {
+		return errInvalidArgument
+	}
+
+	checks := make([]client.ClientBatchCheckItem, 0, len(items)*2)
+	for _, it := range items {
+		if it.ResourceType == "" || it.ResourceID == "" || it.PermissionType == "" {
+			return errInvalidArgument
+		}
+		if !s.insp.IsAssignable(it.ResourceType, it.PermissionType) {
+			return errInvalidArgument
+		}
+		object := it.ResourceType + ":" + it.ResourceID
+		user := "user:" + c.sub
+		grantItem := client.ClientBatchCheckItem{User: user, Relation: "can_grant", Object: object}
+		permItem := client.ClientBatchCheckItem{User: user, Relation: it.PermissionType, Object: object}
+		if len(c.contextual) > 0 {
+			grantItem.ContextualTuples = c.contextual
+			permItem.ContextualTuples = c.contextual
+		}
+		checks = append(checks, grantItem, permItem)
+	}
+
+	resp, err := s.fga.BatchCheck(ctx).Body(client.ClientBatchCheckRequest{Checks: checks}).Execute()
+	if err != nil {
+		return fmt.Errorf("openfga payload inspection: %w", err)
+	}
+	results, ok := resp.GetResultOk()
+	if !ok {
+		return errors.New("openfga payload inspection returned no result")
+	}
+	for _, result := range *results {
+		if result.HasError() {
+			return fmt.Errorf("openfga check error: %v", result.GetError())
+		}
+		allowed, ok := result.GetAllowedOk()
+		if !ok || !*allowed {
+			return errPermissionDenied
+		}
+	}
+	return nil
+}
+
+// enqueue builds a PermissionUpdateEnvelope and persists it via the work queue,
+// returning the operation_id. The idempotency key is namespaced as
+// "<tenant>:<key>" and defaults to a generated UUIDv7 when omitted.
+func (s *Service) enqueue(ctx context.Context, tenant string, ops []*messagesv1.PermissionOperation, idempotencyKey string) (string, error) {
+	if idempotencyKey == "" {
+		id, err := uuid.NewV7()
+		if err != nil {
+			return "", err
+		}
+		idempotencyKey = id.String()
+	}
+	namespacedKey := tenant + ":" + idempotencyKey
+
+	msgID, err := uuid.NewV7()
+	if err != nil {
+		return "", err
+	}
+
+	env := &messagesv1.PermissionUpdateEnvelope{
+		Version:        "1",
+		Service:        managementServiceSlug,
+		MessageId:      msgID.String(),
+		IdempotencyKey: namespacedKey,
+		EventTime:      timestamppb.Now(),
+		IngestionTime:  timestamppb.Now(),
+		Operations:     ops,
+		Tenant:         &tenant,
+	}
+	payload, err := proto.Marshal(env)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal envelope: %w", err)
+	}
+
+	opID, err := s.work.InsertReturningID(ctx, permissions.WorkRow{
+		Service:        managementServiceSlug,
+		MessageID:      env.GetMessageId(),
+		IdempotencyKey: namespacedKey,
+		Version:        env.GetVersion(),
+		EventTime:      new(env.EventTime.AsTime()),
+		IngestionTime:  env.IngestionTime.AsTime(),
+		Payload:        payload,
+		Partition:      -1,
+		Offset:         -1,
+	})
+	if err != nil {
+		return "", err
+	}
+	return opID, nil
+}

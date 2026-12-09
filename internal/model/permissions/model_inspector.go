@@ -38,9 +38,6 @@ type relationInfo struct {
 	// (for example can_view -> [can_view can_edit can_delete]). For a stored
 	// relation it contains only itself.
 	implied []string
-	// requiresTenantMatch reports whether any directly related user type on
-	// the relation declares the tenant_match condition.
-	requiresTenantMatch bool
 }
 
 type typeInfo struct {
@@ -77,9 +74,6 @@ func NewModelInspector(model *openfgav1.AuthorizationModel) (*ModelInspector, er
 					}
 					if t == "role" && usersetRel == "assignee" {
 						ri.assignable = true
-					}
-					if drut.GetCondition() == "tenant_match" {
-						ri.requiresTenantMatch = true
 					}
 				}
 			}
@@ -168,18 +162,6 @@ func (m *ModelInspector) IsAssignable(resourceType, permissionType string) bool 
 	}
 	ri, ok := ti.relations[permissionType]
 	return ok && ri.assignable
-}
-
-// RequiresTenantMatch reports whether the (object_type, relation) pair declares
-// the tenant_match condition on any directly related user type in the model.
-// Unknown types/relations return false.
-func (m *ModelInspector) RequiresTenantMatch(objectType, relation string) bool {
-	ti, ok := m.types[objectType]
-	if !ok {
-		return false
-	}
-	ri, ok := ti.relations[relation]
-	return ok && ri.requiresTenantMatch
 }
 
 // resolveImplied walks same-object union and computedUserset chains from

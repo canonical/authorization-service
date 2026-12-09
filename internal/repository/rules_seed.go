@@ -67,9 +67,9 @@ func (r *PostgresRuleRepository) ReplaceServiceRules(ctx context.Context, tx pgx
 	for _, cr := range compiledRules {
 		ruleID := uuid.New().String()
 		_, err := tx.Exec(ctx, `
-			INSERT INTO authorization_rule (id, revision, service_id, method, segment_count, static_prefix, path_regex, priority, tenant_match)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		`, ruleID, revision, serviceID, cr.Method, cr.SegmentCount, cr.StaticPrefix, cr.PathRegex, cr.Priority, cr.TenantMatch)
+			INSERT INTO authorization_rule (id, revision, service_id, method, segment_count, static_prefix, path_regex, priority)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		`, ruleID, revision, serviceID, cr.Method, cr.SegmentCount, cr.StaticPrefix, cr.PathRegex, cr.Priority)
 		if err != nil {
 			return fmt.Errorf("failed to insert rule: %w", err)
 		}

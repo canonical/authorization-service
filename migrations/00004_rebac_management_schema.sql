@@ -4,11 +4,6 @@
 -- +goose Up
 -- +goose StatementBegin
 
--- Per-decision tenant enforcement flag on compiled route rules. Defaults to
--- false so route checks stay tenant-agnostic unless a rule opts in.
-ALTER TABLE authorization_rule
-    ADD COLUMN tenant_match BOOLEAN NOT NULL DEFAULT false;
-
 -- Tenant-scoped roles managed by the ReBAC management API. Roles are soft-deleted
 -- via deleted_at so reads exclude them immediately while asynchronous cleanup runs.
 CREATE TABLE roles (
@@ -113,8 +108,5 @@ ALTER TABLE authorization_tuples
 DROP TABLE IF EXISTS group_roles;
 DROP TABLE IF EXISTS user_roles;
 DROP TABLE IF EXISTS roles;
-
-ALTER TABLE authorization_rule
-    DROP COLUMN IF EXISTS tenant_match;
 
 -- +goose StatementEnd
