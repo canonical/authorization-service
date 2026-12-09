@@ -63,9 +63,6 @@ type ClaimedRow struct {
 	// CorrelationID is the originating service's correlation identifier, used to
 	// tie this row's logs back to the same identifier logged at ingestion time.
 	CorrelationID *string
-	// Tenant is the envelope tenant scope decoded by the worker, carried through
-	// to authorization_tuples and user_roles/group_roles bookkeeping.
-	Tenant string
 }
 
 // Tuple is a relationship tuple as mirrored into the authorization_tuples table

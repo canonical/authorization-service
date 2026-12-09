@@ -27,7 +27,7 @@
 ## 6. Ext-Authz and Worker Processing (`internal/service/authz`, `internal/service/worker`)
 
 - [x] 6.1 Update `internal/service/authz/external.go` to remove `multitenancyEnabled` and the `matchedRule.Tenant` error path while preserving PR #149's `TokenClaims` contextual `groups` injection, verified by `internal/service/authz/external_test.go`.
-- [ ] 6.2 Update `internal/service/worker/processor.go` to decode `envelope.GetTenant()` onto `ClaimedRow.Tenant` for tenant-scoped bookkeeping, verified by `internal/service/worker/processor_test.go`.
+- [x] 6.2 Decode `envelope.GetTenant()` from the stored `permission_update_work` payload during worker bookkeeping (`RecordProcessed` in `internal/repository/permission_work.go`) so `worker.Processor` keeps tuple mapping tenant-agnostic while persisting tenant-scoped tuples, verified by `internal/repository/permission_work_test.go` and `internal/service/worker/processor_test.go`.
 
 ## 7. Management Service and Metrics (`internal/metrics`, `internal/service/management`)
 
