@@ -46,7 +46,7 @@
 ## 10. End-to-End Integration Testing (`tests/integration`)
 
 - [x] 10.1 Update `tests/integration/check/check_integration_test.go` and `tests/integration/worker/multitenancy_test.go` to verify contextual group evaluation (PR #149) and `user_roles` + `group_roles` synchronization.
-- [ ] 10.2 Create `tests/integration/management/management_test.go` using testcontainers (PostgreSQL + OpenFGA + local STS JWKS) covering gRPC and REST role CRUD, global (`tenant = ""`) vs tenant-scoped (`tenant != ""`) gates, contextual group-backed admin authorization, user-role and group-role assignments, interim group read gate (`member` vs admin vs non-member `403`), direct-only cursor queries with `permission_type`/`can_grant`/`exact` filtering across `users`/`roles`/`groups`, `403` payload inspection denials, soft-delete cleanup of both `user_roles` and `group_roles`, and `GET /api/v1/operations/{operation_id}`.
+- [x] 10.2 Create `tests/integration/management/management_test.go` using testcontainers (PostgreSQL + OpenFGA + local STS JWKS) covering gRPC and REST role CRUD, global (`tenant = ""`) vs tenant-scoped (`tenant != ""`) gates, contextual group-backed admin authorization, user-role and group-role assignments, interim group read gate (`member` vs admin vs non-member `403`), direct-only cursor queries with `permission_type`/`can_grant`/`exact` filtering across `users`/`roles`/`groups`, `403` payload inspection denials, soft-delete cleanup of both `user_roles` and `group_roles`, and `GET /api/v1/operations/{operation_id}`.
 
 ## 11. Verification Suite
 

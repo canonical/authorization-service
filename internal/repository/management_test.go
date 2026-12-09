@@ -111,8 +111,9 @@ func TestManagementRepository_SoftDeleteRole(t *testing.T) {
 			return pool.Begin(ctx)
 		})
 
-	userIDs, groupIDs, grants, err := repo.SoftDeleteRole(context.Background(), "t-1", "role-1")
+	userIDs, groupIDs, grants, found, err := repo.SoftDeleteRole(context.Background(), "t-1", "role-1")
 	require.NoError(t, err)
+	assert.True(t, found)
 	assert.Equal(t, []string{"u1"}, userIDs)
 	assert.Equal(t, []string{"g1"}, groupIDs)
 	require.Len(t, grants, 1)

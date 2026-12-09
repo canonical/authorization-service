@@ -43,7 +43,7 @@ type fakeVerifier struct {
 	err    error
 }
 
-func (f *fakeVerifier) Verify(context.Context, string) (tokenClaimsCarrier, error) {
+func (f *fakeVerifier) Verify(context.Context, string) (TokenClaimsCarrier, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -94,7 +94,7 @@ func (f *fakeOpenFGA) BatchCheck(context.Context) client.SdkClientBatchCheckRequ
 // mgmtRepo is a minimal in-memory ManagementRepository.
 type mgmtRepo struct {
 	roles      map[string]*permissions.Role
-	softDelete func(ctx context.Context, tenant, id string) ([]string, []string, []permissions.Tuple, error)
+	softDelete func(ctx context.Context, tenant, id string) ([]string, []string, []permissions.Tuple, bool, error)
 }
 
 func (m *mgmtRepo) UpsertRole(_ context.Context, r *permissions.Role) error {
@@ -116,11 +116,11 @@ func (m *mgmtRepo) GetRole(_ context.Context, tenant, id string) (*permissions.R
 func (m *mgmtRepo) ListRoles(context.Context, string, int64, int) ([]permissions.Role, int64, error) {
 	return nil, 0, nil
 }
-func (m *mgmtRepo) SoftDeleteRole(ctx context.Context, tenant, id string) ([]string, []string, []permissions.Tuple, error) {
+func (m *mgmtRepo) SoftDeleteRole(ctx context.Context, tenant, id string) ([]string, []string, []permissions.Tuple, bool, error) {
 	if m.softDelete != nil {
 		return m.softDelete(ctx, tenant, id)
 	}
-	return nil, nil, nil, nil
+	return nil, nil, nil, false, nil
 }
 func (m *mgmtRepo) ListUserRoles(context.Context, string, string, int64, int) ([]permissions.Role, int64, error) {
 	return nil, 0, nil

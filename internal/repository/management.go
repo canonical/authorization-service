@@ -28,7 +28,8 @@ type ManagementRepository interface {
 	ListRoles(ctx context.Context, tenant string, after int64, pageSize int) ([]permissions.Role, int64, error)
 	// SoftDeleteRole marks the role deleted and returns the user and group
 	// assignments and direct resource permissions to clean up asynchronously.
-	SoftDeleteRole(ctx context.Context, tenant, id string) (userIDs []string, groupIDs []string, grants []permissions.Tuple, err error)
+	// found is false when no active role exists in the tenant.
+	SoftDeleteRole(ctx context.Context, tenant, id string) (userIDs []string, groupIDs []string, grants []permissions.Tuple, found bool, err error)
 
 	// Role links
 	ListUserRoles(ctx context.Context, tenant, userID string, after int64, pageSize int) ([]permissions.Role, int64, error)
@@ -152,13 +153,13 @@ func (r *PostgresManagementRepository) ListRoles(ctx context.Context, tenant str
 
 // SoftDeleteRole marks a role deleted in the target tenant and returns the
 // assignments and direct resource grants to clean up asynchronously.
-func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenant, id string) (userIDs []string, groupIDs []string, grants []permissions.Tuple, err error) {
+func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenant, id string) (userIDs []string, groupIDs []string, grants []permissions.Tuple, found bool, err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("management_soft_delete_role", err, time.Since(start)) }()
 
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to begin soft-delete transaction: %w", err)
+		return nil, nil, nil, false, fmt.Errorf("failed to begin soft-delete transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -170,22 +171,23 @@ func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenan
 		RETURNING seq_id
 	`, id, tenant).Scan(&seqID)
 	if err == pgx.ErrNoRows {
-		return nil, nil, nil, nil
+		return nil, nil, nil, false, nil
 	}
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to soft-delete role: %w", err)
+		return nil, nil, nil, false, fmt.Errorf("failed to soft-delete role: %w", err)
 	}
+	found = true
 
 	// Read user assignments.
 	urRows, err := tx.Query(ctx, `SELECT user_id FROM user_roles WHERE role_id = $1`, id)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to read user_roles: %w", err)
+		return nil, nil, nil, true, fmt.Errorf("failed to read user_roles: %w", err)
 	}
 	for urRows.Next() {
 		var uid string
 		if err := urRows.Scan(&uid); err != nil {
 			urRows.Close()
-			return nil, nil, nil, err
+			return nil, nil, nil, true, err
 		}
 		userIDs = append(userIDs, uid)
 	}
@@ -194,13 +196,13 @@ func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenan
 	// Read group assignments.
 	grRows, err := tx.Query(ctx, `SELECT group_id FROM group_roles WHERE role_id = $1`, id)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to read group_roles: %w", err)
+		return nil, nil, nil, true, fmt.Errorf("failed to read group_roles: %w", err)
 	}
 	for grRows.Next() {
 		var gid string
 		if err := grRows.Scan(&gid); err != nil {
 			grRows.Close()
-			return nil, nil, nil, err
+			return nil, nil, nil, true, err
 		}
 		groupIDs = append(groupIDs, gid)
 	}
@@ -213,14 +215,14 @@ func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenan
 		WHERE tenant = $1 AND subject_type = 'role' AND subject_id = $2
 	`, tenant, id)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to read role grants: %w", err)
+		return nil, nil, nil, true, fmt.Errorf("failed to read role grants: %w", err)
 	}
 	for grantRows.Next() {
 		var subject, object, relation string
 		var userset sql.NullString
 		if err := grantRows.Scan(&subject, &userset, &relation, &object); err != nil {
 			grantRows.Close()
-			return nil, nil, nil, err
+			return nil, nil, nil, true, err
 		}
 		var us *string
 		if userset.Valid {
@@ -236,9 +238,9 @@ func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenan
 	grantRows.Close()
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to commit soft-delete: %w", err)
+		return nil, nil, nil, true, fmt.Errorf("failed to commit soft-delete: %w", err)
 	}
-	return userIDs, groupIDs, grants, nil
+	return userIDs, groupIDs, grants, true, nil
 }
 
 // ListUserRoles returns active roles assigned to a user via seq_id keyset pagination.

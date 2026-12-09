@@ -281,11 +281,11 @@ func (s *Service) requireTenantUserMembership(ctx context.Context, c *caller, te
 // user and group assignments and direct resource permissions. Returns "" when
 // the role does not exist in the tenant.
 func (s *Service) softDeleteRole(ctx context.Context, tenant, roleID, idem string) (string, error) {
-	userIDs, groupIDs, grants, err := s.mgmt.SoftDeleteRole(ctx, tenant, roleID)
+	userIDs, groupIDs, grants, found, err := s.mgmt.SoftDeleteRole(ctx, tenant, roleID)
 	if err != nil {
 		return "", err
 	}
-	if userIDs == nil && groupIDs == nil && grants == nil {
+	if !found {
 		// Role not found (already deleted or absent).
 		return "", nil
 	}
@@ -323,9 +323,10 @@ func (s *Service) softDeleteRole(ctx context.Context, tenant, roleID, idem strin
 // check runs a single OpenFGA check with the caller's contextual group tuples.
 func (s *Service) check(ctx context.Context, c *caller, user, relation, object string) (bool, error) {
 	item := client.ClientBatchCheckItem{
-		User:     user,
-		Relation: relation,
-		Object:   object,
+		User:          user,
+		Relation:      relation,
+		Object:        object,
+		CorrelationId: uuid.NewString(),
 	}
 	if len(c.contextual) > 0 {
 		item.ContextualTuples = c.contextual
@@ -369,8 +370,8 @@ func (s *Service) inspectGrantPayload(ctx context.Context, c *caller, items []pe
 		}
 		object := it.ResourceType + ":" + it.ResourceID
 		user := "user:" + c.sub
-		grantItem := client.ClientBatchCheckItem{User: user, Relation: "can_grant", Object: object}
-		permItem := client.ClientBatchCheckItem{User: user, Relation: it.PermissionType, Object: object}
+		grantItem := client.ClientBatchCheckItem{User: user, Relation: "can_grant", Object: object, CorrelationId: uuid.NewString()}
+		permItem := client.ClientBatchCheckItem{User: user, Relation: it.PermissionType, Object: object, CorrelationId: uuid.NewString()}
 		if len(c.contextual) > 0 {
 			grantItem.ContextualTuples = c.contextual
 			permItem.ContextualTuples = c.contextual
