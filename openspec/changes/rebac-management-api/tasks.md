@@ -41,7 +41,7 @@
 
 ## 9. Documentation and Rollout (`README.md`, `LOCAL_DEVELOPMENT.md`, `authz/model/services/README.md`)
 
-- [ ] 9.1 Document the `/api/v1/*` endpoints (including `groups/{group_id}/roles`, read-only `groups/{group_id}/permissions`, and direct-only permission listing semantics), `202 Accepted` + `Location` operation polling, `can_grant` filtering, and migration rollout steps (referencing #153 and #154) in `README.md`, `LOCAL_DEVELOPMENT.md`, and `authz/model/services/README.md`, confirming examples match `openapi/api.yaml`.
+- [x] 9.1 Document the `/api/v1/*` endpoints (including `groups/{group_id}/roles`, read-only `groups/{group_id}/permissions`, and direct-only permission listing semantics), `202 Accepted` + `Location` operation polling, `can_grant` filtering, and migration rollout steps (referencing #153 and #154) in `README.md`, `LOCAL_DEVELOPMENT.md`, and `authz/model/services/README.md`, confirming examples match `openapi/api.yaml`.
 
 ## 10. End-to-End Integration Testing (`tests/integration`)
 
