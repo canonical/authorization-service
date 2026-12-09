@@ -15,10 +15,35 @@ type SeedFile struct {
 }
 
 type SeedRule struct {
-	Method   string      `yaml:"method"`
-	Match    string      `yaml:"match"`
-	Priority int         `yaml:"priority"`
-	Tuples   []SeedTuple `yaml:"tuples"`
+	Method      string      `yaml:"method"`
+	Match       string      `yaml:"match"`
+	Priority    int         `yaml:"priority"`
+	TenantMatch bool        `yaml:"tenant_match"`
+	Tuples      []SeedTuple `yaml:"tuples"`
+}
+
+// UnmarshalYAML implements custom unmarshaling to support both camelCase and snake_case keys in YAML files.
+func (r *SeedRule) UnmarshalYAML(value *yaml.Node) error {
+	type rawRule struct {
+		Method        string      `yaml:"method"`
+		Match         string      `yaml:"match"`
+		Priority      int         `yaml:"priority"`
+		TenantMatch   bool        `yaml:"tenantMatch"`
+		TenantMatch_  bool        `yaml:"tenant_match"`
+		Tuples        []SeedTuple `yaml:"tuples"`
+	}
+	var raw rawRule
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+
+	r.Method = raw.Method
+	r.Match = raw.Match
+	r.Priority = raw.Priority
+	r.TenantMatch = raw.TenantMatch || raw.TenantMatch_
+	r.Tuples = raw.Tuples
+
+	return nil
 }
 
 type SeedTuple struct {
@@ -34,6 +59,7 @@ type CompiledRuleWithTuples struct {
 	StaticPrefix string
 	PathRegex    string
 	Priority     int
+	TenantMatch  bool
 	Tuples       []CompiledRuleTuple
 }
 

@@ -28,10 +28,12 @@ var File_v1_api_proto protoreflect.FileDescriptor
 
 const file_v1_api_proto_rawDesc = "" +
 	"\n" +
-	"\fv1/api.proto\x12\x1cauthorization.service.api.v1\x1a.protoc-gen-openapiv2/options/annotations.protoB\xbc\x06\x92A\xc0\x04\x12\x8b\x02\n" +
+	"\fv1/api.proto\x12\x1cauthorization.service.api.v1\x1a.protoc-gen-openapiv2/options/annotations.protoB\x9f\a\x92A\xa3\x05\x12\x8b\x02\n" +
 	"\x19Authorization Service API\x12@REST API for managing authorization policies and access controls\"U\n" +
 	"\x1fCanonical Authorization Service\x122https://github.com/canonical/authorization-service*P\n" +
-	"\bAGPL-3.0\x12Dhttps://github.com/canonical/authorization-service/blob/main/LICENSE2\x031.0*\x01\x022\x10application/json:\x10application/jsonZ\x8b\x01\n" +
+	"\bAGPL-3.0\x12Dhttps://github.com/canonical/authorization-service/blob/main/LICENSE2\x031.0*\x01\x022\x10application/json:\x10application/jsonZ\xba\x01\n" +
+	"-\n" +
+	"\x06Bearer\x12#\b\x02\x12\x0eSTS Bearer JWT\x1a\rAuthorization \x02\n" +
 	"\x88\x01\n" +
 	"\x06OAuth2\x12~\b\x03(\x042*https://auth.canonical.com/oauth/authorize:&https://auth.canonical.com/oauth/tokenB$\n" +
 	"\t\n" +
@@ -40,7 +42,15 @@ const file_v1_api_proto_rawDesc = "" +
 	"\n" +
 	"\x06openid\x12\x00\n" +
 	"\v\n" +
-	"\aprofile\x12\x00r{\n" +
+	"\aprofile\x12\x00b\f\n" +
+	"\n" +
+	"\n" +
+	"\x06Bearer\x12\x00b$\n" +
+	"\"\n" +
+	"\x06OAuth2\x12\x18\n" +
+	"\x06openid\n" +
+	"\aprofile\n" +
+	"\x05emailr{\n" +
 	"4REST API documentation for the Authorization Service\x12Chttps://github.com/canonical/authorization-service/blob/main/API.md\n" +
 	" com.authorization.service.api.v1B\bApiProtoP\x01Z7github.com/canonical/authorization-service/api/proto/v1\xa2\x02\x03ASA\xaa\x02\x1cAuthorization.Service.Api.V1\xca\x02\x1cAuthorization\\Service\\Api\\V1\xe2\x02(Authorization\\Service\\Api\\V1\\GPBMetadata\xea\x02\x1fAuthorization::Service::Api::V1b\x06proto3"
 

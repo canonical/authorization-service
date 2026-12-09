@@ -30,6 +30,15 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   produces: "application/json"
   security_definitions: {
     security: {
+      key: "Bearer"
+      value: {
+        type: TYPE_API_KEY
+        in: IN_HEADER
+        name: "Authorization"
+        description: "STS Bearer JWT"
+      }
+    }
+    security: {
       key: "OAuth2"
       value: {
         type: TYPE_OAUTH2
@@ -47,6 +56,22 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
             key: "email"
           }
         }
+      }
+    }
+  }
+  security: {
+    security_requirement: {
+      key: "Bearer"
+      value: {}
+    }
+  }
+  security: {
+    security_requirement: {
+      key: "OAuth2"
+      value: {
+        scope: "openid"
+        scope: "profile"
+        scope: "email"
       }
     }
   }
