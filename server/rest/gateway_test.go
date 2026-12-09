@@ -4,14 +4,20 @@
 package rest
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
+	messagesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/metrics"
 	"github.com/canonical/authorization-service/internal/testutil"
@@ -23,6 +29,21 @@ type stubServerConfig struct {
 
 func (s stubServerConfig) GetHTTPAddress() string {
 	return s.addr
+}
+
+type fakeManagementServer struct {
+	messagesv1.UnimplementedRebacManagementServiceServer
+	metadata chan metadata.MD
+}
+
+func (f *fakeManagementServer) DeleteRole(ctx context.Context, _ *messagesv1.DeleteRoleRequest) (*messagesv1.MutationAccepted, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	f.metadata <- md.Copy()
+	_ = grpc.SetHeader(ctx, metadata.Pairs(
+		"location", "/api/v1/operations/op-1",
+		"x-http-status", "202",
+	))
+	return &messagesv1.MutationAccepted{OperationId: "op-1", Status: "pending"}, nil
 }
 
 func TestNewGateway_HealthzEndpoint(t *testing.T) {
@@ -129,4 +150,86 @@ func TestLoggingMiddleware_DefaultsStatusOKWhenNotWritten(t *testing.T) {
 
 	entry := decodeLogLine(t, buf.Bytes())
 	assert.Equal(t, float64(http.StatusOK), entry["status"])
+}
+
+func TestManagementHeaderMatcher(t *testing.T) {
+	cases := []struct {
+		header string
+		key    string
+		ok     bool
+	}{
+		{header: "Authorization", key: "", ok: false},
+		{header: "Idempotency-Key", key: "idempotency-key", ok: true},
+		{header: "Grpc-Metadata-Authorization", key: "", ok: false},
+		{header: "Grpc-Metadata-Idempotency-Key", key: "", ok: false},
+		{header: "X-Request-Id", key: "", ok: false},
+		{header: "Accept", key: "grpcgateway-Accept", ok: true},
+	}
+	for _, tc := range cases {
+		key, ok := managementHeaderMatcher(tc.header)
+		assert.Equal(t, tc.ok, ok, tc.header)
+		assert.Equal(t, tc.key, key, tc.header)
+	}
+}
+
+func TestAcceptedStatusModifier_UsesServerMetadata(t *testing.T) {
+	md := runtime.ServerMetadata{HeaderMD: metadata.Pairs(
+		"location", "/api/v1/operations/op-1",
+		"x-http-status", "202",
+	)}
+	ctx := runtime.NewServerMetadataContext(context.Background(), md)
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Grpc-Metadata-Location", "leaked")
+	rec.Header().Set("Grpc-Metadata-X-Http-Status", "leaked")
+
+	require.NoError(t, acceptedStatusModifier(ctx, rec, nil))
+	assert.Equal(t, http.StatusAccepted, rec.Code)
+	assert.Equal(t, "/api/v1/operations/op-1", rec.Header().Get("Location"))
+	assert.Empty(t, rec.Header().Get("Grpc-Metadata-Location"))
+	assert.Empty(t, rec.Header().Get("Grpc-Metadata-X-Http-Status"))
+}
+
+func TestAcceptedStatusModifier_NoServerMetadata(t *testing.T) {
+	rec := httptest.NewRecorder()
+	require.NoError(t, acceptedStatusModifier(context.Background(), rec, nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Header().Get("Location"))
+}
+
+func TestGateway_ManagementHeadersAndAcceptedResponse(t *testing.T) {
+	logger, _ := testutil.CapturingLogger(t)
+	gw, err := NewGateway(stubServerConfig{addr: "127.0.0.1:0"}, metrics.NewRegistry(), logger)
+	require.NoError(t, err)
+
+	fake := &fakeManagementServer{metadata: make(chan metadata.MD, 1)}
+	require.NoError(t, messagesv1.RegisterRebacManagementServiceHandlerServer(context.Background(), gw.mux, fake))
+
+	ts := httptest.NewServer(gw.server.Handler)
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/roles/role-1", nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Set("Idempotency-Key", "idem-123")
+	// A client-supplied Grpc-Metadata-* header must not smuggle a second
+	// authorization value into the gRPC metadata.
+	req.Header.Set("Grpc-Metadata-Authorization", "Bearer smuggled")
+
+	resp, err := ts.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
+	assert.Equal(t, "/api/v1/operations/op-1", resp.Header.Get("Location"))
+	assert.Empty(t, resp.Header.Get("Grpc-Metadata-Location"))
+	assert.Empty(t, resp.Header.Get("Grpc-Metadata-X-Http-Status"))
+
+	select {
+	case md := <-fake.metadata:
+		assert.Equal(t, []string{"Bearer token"}, md.Get("authorization"))
+		assert.Equal(t, []string{"idem-123"}, md.Get("idempotency-key"))
+		assert.Empty(t, md.Get("grpcgateway-authorization"))
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for management metadata")
+	}
 }
