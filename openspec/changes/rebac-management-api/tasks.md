@@ -50,9 +50,11 @@
 
 ## 11. Verification Suite
 
-- [ ] 11.1 Run `openspec validate --all`, `make mocks`, `make build`, `go vet ./... && make lint`, `go test -short -race ./...`, and `go test -v -race -tags integration ./tests/integration/...`, confirming zero failures.
+- [x] 11.1 Run `openspec validate --all`, `make mocks`, `make build`, `go vet ./... && make lint`, `go test -short -race ./...`, and `go test -v -race -tags integration ./tests/integration/...`, confirming zero failures.
 
 ## Implementation Notes
 
 - Record any deviations discovered during implementation here.
 - **2026-12-09**: PR #149's tip removed `condition tenant_match` and the worker `ConditionPolicy`. This change was rebased onto #149 and stripped of all `tenant_match` (model, per-rule flag, migration column, `ModelInspector.RequiresTenantMatch`, check context), resolving #154. Tasks 2.2/6.1/6.2/8.2 were re-scoped accordingly; the `external-authorization` and `authz-model-and-rules-validation` spec deltas were dropped (no behavioral change beyond PR #149), leaving `rebac-management-api` and `permission-update-ingestion` deltas.
+- **2026-12-09 (Verification)**: `make lint` hits the pre-existing `golangci-lint` (`v1.64.8` built for `go1.26` vs `go1.27.1` export data) typecheck mismatch reported on PR #149; `go vet ./...`, `make build`, `openspec validate --all`, `go test -short -race ./...`, and all 7 integration test packages pass.
+- **2026-12-09 (Task 10.2)**: `tests/integration/management/management_test.go` drives the gRPC service against real PostgreSQL and OpenFGA testcontainers using an in-memory stub `TokenClaimsCarrier` verifier; REST gateway 202/`Location` modifier and `Server`/`Gateway` behavior are verified by `server/rest/gateway_test.go` and `server/grpc/middleware_test.go`.
