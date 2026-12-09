@@ -31,10 +31,11 @@ func listenDecoder() *listen.Decoder { return listen.NewDecoder() }
 // fakeRepo records the lifecycle calls the processor makes. Only the methods the
 // processor uses are meaningful; the rest satisfy the interface.
 type fakeRepo struct {
-	processedID      string
-	processedService string
-	processedWrites  []permissions.Tuple
-	processedDeletes []permissions.Tuple
+	processedID           string
+	processedService      string
+	processedWrites       []permissions.Tuple
+	processedDeletes      []permissions.Tuple
+	deletedRoleProjection string
 
 	failedID   string
 	failedCode string
@@ -44,12 +45,33 @@ type fakeRepo struct {
 	retryIncAttempt bool
 
 	recordProcessedErr error
+	deletedRoles       map[string]bool
 
 	calls []string
 }
 
 func (f *fakeRepo) Insert(context.Context, permissions.WorkRow) error { return nil }
 
+func (f *fakeRepo) InsertReturningID(context.Context, permissions.WorkRow) (string, error) {
+	return "", nil
+}
+
+func (f *fakeRepo) GetIDByIdempotencyKey(context.Context, string, string) (string, *string, error) {
+	return "", nil, nil
+}
+
+func (f *fakeRepo) DeleteRoleProjection(_ context.Context, roleID string) error {
+	f.deletedRoleProjection = roleID
+	return nil
+}
+
+func (f *fakeRepo) GetByID(context.Context, string) (*permissions.OperationRecord, error) {
+	return nil, nil
+}
+
+func (f *fakeRepo) IsRoleDeleted(_ context.Context, roleID string) (bool, error) {
+	return f.deletedRoles[roleID], nil
+}
 func (f *fakeRepo) ClaimBatch(context.Context, int, time.Duration) ([]permissions.ClaimedRow, error) {
 	return nil, nil
 }
@@ -85,17 +107,46 @@ func (f *fakeRepo) ReclaimStale(context.Context, time.Duration) (int64, error) {
 
 // fakeApplier records the tuples applied and returns a configurable error.
 type fakeApplier struct {
-	err     error
-	writes  []client.ClientTupleKey
-	deletes []client.ClientTupleKeyWithoutCondition
-	called  bool
+	err        error
+	writes     []client.ClientTupleKey
+	deletes    []client.ClientTupleKeyWithoutCondition
+	called     bool
+	roleTuples []client.ClientTupleKey
+	readCalls  int
 }
 
 func (a *fakeApplier) ApplyTuples(_ context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error {
 	a.called = true
 	a.writes = writes
 	a.deletes = deletes
+	if len(deletes) > 0 && len(a.roleTuples) > 0 {
+		remaining := a.roleTuples[:0]
+		for _, tuple := range a.roleTuples {
+			found := false
+			for _, d := range deletes {
+				if tuple.User == d.User && tuple.Relation == d.Relation && tuple.Object == d.Object {
+					found = true
+					break
+				}
+			}
+			if !found {
+				remaining = append(remaining, tuple)
+			}
+		}
+		a.roleTuples = remaining
+	}
 	return a.err
+}
+
+func (a *fakeApplier) ReadRoleTuples(_ context.Context, _ string) ([]client.ClientTupleKey, error) {
+	a.readCalls++
+	if a.err != nil {
+		return nil, a.err
+	}
+	if len(a.roleTuples) > 100 {
+		return a.roleTuples[:100], nil
+	}
+	return a.roleTuples, nil
 }
 
 func testLogger() *slog.Logger {
@@ -513,3 +564,180 @@ func TestProcessRow_LogsCorrelationID_OnRetry(t *testing.T) {
 	}
 }
 
+func TestProcessRow_CompensatesWritesForSoftDeletedRole(t *testing.T) {
+	const roleID = "00000000-0000-7000-8000-0000000000a1"
+	repo := &fakeRepo{deletedRoles: map[string]bool{roleID: true}}
+	applier := &fakeApplier{}
+	p := newTestProcessor(repo, applier, 5, &fakeMetrics{})
+
+	row := permissions.ClaimedRow{
+		ID:      "row-1",
+		Service: "authorization-service",
+		Payload: encodeEnvelope(t,
+			writeOp("user:u1", "assignee", "role:"+roleID),
+			writeOp("role:"+roleID+"#assignee", "can_edit", "generic-asset:doc-1"),
+			writeOp("user:u2", "viewer", "doc:d2"),
+			deleteOp("user:u3", "assignee", "role:"+roleID),
+		),
+	}
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(applier.writes) != 1 || applier.writes[0].User != "user:u2" {
+		t.Fatalf("expected only the non-role write to survive, got %+v", applier.writes)
+	}
+	if len(applier.deletes) != 3 {
+		t.Fatalf("expected the original delete plus two compensating deletes, got %+v", applier.deletes)
+	}
+	if len(repo.processedWrites) != 1 || repo.processedWrites[0].Subject != "user:u2" {
+		t.Fatalf("bookkeeping must mirror the filtered writes, got %+v", repo.processedWrites)
+	}
+	if len(repo.processedDeletes) != 3 {
+		t.Fatalf("bookkeeping must mirror compensating deletes, got %+v", repo.processedDeletes)
+	}
+}
+func TestProcessRow_RoleCleanupDeletesUntilEmpty(t *testing.T) {
+	const roleID = "00000000-0000-7000-8000-0000000000a1"
+	repo := &fakeRepo{}
+	applier := &fakeApplier{roleTuples: []client.ClientTupleKey{
+		{User: "user:u1", Relation: "assignee", Object: "role:" + roleID},
+		{User: "group:g1#member", Relation: "assignee", Object: "role:" + roleID},
+		{User: "role:" + roleID + "#assignee", Relation: "can_edit", Object: "generic-asset:doc-1"},
+	}}
+	metrics := &fakeMetrics{}
+	p := newTestProcessor(repo, applier, 5, metrics)
+
+	env := &messagesv1.PermissionUpdateEnvelope{
+		Version:        "1",
+		Service:        "authorization-service",
+		MessageId:      "msg-cleanup",
+		IdempotencyKey: "cleanup-key",
+		CleanupRoleId:  new(roleID),
+	}
+	payload, err := proto.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal cleanup envelope: %v", err)
+	}
+	row := permissions.ClaimedRow{ID: "row-cleanup", Service: "authorization-service", Payload: payload}
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if repo.deletedRoleProjection != roleID {
+		t.Fatalf("expected projection cleanup for %q, got %q", roleID, repo.deletedRoleProjection)
+	}
+	if repo.processedID != "row-cleanup" {
+		t.Fatalf("expected cleanup row to be marked processed, got %q", repo.processedID)
+	}
+	if applier.readCalls < 2 {
+		t.Fatalf("expected cleanup to re-read until empty, got %d reads", applier.readCalls)
+	}
+	if len(metrics.cleanupBatchCalls) != 1 {
+		t.Fatalf("expected one cleanup batch metric, got %d", len(metrics.cleanupBatchCalls))
+	}
+}
+
+func TestNormalizeTupleBatch(t *testing.T) {
+	t.Run("rejects oversized batches", func(t *testing.T) {
+		writes := make([]client.ClientTupleKey, 101)
+		if _, _, err := normalizeTupleBatch(writes, nil); err == nil {
+			t.Fatal("expected oversized batch to fail")
+		}
+	})
+
+	t.Run("rejects write delete overlap", func(t *testing.T) {
+		tuple := client.ClientTupleKey{User: "user:u1", Relation: "viewer", Object: "doc:d1"}
+		del := client.ClientTupleKeyWithoutCondition{User: tuple.User, Relation: tuple.Relation, Object: tuple.Object}
+		if _, _, err := normalizeTupleBatch([]client.ClientTupleKey{tuple}, []client.ClientTupleKeyWithoutCondition{del}); err == nil {
+			t.Fatal("expected overlapping write/delete to fail")
+		}
+	})
+
+	t.Run("deduplicates writes and deletes", func(t *testing.T) {
+		tuple := client.ClientTupleKey{User: "user:u1", Relation: "viewer", Object: "doc:d1"}
+		writes, deletes, err := normalizeTupleBatch(
+			[]client.ClientTupleKey{tuple, tuple},
+			[]client.ClientTupleKeyWithoutCondition{{User: "user:u2", Relation: "viewer", Object: "doc:d2"}, {User: "user:u2", Relation: "viewer", Object: "doc:d2"}},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(writes) != 1 || len(deletes) != 1 {
+			t.Fatalf("expected deduplicated batch, got %d writes and %d deletes", len(writes), len(deletes))
+		}
+	})
+}
+
+func TestOpenFGAApplier_RejectsOversizedBatch(t *testing.T) {
+	applier := NewOpenFGAApplier(nil, "model-1")
+	writes := make([]client.ClientTupleKey, maxTuplesPerWrite+1)
+	if err := applier.ApplyTuples(context.Background(), writes, nil); err == nil {
+		t.Fatal("expected oversized batch to be rejected before calling OpenFGA")
+	}
+}
+
+func TestProcessRow_BookkeepingFailureThenRoleDeleteCompensatesOnRetry(t *testing.T) {
+	const roleID = "00000000-0000-7000-8000-0000000000a1"
+	repo := &fakeRepo{
+		recordProcessedErr: errors.New("pg down"),
+		deletedRoles:       map[string]bool{},
+	}
+	applier := &fakeApplier{}
+	metrics := &fakeMetrics{}
+	p := newTestProcessor(repo, applier, 5, metrics)
+
+	row := permissions.ClaimedRow{
+		ID:      "row-race",
+		Service: "authorization-service",
+		Payload: encodeEnvelope(t, writeOp("user:u1", "assignee", "role:"+roleID)),
+	}
+
+	// Attempt 1: OpenFGA apply succeeds, bookkeeping fails -> retry without counting against attempts.
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("attempt 1 unexpected error: %v", err)
+	}
+	if repo.retryCode != "bookkeeping_failed" || repo.retryIncAttempt {
+		t.Fatalf("expected bookkeeping_failed retry with incAttempt=false, got (%q, %t)", repo.retryCode, repo.retryIncAttempt)
+	}
+	if len(applier.writes) != 1 || len(applier.deletes) != 0 {
+		t.Fatalf("attempt 1 expected 1 write and 0 deletes, got %d writes and %d deletes", len(applier.writes), len(applier.deletes))
+	}
+
+	// Role is soft-deleted before retry; bookkeeping recovers.
+	repo.deletedRoles[roleID] = true
+	repo.recordProcessedErr = nil
+
+	// Attempt 2: previously applied write becomes an idempotent compensating delete.
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("attempt 2 unexpected error: %v", err)
+	}
+	if len(applier.writes) != 0 || len(applier.deletes) != 1 {
+		t.Fatalf("attempt 2 expected 0 writes and 1 compensating delete, got %d writes and %d deletes", len(applier.writes), len(applier.deletes))
+	}
+	if len(metrics.compensatingDelCalls) != 1 {
+		t.Fatalf("expected 1 compensating delete metric, got %d", len(metrics.compensatingDelCalls))
+	}
+}
+
+func TestProcessRow_LegacyEnvelopeWithoutCleanupRoleID(t *testing.T) {
+	repo := &fakeRepo{}
+	applier := &fakeApplier{}
+	p := newTestProcessor(repo, applier, 5, &fakeMetrics{})
+
+	payload := encodeEnvelope(t, writeOp("user:u1", "viewer", "doc:d1"))
+	var decoded messagesv1.PermissionUpdateEnvelope
+	if err := proto.Unmarshal(payload, &decoded); err != nil {
+		t.Fatalf("unmarshal legacy envelope: %v", err)
+	}
+	if decoded.GetCleanupRoleId() != "" {
+		t.Fatalf("expected empty cleanup_role_id on legacy envelope, got %q", decoded.GetCleanupRoleId())
+	}
+
+	if err := p.ProcessRow(context.Background(), permissions.ClaimedRow{ID: "row-legacy", Service: "payments", Payload: payload}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if repo.processedID != "row-legacy" {
+		t.Fatalf("expected legacy row processed, got %q", repo.processedID)
+	}
+}

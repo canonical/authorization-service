@@ -172,10 +172,79 @@ func (s *IngestionService) persist(
 	partition int,
 	offset int64,
 ) error {
+	ops := env.GetOperations()
+	if len(ops) <= maxOperationsPerWorkRow {
+		return s.persistChunk(ctx, slug, env, env.GetIdempotencyKey(), payload, partition, offset)
+	}
+
+	inserted := false
+	duplicate := false
+	for start := 0; start < len(ops); start += maxOperationsPerWorkRow {
+		end := min(start+maxOperationsPerWorkRow, len(ops))
+		chunk := proto.Clone(env).(*messagesv1.PermissionUpdateEnvelope)
+		chunk.Operations = ops[start:end]
+		key := env.GetIdempotencyKey()
+		if start > 0 {
+			key = fmt.Sprintf("%s#%d", key, start/maxOperationsPerWorkRow+1)
+		}
+		chunk.IdempotencyKey = key
+		chunkPayload, err := proto.Marshal(chunk)
+		if err != nil {
+			return s.permanentFailure(slug, env.GetMessageId(), env.GetCorrelationId(), "encode_failed",
+				fmt.Errorf("proto marshal: %w", err))
+		}
+
+		result, err := s.insertChunk(ctx, slug, chunk, key, chunkPayload, partition, offset)
+		if err != nil {
+			return err
+		}
+		inserted = inserted || result == insertResultInserted
+		duplicate = duplicate || result == insertResultDuplicate
+	}
+
+	s.recordPersistResult(slug, env, inserted, duplicate)
+	return nil
+}
+
+const maxOperationsPerWorkRow = 100
+
+type insertResult int
+
+const (
+	insertResultInserted insertResult = iota
+	insertResultDuplicate
+)
+
+func (s *IngestionService) persistChunk(
+	ctx context.Context,
+	slug string,
+	env *messagesv1.PermissionUpdateEnvelope,
+	key string,
+	payload []byte,
+	partition int,
+	offset int64,
+) error {
+	result, err := s.insertChunk(ctx, slug, env, key, payload, partition, offset)
+	if err != nil {
+		return err
+	}
+	s.recordPersistResult(slug, env, result == insertResultInserted, result == insertResultDuplicate)
+	return nil
+}
+
+func (s *IngestionService) insertChunk(
+	ctx context.Context,
+	slug string,
+	env *messagesv1.PermissionUpdateEnvelope,
+	key string,
+	payload []byte,
+	partition int,
+	offset int64,
+) (insertResult, error) {
 	row := permissions.WorkRow{
 		Service:        env.GetService(),
 		MessageID:      env.GetMessageId(),
-		IdempotencyKey: env.GetIdempotencyKey(),
+		IdempotencyKey: key,
 		Version:        env.GetVersion(),
 		EventTime:      optionalTime(env.GetEventTime()),
 		IngestionTime:  s.now().UTC(),
@@ -187,22 +256,28 @@ func (s *IngestionService) persist(
 
 	switch err := s.repo.Insert(ctx, row); {
 	case err == nil:
+		return insertResultInserted, nil
+	case errors.Is(err, repository.ErrDuplicate):
+		return insertResultDuplicate, nil
+	default:
+		// Treat any other DB error as transient so the message is redelivered.
+		return insertResultInserted, fmt.Errorf("persist permission update (service=%s message_id=%s): %w",
+			slug, env.GetMessageId(), err)
+	}
+}
+
+func (s *IngestionService) recordPersistResult(slug string, env *messagesv1.PermissionUpdateEnvelope, inserted, duplicate bool) {
+	switch {
+	case inserted:
 		s.logger.Debug("Permission update ingested",
 			"service", slug, "message_id", env.GetMessageId(), "idempotency_key", env.GetIdempotencyKey(),
 			"correlation_id", env.GetCorrelationId())
 		s.metrics.IncIngested(slug)
-		return nil
-	case errors.Is(err, repository.ErrDuplicate):
-		// At-least-once delivery: a duplicate is a successful, idempotent no-op.
+	case duplicate:
 		s.logger.Debug("Duplicate permission update ignored",
 			"service", slug, "message_id", env.GetMessageId(), "idempotency_key", env.GetIdempotencyKey(),
 			"correlation_id", env.GetCorrelationId())
 		s.metrics.IncDuplicate(slug)
-		return nil
-	default:
-		// Treat any other DB error as transient so the message is redelivered.
-		return fmt.Errorf("persist permission update (service=%s message_id=%s): %w",
-			slug, env.GetMessageId(), err)
 	}
 }
 

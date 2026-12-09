@@ -32,6 +32,8 @@ type fakeMetrics struct {
 
 	reclaimCounts         []int64
 	lastRunTimestampCalls int
+	cleanupBatchCalls     []string
+	compensatingDelCalls  []string
 }
 
 func (f *fakeMetrics) IncProcessed(service string) {
@@ -50,6 +52,17 @@ func (f *fakeMetrics) IncPermanentFailure(service, messageID, code string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.permanentCalls = append(f.permanentCalls, permanentFailureCall{service: service, messageID: messageID, code: code})
+}
+func (f *fakeMetrics) IncCleanupBatch(service string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cleanupBatchCalls = append(f.cleanupBatchCalls, service)
+}
+
+func (f *fakeMetrics) IncCompensatingDelete(service string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.compensatingDelCalls = append(f.compensatingDelCalls, service)
 }
 
 func (f *fakeMetrics) ObserveBatchClaimed(size int) {

@@ -44,7 +44,7 @@ func (r *PostgresRuleRepository) buildFindCandidatesQuery(method string, pathPre
 		Select(
 			"r.id", "r.service_id", "r.method", "r.segment_count", "r.static_prefix", "r.path_regex", "r.priority",
 			"s.slug", "s.tenant",
-			"r.revision",
+			"r.revision", "r.tenant_match",
 			"t.id", "t.rule_id", "t.user_resource_type", "t.permission", "t.object_resource_type", "t.object_resource_id",
 		).
 		From("authorization_rule r").
@@ -150,6 +150,7 @@ func scanRulesWithTuples(rows pgx.Rows) ([]*rules.RuleWithTuples, error) {
 			serviceSlug  string
 			tenant       *string
 			revision     string
+			tenantMatch  bool
 
 			tupleID            string
 			tupleRuleID        string
@@ -170,6 +171,7 @@ func scanRulesWithTuples(rows pgx.Rows) ([]*rules.RuleWithTuples, error) {
 			&serviceSlug,
 			&tenant,
 			&revision,
+			&tenantMatch,
 			&tupleID,
 			&tupleRuleID,
 			&userResourceType,
@@ -191,6 +193,7 @@ func scanRulesWithTuples(rows pgx.Rows) ([]*rules.RuleWithTuples, error) {
 				StaticPrefix: staticPrefix,
 				PathRegex:    pathRegex,
 				Priority:     priority,
+				TenantMatch:  &tenantMatch,
 				Tenant:       tenant,
 				Revision:     revision,
 			}
