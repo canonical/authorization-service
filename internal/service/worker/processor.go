@@ -40,6 +40,16 @@ type TupleApplier interface {
 	ApplyTuples(ctx context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error
 }
 
+// ProcessorOption configures optional Processor dependencies.
+type ProcessorOption func(*Processor)
+
+// WithConditionPolicy overrides the OpenFGA condition policy used by Processor.
+func WithConditionPolicy(policy *ConditionPolicy) ProcessorOption {
+	return func(p *Processor) {
+		p.conditionPolicy = policy
+	}
+}
+
 // Processor applies a single claimed work row to OpenFGA and records the outcome.
 type Processor struct {
 	repo                repository.PermissionWorkRepository
@@ -48,6 +58,7 @@ type Processor struct {
 	metrics             Metrics
 	maxAttempts         int
 	multitenancyEnabled bool
+	conditionPolicy     *ConditionPolicy
 	logger              *slog.Logger
 	// now is injectable for tests; defaults to time.Now.
 	now func() time.Time
@@ -62,11 +73,12 @@ func NewProcessor(
 	multitenancyEnabled bool,
 	metrics Metrics,
 	logger *slog.Logger,
+	opts ...ProcessorOption,
 ) *Processor {
 	if metrics == nil {
 		metrics = NoopMetrics{}
 	}
-	return &Processor{
+	p := &Processor{
 		repo:                repo,
 		applier:             applier,
 		decoder:             decoder,
@@ -76,6 +88,19 @@ func NewProcessor(
 		logger:              logger,
 		now:                 time.Now,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+	if p.conditionPolicy == nil {
+		if policy, err := EmbeddedConditionPolicy(); err == nil {
+			p.conditionPolicy = policy
+		} else if logger != nil {
+			logger.Warn("Failed to compile embedded authorization model for worker condition policy", "error", err)
+		}
+	}
+	return p
 }
 
 // ProcessRow decodes a claimed row, applies its operations to OpenFGA
@@ -126,17 +151,6 @@ func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupl
 		deletes []client.ClientTupleKeyWithoutCondition
 	)
 
-	var condition *fgaSdk.RelationshipCondition
-	if p.multitenancyEnabled {
-		tenantID := p.getTenantID(row.Service)
-		condition = &fgaSdk.RelationshipCondition{
-			Name: "tenant_match",
-			Context: &map[string]interface{}{
-				"tenant": tenantID,
-			},
-		}
-	}
-
 	for _, op := range env.GetOperations() {
 		switch op.GetOp() {
 		case messagesv1.PermissionOp_PERMISSION_OP_WRITE:
@@ -144,7 +158,7 @@ func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupl
 				User:      op.GetSubject(),
 				Relation:  op.GetRelation(),
 				Object:    op.GetObject(),
-				Condition: condition,
+				Condition: p.writeCondition(row.Service, op),
 			})
 		case messagesv1.PermissionOp_PERMISSION_OP_DELETE:
 			deletes = append(deletes, client.ClientTupleKeyWithoutCondition{
@@ -158,6 +172,35 @@ func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupl
 		}
 	}
 	return writes, deletes, nil
+}
+
+func (p *Processor) writeCondition(service string, op *messagesv1.PermissionOperation) *fgaSdk.RelationshipCondition {
+	req := p.conditionPolicy.Requirement(op.GetSubject(), op.GetRelation(), op.GetObject())
+	switch req {
+	case ConditionDisallowed:
+		return nil
+	case ConditionRequired:
+		tenantID := ""
+		if p.multitenancyEnabled {
+			tenantID = p.getTenantID(service)
+		}
+		return &fgaSdk.RelationshipCondition{
+			Name: tenantMatchConditionName,
+			Context: &map[string]interface{}{
+				"tenant": tenantID,
+			},
+		}
+	default: // ConditionOptional, ConditionUnknown
+		if !p.multitenancyEnabled {
+			return nil
+		}
+		return &fgaSdk.RelationshipCondition{
+			Name: tenantMatchConditionName,
+			Context: &map[string]interface{}{
+				"tenant": p.getTenantID(service),
+			},
+		}
+	}
 }
 
 // getTenantID is a placeholder implementation
