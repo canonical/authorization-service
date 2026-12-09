@@ -21,8 +21,8 @@
 
 ## 5. PostgreSQL Repositories (`internal/repository`)
 
-- [ ] 5.1 Update `internal/repository/rules_seed.go` and `internal/repository/rules.go` to persist and load `authorization_rule.tenant_match`, and update `internal/repository/permission_work.go` to return `operation_id`, look up operations by ID, persist `authorization_tuples.tenant` (scoping deletes by `tenant`), and sync both `user_roles (user_id, role_id)` and `group_roles (group_id, role_id)` in `RecordProcessed`, verified by `internal/repository/permission_work_test.go` and `internal/repository/rules_test.go`.
-- [ ] 5.2 Create `internal/repository/management.go` for `roles`, `user_roles`, `group_roles` (joined to `roles.tenant`), role soft-delete cleanup reads across `user_roles` + `group_roles` + `authorization_tuples`, and direct-only `seq_id` cursor queries on `authorization_tuples` for `users`, `roles`, and `groups` (excluding `object_type = 'role'` on user and group direct permission queries), and verify unit tests in `internal/repository/management_test.go` pass.
+- [x] 5.1 Update `internal/repository/rules_seed.go` and `internal/repository/rules.go` to persist and load `authorization_rule.tenant_match`, and update `internal/repository/permission_work.go` to return `operation_id`, look up operations by ID, persist `authorization_tuples.tenant` (scoping deletes by `tenant`), and sync both `user_roles (user_id, role_id)` and `group_roles (group_id, role_id)` in `RecordProcessed`, verified by `internal/repository/permission_work_test.go` and `internal/repository/rules_test.go`.
+- [x] 5.2 Create `internal/repository/management.go` for `roles`, `user_roles`, `group_roles` (joined to `roles.tenant`), role soft-delete cleanup reads across `user_roles` + `group_roles` + `authorization_tuples`, and direct-only `seq_id` cursor queries on `authorization_tuples` for `users`, `roles`, and `groups` (excluding `object_type = 'role'` on user and group direct permission queries), and verify unit tests in `internal/repository/management_test.go` pass.
 
 ## 6. Per-Decision `ext_authz` and Model-Aware Worker Processing (`internal/service/authz`, `internal/service/worker`)
 

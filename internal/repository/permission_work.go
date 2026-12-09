@@ -7,13 +7,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"google.golang.org/protobuf/proto"
 
+	messagesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/internal/integration/postgres"
 	"github.com/canonical/authorization-service/internal/model/permissions"
 )
@@ -33,6 +36,14 @@ type PermissionWorkRepository interface {
 	// row with the same (service, idempotency_key) already exists.
 	Insert(ctx context.Context, row permissions.WorkRow) error
 
+	// InsertReturningID appends a new row in status 'received' and returns its
+	// generated operation_id (UUIDv7). It returns ErrDuplicate if a row with the
+	// same (service, idempotency_key) already exists.
+	InsertReturningID(ctx context.Context, row permissions.WorkRow) (string, error)
+
+	// GetByID returns a single operation record by ID for status inspection.
+	GetByID(ctx context.Context, id string) (*permissions.OperationRecord, error)
+
 	// ClaimBatch atomically claims up to limit rows eligible for processing and
 	// transitions them to 'processing'. A row is eligible when it is 'received'
 	// and either was never attempted or its last attempt is older than retryAfter.
@@ -42,8 +53,9 @@ type PermissionWorkRepository interface {
 
 	// RecordProcessed records a successful application in a single short
 	// transaction: it mirrors the applied writes/deletes into authorization_tuples
-	// (tagged with the source service) and sets the work row to 'processed'. It is
-	// called only after a successful, idempotent OpenFGA write.
+	// (tagged with the source service and tenant), syncs role assignee writes and
+	// deletes into user_roles/group_roles, and sets the work row to 'processed'.
+	// It is called only after a successful, idempotent OpenFGA write.
 	RecordProcessed(ctx context.Context, id, service string, writes, deletes []permissions.Tuple) error
 
 	// MarkFailed moves a row to 'failed' (retry limit exhausted or permanent
@@ -81,13 +93,20 @@ func NewPostgresPermissionWorkRepository(db postgres.DBClientInterface, metrics 
 }
 
 // Insert appends a row to permission_update_work in status 'received'.
-func (r *PostgresPermissionWorkRepository) Insert(ctx context.Context, row permissions.WorkRow) (err error) {
+func (r *PostgresPermissionWorkRepository) Insert(ctx context.Context, row permissions.WorkRow) error {
+	_, err := r.InsertReturningID(ctx, row)
+	return err
+}
+
+// InsertReturningID appends a row to permission_update_work in status
+// 'received' and returns its generated operation_id (UUIDv7).
+func (r *PostgresPermissionWorkRepository) InsertReturningID(ctx context.Context, row permissions.WorkRow) (result string, err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("insert", err, time.Since(start)) }()
 
 	id, err := uuid.NewV7()
 	if err != nil {
-		return fmt.Errorf("failed to generate UUIDv7: %w", err)
+		return "", fmt.Errorf("failed to generate UUIDv7: %w", err)
 	}
 
 	query, args, err := r.db.Builder().
@@ -120,17 +139,68 @@ func (r *PostgresPermissionWorkRepository) Insert(ctx context.Context, row permi
 		).
 		ToSql()
 	if err != nil {
-		return fmt.Errorf("failed to build permission work insert: %w", err)
+		return "", fmt.Errorf("failed to build permission work insert: %w", err)
 	}
 
 	if _, err := r.db.Exec(ctx, query, args...); err != nil {
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == pgUniqueViolation {
-			return ErrDuplicate
+			return "", ErrDuplicate
 		}
-		return fmt.Errorf("failed to insert permission update work row: %w", err)
+		return "", fmt.Errorf("failed to insert permission update work row: %w", err)
 	}
 
-	return nil
+	return id.String(), nil
+}
+
+// GetByID returns a single operation record by ID for status inspection. The
+// tenant scope is decoded from the stored protobuf envelope payload.
+func (r *PostgresPermissionWorkRepository) GetByID(ctx context.Context, id string) (rec *permissions.OperationRecord, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("get_by_id", err, time.Since(start)) }()
+
+	query, args, err := r.db.Builder().
+		Select(
+			"id",
+			"service",
+			"status",
+			"payload",
+			"created_at",
+			"COALESCE(processed_at, processing_started_at, created_at)",
+			"last_error_message",
+		).
+		From("permission_update_work").
+		Where(sq.Eq{"id": id}).
+		ToSql()
+	if err != nil {
+		return nil, fmt.Errorf("failed to build get-by-id query: %w", err)
+	}
+
+	var (
+		service   string
+		status    string
+		payload   []byte
+		createdAt time.Time
+		updatedAt time.Time
+		lastErr   *string
+	)
+	row := r.db.QueryRow(ctx, query, args...)
+	if err := row.Scan(&id, &service, &status, &payload, &createdAt, &updatedAt, &lastErr); err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to scan operation record: %w", err)
+	}
+
+	rec = &permissions.OperationRecord{
+		ID:        id,
+		Service:   service,
+		Status:    permissions.WorkStatus(status),
+		Tenant:    decodeEnvelopeTenant(payload),
+		CreatedAt: createdAt,
+		UpdatedAt: updatedAt,
+		LastError: lastErr,
+	}
+	return rec, nil
 }
 
 // ClaimBatch selects and locks eligible rows, transitions them to 'processing'
@@ -252,6 +322,14 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Decode the envelope tenant scope from the stored payload so tuple rows and
+	// role-link syncs stay scoped per tenant ("" when global).
+	var payload []byte
+	if err := tx.QueryRow(ctx, "SELECT payload FROM permission_update_work WHERE id = $1", id).Scan(&payload); err != nil {
+		payload = nil
+	}
+	tenant := decodeEnvelopeTenant(payload)
+
 	for _, t := range writes {
 		baseSubject, userSetRelation := permissions.ParseSubject(t.Subject)
 
@@ -269,8 +347,8 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 
 		query, args, err := r.db.Builder().
 			Insert("authorization_tuples").
-			Columns("id", "service", "subject", "user_set_subject_relation", "relation", "object").
-			Values(tupleID.String(), service, baseSubject, userSetRelation, t.Relation, t.Object).
+			Columns("id", "service", "subject", "user_set_subject_relation", "relation", "object", "tenant").
+			Values(tupleID.String(), service, baseSubject, userSetRelation, t.Relation, t.Object, tenant).
 			Suffix(suffix).
 			ToSql()
 		if err != nil {
@@ -278,6 +356,11 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 		}
 		if _, err := tx.Exec(ctx, query, args...); err != nil {
 			return fmt.Errorf("failed to insert authorization tuple: %w", err)
+		}
+
+		// Sync role assignee writes into user_roles / group_roles.
+		if err := r.syncRoleAssignment(ctx, tx, t, userSetRelation, true); err != nil {
+			return err
 		}
 	}
 
@@ -288,6 +371,7 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 			"subject":  baseSubject,
 			"relation": t.Relation,
 			"object":   t.Object,
+			"tenant":   tenant,
 		}
 		if userSetRelation == nil {
 			eq["user_set_subject_relation"] = nil
@@ -304,6 +388,11 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 		}
 		if _, err := tx.Exec(ctx, query, args...); err != nil {
 			return fmt.Errorf("failed to delete authorization tuple: %w", err)
+		}
+
+		// Sync role assignee deletes out of user_roles / group_roles.
+		if err := r.syncRoleAssignment(ctx, tx, t, userSetRelation, false); err != nil {
+			return err
 		}
 	}
 
@@ -450,8 +539,119 @@ func (r *PostgresPermissionWorkRepository) ReclaimStale(ctx context.Context, sta
 	return tag.RowsAffected(), nil
 }
 
+// syncRoleAssignment mirrors a role assignee tuple into user_roles or
+// group_roles. For writes it inserts the link (idempotent); for deletes it
+// removes it. It only acts on tuples whose object is a UUID-backed tenant role
+// ("role:<uuid>") and whose relation is "assignee"; platform roles such as
+// "role:admin" and non-assignee relations are ignored. Group subjects use the
+// userset form "group:<gid>#member".
+func (r *PostgresPermissionWorkRepository) syncRoleAssignment(ctx context.Context, tx pgx.Tx, t permissions.Tuple, userSetRelation *string, isWrite bool) error {
+	if t.Relation != "assignee" {
+		return nil
+	}
+	roleID, ok := roleUUID(t.Object)
+	if !ok {
+		return nil
+	}
+
+	baseSubject, _ := permissions.ParseSubject(t.Subject)
+	subjectType := baseSubject
+	if idx := strings.Index(baseSubject, ":"); idx != -1 {
+		subjectType = baseSubject[:idx]
+	}
+	subjectID := ""
+	if idx := strings.Index(baseSubject, ":"); idx != -1 {
+		subjectID = baseSubject[idx+1:]
+	}
+
+	switch {
+	case subjectType == "user" && userSetRelation == nil:
+		return r.syncUserRole(ctx, tx, subjectID, roleID, isWrite)
+	case subjectType == "group" && userSetRelation != nil && *userSetRelation == "member":
+		return r.syncGroupRole(ctx, tx, subjectID, roleID, isWrite)
+	default:
+		return nil
+	}
+}
+
+// syncUserRole inserts or deletes a user_roles link for (userID, roleID).
+// Writes only take effect when the role row exists (UUID FK).
+func (r *PostgresPermissionWorkRepository) syncUserRole(ctx context.Context, tx pgx.Tx, userID, roleID string, isWrite bool) error {
+	if isWrite {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO user_roles (user_id, role_id)
+			VALUES ($1, $2)
+			ON CONFLICT (user_id, role_id) DO NOTHING
+		`, userID, roleID)
+		if err != nil {
+			return fmt.Errorf("failed to sync user_roles insert: %w", err)
+		}
+		return nil
+	}
+
+	_, err := tx.Exec(ctx, `
+		DELETE FROM user_roles WHERE user_id = $1 AND role_id = $2
+	`, userID, roleID)
+	if err != nil {
+		return fmt.Errorf("failed to sync user_roles delete: %w", err)
+	}
+	return nil
+}
+
+// syncGroupRole inserts or deletes a group_roles link for (groupID, roleID).
+// Writes only take effect when the role row exists (UUID FK).
+func (r *PostgresPermissionWorkRepository) syncGroupRole(ctx context.Context, tx pgx.Tx, groupID, roleID string, isWrite bool) error {
+	if isWrite {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO group_roles (group_id, role_id)
+			VALUES ($1, $2)
+			ON CONFLICT (group_id, role_id) DO NOTHING
+		`, groupID, roleID)
+		if err != nil {
+			return fmt.Errorf("failed to sync group_roles insert: %w", err)
+		}
+		return nil
+	}
+
+	_, err := tx.Exec(ctx, `
+		DELETE FROM group_roles WHERE group_id = $1 AND role_id = $2
+	`, groupID, roleID)
+	if err != nil {
+		return fmt.Errorf("failed to sync group_roles delete: %w", err)
+	}
+	return nil
+}
+
 // intervalString renders a duration as a PostgreSQL interval literal (seconds),
 // e.g. 5*time.Minute -> "300.000 seconds".
 func intervalString(d time.Duration) string {
 	return fmt.Sprintf("%f seconds", d.Seconds())
+}
+
+// decodeEnvelopeTenant extracts the envelope tenant scope from a stored protobuf
+// payload. It returns "" (global) when the payload is absent or undecodable.
+func decodeEnvelopeTenant(payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	var env messagesv1.PermissionUpdateEnvelope
+	if err := proto.Unmarshal(payload, &env); err != nil {
+		return ""
+	}
+	return env.GetTenant()
+}
+
+// roleUUID parses a role object ID ("role:<uuid>") into its UUID part, returning
+// false when the object is not a UUID-backed tenant role (for example the
+// platform role "role:admin").
+func roleUUID(object string) (string, bool) {
+	const prefix = "role:"
+	if !strings.HasPrefix(object, prefix) {
+		return "", false
+	}
+	id := object[len(prefix):]
+	if _, err := uuid.Parse(id); err != nil {
+		return "", false
+	}
+	return id, true
 }

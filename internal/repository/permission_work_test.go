@@ -175,22 +175,26 @@ func TestPermissionWork_RecordProcessed_Success(t *testing.T) {
 		Begin(gomock.Any()).
 		DoAndReturn(func(ctx context.Context) (interface{}, error) {
 			pool.ExpectBegin()
-			// Direct subject write (6 args including id)
+			// Tenant payload lookup for bookkeeping scoping.
+			pool.ExpectQuery("SELECT payload FROM permission_update_work").
+				WithArgs("row-1").
+				WillReturnRows(pgxmock.NewRows([]string{"payload"}).AddRow([]byte(nil)))
+			// Direct subject write (7 args including id and tenant)
 			pool.ExpectExec("INSERT INTO authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
 				WillReturnResult(pgxmock.NewResult("INSERT", 1))
-			// Userset subject write (6 args including id)
+			// Userset subject write (7 args including id and tenant)
 			pool.ExpectExec("INSERT INTO authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
 				WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
-			// Direct subject delete (3 args, because IS NULL does not use a placeholder)
-			pool.ExpectExec("DELETE FROM authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
-				WillReturnResult(pgxmock.NewResult("DELETE", 1))
-			// Userset subject delete (4 args)
+			// Direct subject delete (4 args; IS NULL userset adds none, tenant adds one)
 			pool.ExpectExec("DELETE FROM authorization_tuples").
 				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WillReturnResult(pgxmock.NewResult("DELETE", 1))
+			// Userset subject delete (5 args)
+			pool.ExpectExec("DELETE FROM authorization_tuples").
+				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
 				WillReturnResult(pgxmock.NewResult("DELETE", 1))
 
 			pool.ExpectExec("UPDATE permission_update_work").
