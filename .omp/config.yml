@@ -34,17 +34,47 @@ modelProviderOrder:
   - openrouter
   - google-vertex
 
-# 2. Standardize model routing across tasks (omitted roles fall back to global ~/.omp/agent/config.yml)
+# 2. Standardize model routing across tasks (ci preset is the repo default; judge kept for ttsr, omitted roles fall back to global ~/.omp/agent/config.yml)
 modelRoles:
   default: openrouter/z-ai/glm-5.3:high
-  fast: google-vertex/gemini-4-hydrogen
-  smol: openrouter/upstage/solar-mini-4-5:low
-  slow: openrouter/deepseek/deepseek-v4-pro-0813:high
-  plan: "@slow"
-  commit: "@smol"
+  smol: openrouter/upstage/solar-pro4:low
+  slow: openrouter/moonshotai/kimi-k3:high
+  plan: google-vertex/gemini-4-neon:high
+  task: openrouter/amazon/ergo-1.0
   advisor: openrouter/reflection/beam-1.0-501b-a23b:medium
-  judge: openrouter/typesafe/jev-1.14
+  commit: openrouter/upstage/solar-pro4:low
+  vision: google-vertex/gemini-4-hydrogen
+  memory: openrouter/upstage/solar-pro4:low
+  widget: openrouter/upstage/solar-pro4:low
+  fast: google-vertex/gemini-4-hydrogen
+  expensive: google-vertex/gemini-4-carbon:high
+  openweight: openrouter/moonshotai/kimi-k3:high
+  openweight-max: openrouter/z-ai/glm-5.3:high
+  cheap: openrouter/upstage/solar-pro4:low
   beam: openrouter/reflection/beam-1.0-501b-a23b:high
+  judge: openrouter/typesafe/jev-1.14
+
+# 2a. ci preset copied from ~/.omp/agent/config.yml so CI runners and contributors can select it with --preset ci
+modelPresets:
+  ci:
+    modelRoles:
+      default: openrouter/z-ai/glm-5.3:high
+      smol: openrouter/upstage/solar-pro4:low
+      slow: openrouter/moonshotai/kimi-k3:high
+      plan: google-vertex/gemini-4-neon:high
+      task: openrouter/amazon/ergo-1.0
+      advisor: openrouter/reflection/beam-1.0-501b-a23b:medium
+      commit: openrouter/upstage/solar-pro4:low
+      vision: google-vertex/gemini-4-hydrogen
+      memory: openrouter/upstage/solar-pro4:low
+      widget: openrouter/upstage/solar-pro4:low
+      fast: google-vertex/gemini-4-hydrogen
+      expensive: google-vertex/gemini-4-carbon:high
+      openweight: openrouter/moonshotai/kimi-k3:high
+      openweight-max: openrouter/z-ai/glm-5.3:high
+      cheap: openrouter/upstage/solar-pro4:low
+      beam: openrouter/reflection/beam-1.0-501b-a23b:high
+    defaultThinkingLevel: high
 
 cycleOrder:
   - smol
