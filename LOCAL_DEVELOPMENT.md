@@ -20,8 +20,7 @@ Ensure the following tools are installed on your host machine before starting:
 The Authorization Service is composed of three decoupled logical components, all built into the same binary (`bin/app`) and controllable via CLI subcommands:
 
 1. **Authorization Server (`serve`)**:
-   The primary API server running the gRPC server (port `9091`) and REST gateway (port `8070`, including `GET /healthz`). It manages service permissions, handles authorization decisions via OpenFGA/Valkey, and integrates with Envoy / Istio external authorization.
-   
+   The primary API server running the gRPC server (port `9091`) and REST gateway (port `8070`, including `GET /healthz` and `/api/v1/*` ReBAC management endpoints). It serves the ReBAC management API, handles authorization decisions via OpenFGA/Valkey, and integrates with Envoy / Istio external authorization.
 2. **Kafka Event Listener (`listen`)**:
    A background consumer process that subscribes to Kafka topics (`permissions.<service-slug>`). It listens for asynchronous permission update events emitted by federated services and persists them into the PostgreSQL work queue for durable processing. It also exposes `GET /healthz` on the configured HTTP server address (`<SERVER_HOST>:<HTTP_PORT>`, default `0.0.0.0:8070`).
 
@@ -120,12 +119,19 @@ Before starting the `serve` process, you **must** run the following setup CLI se
    ```
    Ensures required Kafka topics (e.g. `permissions.<slug>`) exist for federated services.
 
-4. **Seed Route Permission Rules (`seed`):**
+4. **Seed Route Permission Rules & Role-Type Mappings (`seed`):**
    ```bash
    POSTGRES_PASSWORD=password ./bin/app seed --db-port 5433 --db-user authorization-service
    ```
-   Parses embedded route YAML specifications and seeds route authorization rules into PostgreSQL.
+   Parses embedded route YAML specifications, seeds route authorization rules and `role_type_mappings` into PostgreSQL, and ensures global built-in system roles (`admin`, `editor`, `viewer`).
 
+5. **Replay Resource Backfill Mappings (`backfill`)** *(Optional - for existing resources after updating `rules.yaml` `backfill` blocks)*:
+   ```bash
+   POSTGRES_PASSWORD=password ./bin/app backfill --db-port 5433 --db-user authorization-service --service <service-slug>
+   ```
+   Streams tracked resources from `authorization_resources` and enqueues chunked `CREATED` backfill work rows for `worker`.
+
+> **Migration & Rollout Order**: Run `migrate up` (including `00004_rebac_management_schema.sql` and `00005_resource_event_backfiller.sql`), publish the OpenFGA model (`authz write-model`), run `seed`, then deploy `serve`, `listen`, and `worker`. Follow-up issues `#153` (first-class `type group` relations) and `#154` (`condition tenant_match` evaluation) build on this layout.
 #### Step 4: Launching Service Components
 Once bootstrapping is complete, you can launch the logical components. Because `serve`, `listen`, and `worker` all bind their HTTP / `/healthz` listener to `HTTP_PORT` (default `8070`), pass distinct `--http-port` values (and `METRICS_PORT` if `METRICS_ENABLED=true`) when running multiple components concurrently on the same host:
 
@@ -335,23 +341,34 @@ curl -i http://localhost:8071/healthz
 curl -i http://localhost:8072/healthz
 ```
 
-### ReBAC Management API
+### Verify ReBAC Management REST Endpoints
 
 When `serve` runs with OpenFGA, Postgres, and a configured
 `OPENFGA_AUTHORIZATION_MODEL_ID`, the ReBAC management API is mounted on the REST
-gateway under `/api/v1/*` (roles, user/group role assignments, direct permission
-listings with `permission_type`/`can_grant` filtering, and `GET
+gateway under `/api/v1/*` (roles, role types, user/group role assignments, direct
+permission listings with `permission_type`/`can_grant` filtering, and `GET
 /api/v1/operations/{operation_id}`). Asynchronous mutations return `202 Accepted`
 with a `Location` header. `PUT /api/v1/roles/{role_id}` is synchronous and returns
 `200 OK`. Send `Idempotency-Key` for safe retries. Omit `tenant` to use the token
 tenant; send `tenant=""` for global scope. List endpoints accept `page_size` up to
 100. Non-exact `permission_type` filters accept an optional `resource_type`; omit
 it to expand across all applicable resource types. List the assignable permission
-catalog with:
+and role-type catalogs with:
 
 ```bash
-curl -s http://localhost:8070/api/v1/permissions \
-  -H "Authorization: Bearer <sts-token>"
+# List assignable permissions catalog
+curl -H "Authorization: Bearer $STS_JWT" http://localhost:8070/api/v1/permissions
+
+# List built-in role types and seeded resource mappings
+curl -H "Authorization: Bearer $STS_JWT" http://localhost:8070/api/v1/role-types
+
+# Create/update a custom role and poll async mutations
+curl -X PUT -H "Authorization: Bearer $STS_JWT" -H "Content-Type: application/json" \
+  -d '{"name":"billing-viewer","description":"Read billing"}' \
+  http://localhost:8070/api/v1/roles/01950000-0000-7000-8000-000000000001
+
+# Poll an asynchronous mutation operation returned in 202 Location header
+curl -H "Authorization: Bearer $STS_JWT" http://localhost:8070/api/v1/operations/<operation_id>
 ```
 
 ---
