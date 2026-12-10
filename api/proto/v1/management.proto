@@ -157,6 +157,20 @@ service RebacManagementService {
       get: "/api/v1/operations/{operation_id}"
     };
   }
+
+  // ListRoleTypes returns role types, optionally filtered by service and/or resource type.
+  rpc ListRoleTypes(ListRoleTypesRequest) returns (ListRoleTypesResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/role-types"
+    };
+  }
+
+  // GetRoleType returns a single role type by slug.
+  rpc GetRoleType(GetRoleTypeRequest) returns (GetRoleTypeResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/role-types/{slug}"
+    };
+  }
 }
 
 // Role describes a named authorization grouping in a tenant.
@@ -167,6 +181,8 @@ message Role {
   string description = 4;
   google.protobuf.Timestamp created_at = 5;
   google.protobuf.Timestamp updated_at = 6;
+  bool is_system = 7;
+  repeated string role_types = 8;
 }
 
 // PermissionItem is a natural-key permission operation on a resource.
@@ -352,4 +368,35 @@ message GetOperationResponse {
   google.protobuf.Timestamp created_at = 3;
   google.protobuf.Timestamp updated_at = 4;
   string error = 5; // populated when status is failed
+}
+
+message RoleTypeRule {
+  string object_resource_type = 1;
+  repeated string relations = 2;
+}
+
+message RoleType {
+  string id = 1;
+  string slug = 2;
+  string service = 3;
+  string description = 4;
+  bool is_builtin = 5;
+  repeated RoleTypeRule rules = 6;
+}
+
+message ListRoleTypesRequest {
+  string service = 1;
+  string resource_type = 2;
+}
+
+message ListRoleTypesResponse {
+  repeated RoleType role_types = 1;
+}
+
+message GetRoleTypeRequest {
+  string slug = 1;
+}
+
+message GetRoleTypeResponse {
+  RoleType role_type = 1;
 }
