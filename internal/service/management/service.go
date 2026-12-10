@@ -178,11 +178,12 @@ func (c *caller) resolveTenant(tenantParam string) string {
 
 // Sentinel errors mapped to gRPC status codes by the transport layer.
 var (
-	errUnauthenticated  = errors.New("unauthenticated")
-	errPermissionDenied = errors.New("permission denied")
-	errInvalidArgument  = errors.New("invalid argument")
-	errNotFound         = errors.New("not found")
-	errAlreadyExists    = errors.New("already exists")
+	errUnauthenticated    = errors.New("unauthenticated")
+	errPermissionDenied   = errors.New("permission denied")
+	errInvalidArgument    = errors.New("invalid argument")
+	errNotFound           = errors.New("not found")
+	errAlreadyExists      = errors.New("already exists")
+	errFailedPrecondition = errors.New("failed precondition")
 )
 
 // isValidGroupID mirrors the fail-closed group identifier validation used by
@@ -312,6 +313,14 @@ func (s *Service) requireTenantUserMembership(ctx context.Context, c *caller, te
 // softDeleteRole soft-deletes a role and inserts its cleanup work row in the
 // same transaction. Returns "" when the role does not exist in the tenant.
 func (s *Service) softDeleteRole(ctx context.Context, tenant, roleID, idem string) (string, error) {
+	existing, err := s.mgmt.GetRole(ctx, tenant, roleID)
+	if err != nil {
+		return "", err
+	}
+	if existing != nil && existing.IsSystem {
+		return "", errFailedPrecondition
+	}
+
 	var namespacedKey string
 	opID, found, err := s.mgmt.SoftDeleteRole(ctx, tenant, roleID, func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error) {
 		ops := make([]*messagesv1.PermissionOperation, 0, len(userIDs)+len(groupIDs)+len(grants))

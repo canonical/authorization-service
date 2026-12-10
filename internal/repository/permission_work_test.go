@@ -413,7 +413,7 @@ func TestPermissionWork_RecordResourceProcessed(t *testing.T) {
 				WithArgs(pgxmock.AnyArg(), "svc-x", "role:r1", pgxmock.AnyArg(), "can_edit", "svc-x/contract:1", "").
 				WillReturnResult(pgxmock.NewResult("INSERT", 1))
 			pool.ExpectExec("DELETE FROM authorization_tuples").
-				WithArgs("svc-x/contract:2", "can_view", "user:u1", "").
+				WithArgs("svc-x/contract:2", "can_view", "user:u1").
 				WillReturnResult(pgxmock.NewResult("DELETE", 1))
 			pool.ExpectExec("INSERT INTO authorization_resources").
 				WithArgs("300", "svc-x", "svc-x/contract", "1").
