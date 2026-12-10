@@ -48,7 +48,10 @@ func TestValidator_Rejects(t *testing.T) {
 	cases := map[string]func(*messagesv1.PermissionUpdateEnvelope){
 		"empty service":     func(e *messagesv1.PermissionUpdateEnvelope) { e.Service = "" },
 		"empty idempotency": func(e *messagesv1.PermissionUpdateEnvelope) { e.IdempotencyKey = "" },
-		"no operations":     func(e *messagesv1.PermissionUpdateEnvelope) { e.Operations = nil },
+		"no operations or resource events": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = nil
+		},
 		"unspecified op": func(e *messagesv1.PermissionUpdateEnvelope) {
 			e.Operations[0].Op = messagesv1.PermissionOp_PERMISSION_OP_UNSPECIFIED
 		},
@@ -61,6 +64,48 @@ func TestValidator_Rejects(t *testing.T) {
 		"core group delete": func(e *messagesv1.PermissionUpdateEnvelope) {
 			e.Operations[0].Op = messagesv1.PermissionOp_PERMISSION_OP_DELETE
 			e.Operations[0].Object = "group:g-1"
+		},
+		"scoped 2-seg object wrong service": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations[0].Object = "billing/invoice:inv-1"
+		},
+		"scoped 3-seg object wrong service": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations[0].Object = "acme/billing/invoice:inv-1"
+		},
+		"scoped object empty segment": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations[0].Object = "payments/:inv-1"
+		},
+		"scoped object too many segments": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations[0].Object = "a/payments/b/invoice:inv-1"
+		},
+		"resource event unspecified op": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_UNSPECIFIED, Object: "payments/invoice:inv-1"},
+			}
+		},
+		"resource event bad object": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "invoice"},
+			}
+		},
+		"resource event empty id": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED, Object: "payments/invoice:"},
+			}
+		},
+		"resource event cross-service 2-seg": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "billing/invoice:inv-1"},
+			}
+		},
+		"resource event cross-service 3-seg": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED, Object: "acme/billing/invoice:inv-1"},
+			}
 		},
 	}
 
@@ -75,6 +120,17 @@ func TestValidator_Rejects(t *testing.T) {
 	}
 }
 
+func TestValidator_ScopedGroupObjectAllowed(t *testing.T) {
+	v := NewValidator()
+	env := validEnvelope()
+	env.Service = "support"
+	env.Operations[0].Relation = "member"
+	env.Operations[0].Object = "support/group:g-1"
+	if err := v.Validate(env, "support"); err != nil {
+		t.Fatalf("expected scoped service group object to be allowed, got %v", err)
+	}
+}
+
 func TestValidator_SubjectUserset(t *testing.T) {
 	v := NewValidator()
 	env := validEnvelope()
@@ -84,13 +140,43 @@ func TestValidator_SubjectUserset(t *testing.T) {
 	}
 }
 
-func TestValidator_ScopedGroupObjectAllowed(t *testing.T) {
+func TestValidator_ResourceEventsAndScopes(t *testing.T) {
 	v := NewValidator()
-	env := validEnvelope()
-	env.Service = "support"
-	env.Operations[0].Relation = "member"
-	env.Operations[0].Object = "support/group:g-1"
-	if err := v.Validate(env, "support"); err != nil {
-		t.Fatalf("expected scoped service group object to be allowed, got %v", err)
+
+	cases := map[string]func(*messagesv1.PermissionUpdateEnvelope){
+		"created 2-seg matching service": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "payments/invoice:inv-1"},
+			}
+		},
+		"deleted 3-seg matching service": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED, Object: "acme/payments/invoice:inv-1"},
+			}
+		},
+		"unscoped type allowed at ingestion": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "tenant:t-1"},
+			}
+		},
+		"combined operations and resource events": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations[0].Object = "payments/invoice:inv-1"
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "payments/invoice:inv-1"},
+			}
+		},
+	}
+
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			env := validEnvelope()
+			mutate(env)
+			if err := v.Validate(env, "payments"); err != nil {
+				t.Fatalf("expected valid for %q, got %v", name, err)
+			}
+		})
 	}
 }

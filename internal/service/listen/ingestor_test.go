@@ -471,3 +471,30 @@ func TestIngestEnvelope_PreservesTenantAndRoleLinkOps(t *testing.T) {
 		t.Errorf("unexpected stored role-link operations: %+v", stored.GetOperations())
 	}
 }
+
+func TestIngest_ResourceEventOnly_HappyPath(t *testing.T) {
+	repo := &fakeRepo{}
+	metrics := &countingMetrics{}
+	ing := newIngestor(t, repo, metrics)
+
+	env := &messagesv1.PermissionUpdateEnvelope{
+		Version:        "1",
+		Service:        "payments",
+		MessageId:      "msg-re-1",
+		IdempotencyKey: "idem-re-1",
+		Tenant:         proto.String("300"),
+		ResourceEvents: []*messagesv1.ResourceLifecycleEvent{
+			{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "payments/invoice:inv-1"},
+		},
+	}
+
+	if err := ing.Ingest(context.Background(), msg("permissions.payments", marshalEnvelope(t, env))); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(repo.inserted) != 1 {
+		t.Fatalf("expected 1 inserted row, got %d", len(repo.inserted))
+	}
+	if metrics.ingested["payments"] != 1 {
+		t.Errorf("ingested metric = %d, want 1", metrics.ingested["payments"])
+	}
+}

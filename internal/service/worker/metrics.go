@@ -20,6 +20,8 @@ type Metrics interface {
 	// IncCompensatingDelete records a write converted to a delete because its
 	// target role was soft-deleted.
 	IncCompensatingDelete(service string)
+	// IncResourceEvent records a processed resource lifecycle event ("created" or "deleted").
+	IncResourceEvent(service, op string)
 }
 
 // WorkerMetrics is the observability seam for the Worker's batch-claim loop. A
@@ -43,8 +45,14 @@ type ReaperMetrics interface {
 	SetLastRunTimestamp()
 }
 
-// NoopMetrics is a Metrics, WorkerMetrics and ReaperMetrics implementation
-// that records nothing.
+// ApplierMetrics is the observability seam for chunked OpenFGA tuple writes.
+type ApplierMetrics interface {
+	// ObserveChunkWrite records a single OpenFGA Write chunk execution.
+	ObserveChunkWrite(size int, err error, duration time.Duration)
+}
+
+// NoopMetrics is a Metrics, WorkerMetrics, ReaperMetrics, and ApplierMetrics
+// implementation that records nothing.
 type NoopMetrics struct{}
 
 func (NoopMetrics) IncProcessed(string)                        {}
@@ -52,7 +60,10 @@ func (NoopMetrics) IncRetry(string)                            {}
 func (NoopMetrics) IncPermanentFailure(string, string, string) {}
 func (NoopMetrics) IncCleanupBatch(string)                     {}
 func (NoopMetrics) IncCompensatingDelete(string)               {}
+func (NoopMetrics) IncResourceEvent(string, string)            {}
 func (NoopMetrics) ObserveBatchClaimed(int)                    {}
 func (NoopMetrics) ObserveRowDuration(time.Duration)           {}
 func (NoopMetrics) ObserveReclaim(int64, time.Duration)        {}
 func (NoopMetrics) SetLastRunTimestamp()                       {}
+func (NoopMetrics) ObserveChunkWrite(int, error, time.Duration) {
+}

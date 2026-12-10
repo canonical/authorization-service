@@ -16,6 +16,19 @@ type permanentFailureCall struct {
 	code      string
 }
 
+// resourceEventCall captures a single IncResourceEvent invocation.
+type resourceEventCall struct {
+	service string
+	op      string
+}
+
+// chunkWriteCall captures a single ObserveChunkWrite invocation.
+type chunkWriteCall struct {
+	size     int
+	err      error
+	duration time.Duration
+}
+
 // fakeMetrics is a hand-rolled fake implementing Metrics, WorkerMetrics and
 // ReaperMetrics, recording every call so tests can assert instrumentation
 // placement and labels. Safe for concurrent use since it is exercised from
@@ -23,9 +36,11 @@ type permanentFailureCall struct {
 type fakeMetrics struct {
 	mu sync.Mutex
 
-	processedCalls []string
-	retryCalls     []string
-	permanentCalls []permanentFailureCall
+	processedCalls     []string
+	retryCalls         []string
+	permanentCalls     []permanentFailureCall
+	resourceEventCalls []resourceEventCall
+	chunkWriteCalls    []chunkWriteCall
 
 	batchClaimedCalls []int
 	rowDurationCalls  int
@@ -63,6 +78,18 @@ func (f *fakeMetrics) IncCompensatingDelete(service string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.compensatingDelCalls = append(f.compensatingDelCalls, service)
+}
+
+func (f *fakeMetrics) IncResourceEvent(service, op string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resourceEventCalls = append(f.resourceEventCalls, resourceEventCall{service: service, op: op})
+}
+
+func (f *fakeMetrics) ObserveChunkWrite(size int, err error, duration time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.chunkWriteCalls = append(f.chunkWriteCalls, chunkWriteCall{size: size, err: err, duration: duration})
 }
 
 func (f *fakeMetrics) ObserveBatchClaimed(size int) {
@@ -105,6 +132,18 @@ func (f *fakeMetrics) permanentFailures() []permanentFailureCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]permanentFailureCall(nil), f.permanentCalls...)
+}
+
+func (f *fakeMetrics) resourceEvents() []resourceEventCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]resourceEventCall(nil), f.resourceEventCalls...)
+}
+
+func (f *fakeMetrics) chunkWrites() []chunkWriteCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]chunkWriteCall(nil), f.chunkWriteCalls...)
 }
 
 func (f *fakeMetrics) batchClaimedSizes() []int {

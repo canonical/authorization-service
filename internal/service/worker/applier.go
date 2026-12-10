@@ -7,48 +7,63 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/openfga/go-sdk/client"
 
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 )
 
-// openFGAApplier is the production TupleApplier: it issues one transactional
-// Write to OpenFGA carrying the batch of writes and deletes for one work row.
-// Work rows are bounded to OpenFGA's per-write tuple limit before enqueue, so a
-// row is never partially applied.
+// maxTuplesPerWrite is OpenFGA's maximum combined write+delete batch size per
+// Write request.
+const maxTuplesPerWrite = 100
+
+// openFGAApplier is the production TupleApplier: it issues transactional Writes
+// to OpenFGA carrying the batch of writes and deletes for one work row. Batches
+// are split to stay within OpenFGA's per-write tuple limit.
 //
 // Idempotency is delegated to the server via the conflict options: duplicate
 // writes and missing deletes are ignored rather than erroring, so re-processing
 // the same logical event (on retry or stale-row reclaim) never produces an
 // inconsistent tuple state. The authorization model ID is specified explicitly,
 // as recommended for consistency and performance.
-const maxTuplesPerWrite = 100
-
 type openFGAApplier struct {
 	fga     openfga.OpenFGAClientInterface
 	modelID string
+	metrics ApplierMetrics
 
 	typesMu      sync.Mutex
 	grantObjType []string
 	typesLoaded  bool
 }
 
-// NewOpenFGAApplier constructs the production TupleApplier.
+// NewOpenFGAApplier constructs the production TupleApplier with no-op metrics.
 func NewOpenFGAApplier(fga openfga.OpenFGAClientInterface, modelID string) TupleApplier {
-	return &openFGAApplier{fga: fga, modelID: modelID}
+	return NewOpenFGAApplierWithMetrics(fga, modelID, nil)
 }
 
-// ApplyTuples applies the batch to OpenFGA in one transaction. An empty batch is
-// a no-op. Batches larger than OpenFGA's per-write limit are rejected.
+// NewOpenFGAApplierWithMetrics constructs the production TupleApplier with
+// chunk write instrumentation. If metrics is nil a no-op is used.
+func NewOpenFGAApplierWithMetrics(fga openfga.OpenFGAClientInterface, modelID string, metrics ApplierMetrics) TupleApplier {
+	if metrics == nil {
+		metrics = NoopMetrics{}
+	}
+	return &openFGAApplier{fga: fga, modelID: modelID, metrics: metrics}
+}
+
+// ApplyTuples applies the batch to OpenFGA in bounded chunks. An empty batch is
+// a no-op.
 func (a *openFGAApplier) ApplyTuples(ctx context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error {
-	if len(writes)+len(deletes) == 0 {
-		return nil
+	for len(writes) > 0 || len(deletes) > 0 {
+		writeCount := min(len(writes), maxTuplesPerWrite)
+		deleteCount := min(len(deletes), maxTuplesPerWrite-writeCount)
+		if err := a.writeBatch(ctx, writes[:writeCount], deletes[:deleteCount]); err != nil {
+			return err
+		}
+		writes = writes[writeCount:]
+		deletes = deletes[deleteCount:]
 	}
-	if len(writes)+len(deletes) > maxTuplesPerWrite {
-		return fmt.Errorf("tuple batch has %d entries, limit is %d", len(writes)+len(deletes), maxTuplesPerWrite)
-	}
-	return a.writeBatch(ctx, writes, deletes)
+	return nil
 }
 
 // ReadRoleTuples returns up to maxTuplesPerWrite tuples that reference the role
@@ -165,6 +180,9 @@ func (a *openFGAApplier) writeBatch(ctx context.Context, writes []client.ClientT
 				OnMissingDeletes:  client.CLIENT_WRITE_REQUEST_ON_MISSING_DELETES_IGNORE,
 			},
 		})
+
+	start := time.Now()
 	_, err := a.fga.WriteExecute(req)
+	a.metrics.ObserveChunkWrite(len(writes)+len(deletes), err, time.Since(start))
 	return err
 }
