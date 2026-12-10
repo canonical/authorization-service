@@ -56,20 +56,10 @@ To isolate authorization models and resource types to a specific service scope a
 #### Scoped vs. Unscoped OpenFGA Types
 - **Unscoped OpenFGA Types**: The core module (`authz/model/core/core.fga`) defines global, unscoped types: `user`, `group` (`member: [user]`), `role` (`assignee: [user, group#member]`), `generic-asset`, and `service`. During Envoy `Check`, `serve` injects STS `TokenClaims.groups` as ephemeral contextual `(user:<sub>, member, group:<gid>)` tuples so federated resources accepting `[user, role#assignee]` resolve group-assigned roles without persisting `user -> group` tuples (persisted writes targeting `object = "group:*"` are rejected at ingestion and in `worker`).
 - **Scoped OpenFGA Types**: Services define domain-specific OpenFGA types scoped with their `serviceSlug` (e.g., `dummy/testGroup`, `dummy/domainAdmin`) for their internal domain logic.
+- **`can_grant` Alias**: Resource types managed via `/api/v1/*` should define a concentric computed `define can_grant: <top_relation>` (e.g., `can_delete`, `can_administer`, or `editor`). Management API payload inspection checks `can_grant` and `permission_type` before enqueueing grants/revokes, while `GET /api/v1/permissions` excludes computed-only aliases such as `can_grant` from the assignable catalog.
 - **Multitenancy Scope**: When multitenancy is enabled, the nomenclature extends to include the tenant identifier as a prefix:
   - `tenantX/dummy/testGroup`
 - **Model Rollout Ordering**: `canonical/hook-service#458` (`IAM-2505`) tracks emitting tenant-scoped group UUIDs from `hook-service` (required before `serve` evaluates production tokens carrying `groups`; strict UUID validation in `serve` is tracked in `#156`). Publish `core.fga` and service `.fga` updates with `./bin/app authz write-model <store-id>` before deploying `serve` and `worker` instances configured with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
-
-#### ReBAC Management API (Phase 1)
-
-`authorization-service` federates its own ReBAC management API (`/api/v1/*`) via `authz/model/services/authorization-service/rules.yaml`, gating every management route on `can_access` for `service:authorization-service`. Handler-level payload inspection then enforces `can_grant` + `permission_type` on resource grants and `can_edit` on `tenant:{tenant}` (or global `role:admin`) for role/assignment mutations.
-
-Rollout for the management schema (`migrations/00004_rebac_management_schema.sql`: `roles`, `user_roles`, `group_roles`, decomposed `authorization_tuples`):
-1. Run `./bin/app migrate` to apply the schema before deploying new binaries.
-2. Publish the updated model with `./bin/app authz write-model <store-id>` and seed with `./bin/app seed`.
-3. Deploy `worker` and `serve` with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
-
-Group-role reads use a Phase 1 interim gate (contextual `member` on `group:{group_id}` or tenant/global admin) until `type group` becomes a first-class OpenFGA resource type (tracked in canonical/authorization-service#153). `condition tenant_match` was removed with PR #149 (resolving canonical/authorization-service#154).
 
 #### ReBAC Management API (Phase 1)
 
@@ -187,3 +177,49 @@ To validate a custom physical directory containing `fga.mod` and `services/`:
 > [!TIP]
 > `./bin/app authz write-model --dry-run` (optionally with `--dir <path>`) runs the exact same offline validation pipeline without requiring a `<store-id>` or OpenFGA configuration.
 
+
+---
+
+## 6. Roles-Only `backfill` Mappings & `ResourceLifecycleEvent` Ingestion
+
+Federated services can declaratively map resource types to built-in `role_types` (`admin`, `editor`, `viewer`) in `rules.yaml` so `worker` automatically grants role permissions when resources are created and purges all tuples when resources are deleted.
+
+### `rules.yaml` `backfill` Block
+Add an optional `backfill` section (supporting both `snake_case` and `camelCase` keys) to `authz/model/services/<service-slug>/rules.yaml`:
+
+```yaml
+backfill:
+  - object_resource_type: support/ticket
+    role_types:
+      admin:
+        - can_delete
+      editor:
+        - can_edit
+      viewer:
+        - can_view
+```
+
+**Validation & Ownership Rules (`seed validate` & `authz validate`):**
+- **Roles-Only**: `backfill` accepts `role_types` keys in `{"admin", "editor", "viewer"}` with non-empty, duplicate-free relation lists. Single-user (`actor_permission`) or group templates are not allowed in `backfill`; producers that need creator-specific grants emit standard `PermissionOperation` items alongside `ResourceLifecycleEvent` in the same `PermissionUpdateEnvelope`.
+- **Namespace & Model Assignability**: Scoped types must match `<serviceSlug>/<type>`, every mapped `object_resource_type` must exist in the compiled OpenFGA model, and every listed relation must accept `role#assignee`.
+- **Single-Service Ownership**: Only one federated service may declare `backfill` mappings for any given `object_resource_type` (including unscoped types such as `tenant`). Both `authz validate` and PostgreSQL (`role_type_mappings`) reject duplicate ownership across services.
+- **Revision Coupling**: `seed` replaces a service's `role_type_mappings` atomically whenever `revision` advances (or clears them if `backfill` is omitted).
+
+### `ResourceLifecycleEvent` Ingestion Contract
+Publish `PermissionUpdateEnvelope` messages (`permissions.<serviceSlug>` Kafka topic or gRPC `PermissionIngestionService`) with `resource_events`:
+
+- `op: RESOURCE_EVENT_OP_CREATED`, `object: "<type>:<id>"` (with optional `envelope.tenant` defaulting to `""`):
+  1. Verifies `<service>` owns `<type>` in `role_type_mappings` (otherwise fails permanently).
+  2. Idempotently ensures tenant system roles (`admin`, `editor`, `viewer`) exist and are linked via `role_role_types`.
+  3. Expands `roles -> role_role_types -> role_types -> role_type_mappings` and writes unconditioned `(role:<uuid>#assignee, <relation>, <object>)` tuples to OpenFGA (automatically chunked into sequential batches of at most 100 tuples) and `authorization_tuples`.
+  4. Tracks `(tenant, service, object_type, object_id)` in `authorization_resources`.
+- `op: RESOURCE_EVENT_OP_DELETED`, `object: "<type>:<id>"`:
+  1. Verifies `<service>` owns `<type>` in `role_type_mappings` or owns `(tenant, service, object_type, object_id)` in `authorization_resources` (cross-service deletes fail permanently).
+  2. Deletes **every** tuple on `(tenant, object)` from OpenFGA and `authorization_tuples` (both backfilled role permissions and manual grants written via `/api/v1/*`) and removes the `authorization_resources` entry.
+
+### Operator Backfill Replay (`backfill` CLI)
+After updating a service's `backfill` mappings and running `seed`, replay the updated rules across existing live resources in `authorization_resources`:
+```bash
+./bin/app backfill --service <service-slug> [--tenant <tenant>] [--batch-size 25]
+```
+This streams tracked resources and enqueues chunked idempotent `CREATED` rows into `permission_update_work` for `worker` to apply.

@@ -317,3 +317,188 @@ func TestSeeding_Integration_ValidationErrorRollback(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "1.0", revision)
 }
+
+func TestSeeding_Integration_BackfillRoleTypeMappings_And_ClearOnOmit(t *testing.T) {
+	ctx := context.Background()
+	client, pool := newTestPostgres(t)
+	cleanRulesTables(t, pool)
+
+	repo := repository.NewPostgresRuleRepository(client, nil)
+	seeder := ruleservice.NewRuleSeeder(client, repo)
+
+	sfV1 := rules.SeedFile{
+		Version:     "1",
+		Service:     "svc-backfill",
+		Revision:    "1.0.0",
+		Description: "Service with backfill mappings",
+		Rules: []rules.SeedRule{
+			{
+				Method:   "GET",
+				Match:    "/api/v1/contracts/{id}",
+				Priority: 100,
+				Tuples: []rules.SeedTuple{
+					{
+						UserResourceType:   "user",
+						Permission:         "can_view",
+						ObjectResourceType: "svc-backfill/contract",
+						ObjectResourceId:   "{id}",
+					},
+				},
+			},
+		},
+		Backfill: []rules.SeedBackfill{
+			{
+				ObjectResourceType: "svc-backfill/contract",
+				RoleTypes: map[string][]string{
+					"admin":  {"can_delete"},
+					"editor": {"can_edit"},
+					"viewer": {"can_view"},
+				},
+			},
+		},
+	}
+
+	inserted, skipped, err := seeder.SeedService(ctx, sfV1)
+	require.NoError(t, err)
+	assert.True(t, inserted)
+	assert.False(t, skipped)
+
+	rows, err := pool.Query(ctx, `
+		SELECT rt.slug, rtm.object_resource_type, rtm.relation, rtm.revision
+		FROM role_type_mappings rtm
+		JOIN role_types rt ON rt.id = rtm.role_type_id
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE fs.slug = $1
+		ORDER BY rt.slug, rtm.relation
+	`, "svc-backfill")
+	require.NoError(t, err)
+	defer rows.Close()
+
+	got := make(map[string]string)
+	for rows.Next() {
+		var slug, objType, rel, rev string
+		require.NoError(t, rows.Scan(&slug, &objType, &rel, &rev))
+		assert.Equal(t, "svc-backfill/contract", objType)
+		assert.Equal(t, "1.0.0", rev)
+		got[slug] = rel
+	}
+	require.NoError(t, rows.Err())
+	assert.Equal(t, map[string]string{
+		"admin":  "can_delete",
+		"editor": "can_edit",
+		"viewer": "can_view",
+	}, got)
+
+	// Upgrade revision without backfill block clears prior role_type_mappings.
+	sfV2 := sfV1
+	sfV2.Revision = "2.0.0"
+	sfV2.Backfill = nil
+
+	inserted, skipped, err = seeder.SeedService(ctx, sfV2)
+	require.NoError(t, err)
+	assert.True(t, inserted)
+	assert.False(t, skipped)
+
+	var remaining int
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM role_type_mappings rtm
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE fs.slug = $1
+	`, "svc-backfill").Scan(&remaining)
+	require.NoError(t, err)
+	assert.Equal(t, 0, remaining)
+}
+
+func TestSeeding_Integration_DuplicateBackfillOwnerRejected(t *testing.T) {
+	ctx := context.Background()
+	client, pool := newTestPostgres(t)
+	cleanRulesTables(t, pool)
+
+	repo := repository.NewPostgresRuleRepository(client, nil)
+	seeder := ruleservice.NewRuleSeeder(client, repo)
+
+	sfOwner := rules.SeedFile{
+		Version:     "1",
+		Service:     "tenant-service",
+		Revision:    "1.0.0",
+		Description: "Owner of unscoped tenant type",
+		Rules: []rules.SeedRule{
+			{
+				Method:   "GET",
+				Match:    "/api/v0/tenants/{id}",
+				Priority: 100,
+				Tuples: []rules.SeedTuple{
+					{
+						UserResourceType:   "user",
+						Permission:         "can_view",
+						ObjectResourceType: "tenant",
+						ObjectResourceId:   "{id}",
+					},
+				},
+			},
+		},
+		Backfill: []rules.SeedBackfill{
+			{
+				ObjectResourceType: "tenant",
+				RoleTypes: map[string][]string{
+					"admin": {"can_delete"},
+				},
+			},
+		},
+	}
+	inserted, _, err := seeder.SeedService(ctx, sfOwner)
+	require.NoError(t, err)
+	require.True(t, inserted)
+
+	sfConflict := rules.SeedFile{
+		Version:     "1",
+		Service:     "svc-conflict",
+		Revision:    "1.0.0",
+		Description: "Conflicting service claiming tenant",
+		Rules: []rules.SeedRule{
+			{
+				Method:   "GET",
+				Match:    "/api/v1/conflict",
+				Priority: 100,
+				Tuples: []rules.SeedTuple{
+					{
+						UserResourceType:   "user",
+						Permission:         "can_view",
+						ObjectResourceType: "tenant",
+						ObjectResourceId:   "global",
+					},
+				},
+			},
+		},
+		Backfill: []rules.SeedBackfill{
+			{
+				ObjectResourceType: "tenant",
+				RoleTypes: map[string][]string{
+					"admin": {"can_delete"},
+				},
+			},
+		},
+	}
+
+	_, _, err = seeder.SeedService(ctx, sfConflict)
+	require.Error(t, err)
+
+	// Verify svc-conflict rules rolled back and tenant-service mapping preserved.
+	var conflictRules int
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM authorization_rule ar
+		JOIN federated_service fs ON fs.id = ar.service_id
+		WHERE fs.slug = $1
+	`, "svc-conflict").Scan(&conflictRules)
+	require.NoError(t, err)
+	assert.Equal(t, 0, conflictRules)
+
+	var ownerMappings int
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM role_type_mappings rtm
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE fs.slug = $1 AND rtm.object_resource_type = 'tenant'
+	`, "tenant-service").Scan(&ownerMappings)
+	require.NoError(t, err)
+	assert.Equal(t, 1, ownerMappings)
+}
