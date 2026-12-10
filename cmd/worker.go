@@ -64,8 +64,10 @@ func runWorker(cmd *cobra.Command, _ []string) error {
 
 	reg := metrics.NewRegistry()
 
-	workRepo := repository.NewPostgresPermissionWorkRepository(integrations.Postgres, metrics.NewRepositoryRecorder(reg))
-	applier := worker.NewOpenFGAApplier(integrations.OpenFGA, cfg.OpenFGA.AuthorizationModelID)
+	repoRec := metrics.NewRepositoryRecorder(reg)
+	workRepo := repository.NewPostgresPermissionWorkRepository(integrations.Postgres, repoRec)
+	mgmtRepo := repository.NewPostgresManagementRepository(integrations.Postgres, repoRec)
+	applier := worker.NewOpenFGAApplierWithMetrics(integrations.OpenFGA, cfg.OpenFGA.AuthorizationModelID, metrics.NewApplierRecorder(reg))
 	processor := worker.NewProcessor(
 		workRepo,
 		applier,
@@ -73,6 +75,7 @@ func runWorker(cmd *cobra.Command, _ []string) error {
 		cfg.Worker.MaxAttempts,
 		metrics.NewProcessorRecorder(reg),
 		logger,
+		worker.WithResourceBackfill(workRepo, mgmtRepo, mgmtRepo),
 	)
 	w := worker.NewWorker(
 		workRepo,
