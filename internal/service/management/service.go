@@ -174,11 +174,12 @@ func (s *Service) authenticate(ctx context.Context, bearerToken string, tenantPa
 
 // Sentinel errors mapped to gRPC status codes by the transport layer.
 var (
-	errUnauthenticated  = errors.New("unauthenticated")
-	errPermissionDenied = errors.New("permission denied")
-	errInvalidArgument  = errors.New("invalid argument")
-	errNotFound         = errors.New("not found")
-	errAlreadyExists    = errors.New("already exists")
+	errUnauthenticated    = errors.New("unauthenticated")
+	errPermissionDenied   = errors.New("permission denied")
+	errInvalidArgument    = errors.New("invalid argument")
+	errNotFound           = errors.New("not found")
+	errAlreadyExists      = errors.New("already exists")
+	errFailedPrecondition = errors.New("failed precondition")
 )
 
 // isValidGroupID mirrors the fail-closed group identifier validation used by
@@ -336,6 +337,14 @@ func (s *Service) identifyMutation(c *caller, tenant, rpc, idem string, request 
 // softDeleteRole soft-deletes a role and inserts a resumable cleanup work row in
 // the same transaction. Returns "" when the role does not exist in the tenant.
 func (s *Service) softDeleteRole(ctx context.Context, c *caller, tenant, roleID, idem string, request proto.Message) (string, error) {
+	existing, err := s.mgmt.GetRole(ctx, tenant, roleID)
+	if err != nil {
+		return "", err
+	}
+	if existing != nil && existing.IsSystem {
+		return "", errFailedPrecondition
+	}
+
 	identity, err := s.identifyMutation(c, tenant, "DeleteRole", idem, request)
 	if err != nil {
 		return "", err

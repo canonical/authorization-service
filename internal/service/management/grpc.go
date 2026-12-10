@@ -123,6 +123,8 @@ func mapErr(err error) error {
 		return status.Error(codes.NotFound, "not found")
 	case errors.Is(err, errAlreadyExists):
 		return status.Error(codes.AlreadyExists, "already exists")
+	case errors.Is(err, errFailedPrecondition):
+		return status.Error(codes.FailedPrecondition, "failed precondition")
 	default:
 		return status.Error(codes.Internal, "internal error")
 	}
@@ -183,6 +185,8 @@ func toProtoRole(r *permissions.Role) *messagesv1.Role {
 		Tenant:      r.Tenant,
 		Name:        r.Name,
 		Description: r.Description,
+		IsSystem:    r.IsSystem,
+		RoleTypes:   r.RoleTypes,
 		CreatedAt:   timestamppb.New(r.CreatedAt),
 		UpdatedAt:   timestamppb.New(r.UpdatedAt),
 	}
@@ -215,6 +219,10 @@ func (s *GRPCServer) ListRoles(ctx context.Context, req *messagesv1.ListRolesReq
 	}
 	pageSize, err := normalizePageSize(req.GetPageSize())
 	if err != nil {
+		return nil, mapErr(err)
+	}
+	// Ensure built-in system roles exist before listing roles.
+	if err := s.svc.mgmt.EnsureSystemRoles(ctx, tenant); err != nil {
 		return nil, mapErr(err)
 	}
 	roles, next, err := s.svc.mgmt.ListRoles(ctx, tenant, after, pageSize)
@@ -269,6 +277,13 @@ func (s *GRPCServer) UpsertRole(ctx context.Context, req *messagesv1.UpsertRoleR
 	roleID, err := parseRoleID(req.GetRoleId())
 	if err != nil {
 		return nil, mapErr(err)
+	}
+	existing, err := s.svc.mgmt.GetRole(ctx, tenant, roleID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if existing != nil && existing.IsSystem && existing.Name != req.GetName() {
+		return nil, mapErr(errFailedPrecondition)
 	}
 	role := &permissions.Role{
 		ID:          roleID,
@@ -340,6 +355,60 @@ func (s *GRPCServer) ListAvailablePermissions(ctx context.Context, req *messages
 		})
 	}
 	return out, nil
+}
+
+// ── Role-types catalog ────────────────────────────────────────────────────
+
+func toProtoRoleType(rt *permissions.RoleType) *messagesv1.RoleType {
+	rules := make([]*messagesv1.RoleTypeRule, 0, len(rt.Rules))
+	for _, r := range rt.Rules {
+		rules = append(rules, &messagesv1.RoleTypeRule{
+			ObjectResourceType: r.ObjectResourceType,
+			Relations:          r.Relations,
+		})
+	}
+	return &messagesv1.RoleType{
+		Id:          rt.ID,
+		Slug:        rt.Slug,
+		Service:     rt.Service,
+		Description: rt.Description,
+		IsBuiltin:   rt.IsBuiltin,
+		Rules:       rules,
+	}
+}
+
+func (s *GRPCServer) ListRoleTypes(ctx context.Context, req *messagesv1.ListRoleTypesRequest) (*messagesv1.ListRoleTypesResponse, error) {
+	if _, err := s.auth(ctx, nil); err != nil {
+		return nil, err
+	}
+	roleTypes, err := s.svc.mgmt.ListRoleTypes(ctx, req.GetService(), req.GetResourceType())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	out := &messagesv1.ListRoleTypesResponse{
+		RoleTypes: make([]*messagesv1.RoleType, 0, len(roleTypes)),
+	}
+	for i := range roleTypes {
+		out.RoleTypes = append(out.RoleTypes, toProtoRoleType(&roleTypes[i]))
+	}
+	return out, nil
+}
+
+func (s *GRPCServer) GetRoleType(ctx context.Context, req *messagesv1.GetRoleTypeRequest) (*messagesv1.GetRoleTypeResponse, error) {
+	if _, err := s.auth(ctx, nil); err != nil {
+		return nil, err
+	}
+	if req.GetSlug() == "" {
+		return nil, mapErr(errInvalidArgument)
+	}
+	rt, err := s.svc.mgmt.GetRoleType(ctx, req.GetSlug())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if rt == nil {
+		return nil, mapErr(errNotFound)
+	}
+	return &messagesv1.GetRoleTypeResponse{RoleType: toProtoRoleType(rt)}, nil
 }
 
 // ── Direct permission listing ─────────────────────────────────────────────
