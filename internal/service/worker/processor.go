@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	fgaSdk "github.com/openfga/go-sdk"
@@ -40,9 +41,34 @@ type TupleApplier interface {
 	ApplyTuples(ctx context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error
 }
 
+// SystemRoleEnsurer idempotently materializes built-in tenant system roles.
+type SystemRoleEnsurer interface {
+	EnsureSystemRoles(ctx context.Context, tenant string) error
+}
+
+// ObjectTupleReader reads all mirrored tuples referencing an object in a tenant.
+type ObjectTupleReader interface {
+	ListTuplesByObject(ctx context.Context, tenant, object string) ([]permissions.Tuple, error)
+}
+
+// ProcessorOption configures optional Processor capabilities.
+type ProcessorOption func(*Processor)
+
+// WithResourceBackfill enables ResourceLifecycleEvent expansion and cleanup.
+func WithResourceBackfill(resRepo repository.ResourceWorkRepository, roleEnsurer SystemRoleEnsurer, tupleReader ObjectTupleReader) ProcessorOption {
+	return func(p *Processor) {
+		p.resRepo = resRepo
+		p.roleEnsurer = roleEnsurer
+		p.tupleReader = tupleReader
+	}
+}
+
 // Processor applies a single claimed work row to OpenFGA and records the outcome.
 type Processor struct {
 	repo        repository.PermissionWorkRepository
+	resRepo     repository.ResourceWorkRepository
+	roleEnsurer SystemRoleEnsurer
+	tupleReader ObjectTupleReader
 	applier     TupleApplier
 	decoder     *listen.Decoder
 	metrics     Metrics
@@ -60,11 +86,12 @@ func NewProcessor(
 	maxAttempts int,
 	metrics Metrics,
 	logger *slog.Logger,
+	opts ...ProcessorOption,
 ) *Processor {
 	if metrics == nil {
 		metrics = NoopMetrics{}
 	}
-	return &Processor{
+	p := &Processor{
 		repo:        repo,
 		applier:     applier,
 		decoder:     decoder,
@@ -73,6 +100,26 @@ func NewProcessor(
 		logger:      logger,
 		now:         time.Now,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+	return p
+}
+
+type tupleKey struct {
+	user     string
+	relation string
+	object   string
+}
+
+type tuplePlan struct {
+	writes           []client.ClientTupleKey
+	deletes          []client.ClientTupleKeyWithoutCondition
+	createdResources []permissions.ResourceRecord
+	deletedResources []permissions.ResourceRecord
+	resourceEventOps []string
 }
 
 // ProcessRow decodes a claimed row, applies its operations to OpenFGA
@@ -80,21 +127,23 @@ func NewProcessor(
 // has resolved (processed, retried or failed); it returns an error only if it
 // could not even record the outcome, so the caller can surface it.
 func (p *Processor) ProcessRow(ctx context.Context, row permissions.ClaimedRow) error {
-	writes, deletes, err := p.buildTuples(row)
+	plan, err := p.buildTuplePlan(ctx, row)
 	if err != nil {
-		// Undecodable payload / bad operation: permanent, cannot succeed on retry.
-		return p.fail(ctx, row, err)
+		if permissions.IsPermanent(err) {
+			return p.fail(ctx, row, err)
+		}
+		return p.retryOrFail(ctx, row, "resource_expansion_failed", err)
 	}
 
 	// A role may have been soft-deleted after this work was queued. Drop writes
 	// that would recreate its assignments or grants; deletes still run so the
 	// cleanup converges.
-	writes, err = p.dropWritesForDeletedRoles(ctx, writes)
+	plan.writes, err = p.dropWritesForDeletedRoles(ctx, plan.writes)
 	if err != nil {
 		return p.retryOrFail(ctx, row, "role_lookup_failed", err)
 	}
 
-	if err := p.applier.ApplyTuples(ctx, writes, deletes); err != nil {
+	if err := p.applier.ApplyTuples(ctx, plan.writes, plan.deletes); err != nil {
 		return p.classifyAndRecord(ctx, row, err)
 	}
 
@@ -102,18 +151,43 @@ func (p *Processor) ProcessRow(ctx context.Context, row permissions.ClaimedRow) 
 	// failure here happened after the authorisation change was already applied, so
 	// the row stays retryable WITHOUT counting against the retry limit (spec §201):
 	// a subsequent idempotent re-apply will re-run bookkeeping safely.
-	if err := p.repo.RecordProcessed(ctx, row.ID, row.Service, toModelTuples(writes), toModelDeletes(deletes)); err != nil {
+	var recordErr error
+	if p.resRepo != nil {
+		recordErr = p.resRepo.RecordResourceProcessed(
+			ctx,
+			row.ID,
+			row.Service,
+			toModelTuples(plan.writes),
+			toModelDeletes(plan.deletes),
+			plan.createdResources,
+			plan.deletedResources,
+		)
+	} else {
+		recordErr = p.repo.RecordProcessed(
+			ctx,
+			row.ID,
+			row.Service,
+			toModelTuples(plan.writes),
+			toModelDeletes(plan.deletes),
+		)
+	}
+	if recordErr != nil {
 		p.logger.Error("Bookkeeping failed after successful OpenFGA write; row remains retryable",
 			"service", row.Service, "message_id", row.MessageID, "row_id", row.ID,
-			"correlation_id", strOrEmpty(row.CorrelationID), "error", err)
+			"correlation_id", strOrEmpty(row.CorrelationID), "error", recordErr)
 		p.metrics.IncRetry(row.Service)
-		return p.repo.MarkRetry(ctx, row.ID, "bookkeeping_failed", err.Error(), false)
+		return p.repo.MarkRetry(ctx, row.ID, "bookkeeping_failed", recordErr.Error(), false)
 	}
 
 	p.logger.Debug("Permission update processed",
 		"service", row.Service, "message_id", row.MessageID, "row_id", row.ID,
-		"correlation_id", strOrEmpty(row.CorrelationID), "writes", len(writes), "deletes", len(deletes))
+		"correlation_id", strOrEmpty(row.CorrelationID),
+		"writes", len(plan.writes), "deletes", len(plan.deletes),
+		"resource_events", len(plan.resourceEventOps))
 	p.metrics.IncProcessed(row.Service)
+	for _, op := range plan.resourceEventOps {
+		p.metrics.IncResourceEvent(row.Service, op)
+	}
 	return nil
 }
 
@@ -169,11 +243,8 @@ func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupl
 		return nil, nil, permanent("decode_failed", err)
 	}
 
-	var (
-		writes  []client.ClientTupleKey
-		deletes []client.ClientTupleKeyWithoutCondition
-	)
-
+	var writes []client.ClientTupleKey
+	var deletes []client.ClientTupleKeyWithoutCondition
 	for _, op := range env.GetOperations() {
 		if err := permissions.ValidatePersistedObject(op.GetObject()); err != nil {
 			return nil, nil, permanent("invalid_operation",
@@ -192,12 +263,167 @@ func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupl
 				Relation: op.GetRelation(),
 				Object:   op.GetObject(),
 			})
-		default:
-			return nil, nil, permanent("invalid_operation",
-				fmt.Errorf("unsupported permission op %v for message %s", op.GetOp(), env.GetMessageId()))
 		}
 	}
 	return writes, deletes, nil
+}
+
+// buildTuplePlan decodes the stored envelope and expands its operations and
+// resource lifecycle events into deduplicated OpenFGA writes/deletes and
+// resource catalog updates.
+func (p *Processor) buildTuplePlan(ctx context.Context, row permissions.ClaimedRow) (*tuplePlan, error) {
+	env, err := p.decoder.Decode(row.Payload)
+	if err != nil {
+		return nil, permanent("decode_failed", err)
+	}
+
+	plan := &tuplePlan{}
+	seenWrites := make(map[tupleKey]struct{})
+	seenDeletes := make(map[tupleKey]struct{})
+
+	addWrite := func(user, relation, object string) {
+		k := tupleKey{user: user, relation: relation, object: object}
+		if _, ok := seenWrites[k]; ok {
+			return
+		}
+		seenWrites[k] = struct{}{}
+		plan.writes = append(plan.writes, client.ClientTupleKey{
+			User:     user,
+			Relation: relation,
+			Object:   object,
+		})
+	}
+	addDelete := func(user, relation, object string) {
+		k := tupleKey{user: user, relation: relation, object: object}
+		if _, ok := seenDeletes[k]; ok {
+			return
+		}
+		seenDeletes[k] = struct{}{}
+		plan.deletes = append(plan.deletes, client.ClientTupleKeyWithoutCondition{
+			User:     user,
+			Relation: relation,
+			Object:   object,
+		})
+	}
+
+	for _, op := range env.GetOperations() {
+		if err := permissions.ValidatePersistedObject(op.GetObject()); err != nil {
+			return nil, permanent("invalid_operation",
+				fmt.Errorf("message %s: %w", env.GetMessageId(), err))
+		}
+		switch op.GetOp() {
+		case messagesv1.PermissionOp_PERMISSION_OP_WRITE:
+			addWrite(op.GetSubject(), op.GetRelation(), op.GetObject())
+		case messagesv1.PermissionOp_PERMISSION_OP_DELETE:
+			addDelete(op.GetSubject(), op.GetRelation(), op.GetObject())
+		default:
+			return nil, permanent("invalid_operation",
+				fmt.Errorf("unsupported permission op %v for message %s", op.GetOp(), env.GetMessageId()))
+		}
+	}
+
+	events := env.GetResourceEvents()
+	if len(events) == 0 {
+		return plan, nil
+	}
+
+	if p.resRepo == nil || p.roleEnsurer == nil || p.tupleReader == nil {
+		return nil, permanent("resource_backfill_unconfigured",
+			errors.New("resource backfill dependencies are not configured on processor"))
+	}
+
+	tenant := env.GetTenant()
+	systemRolesEnsured := false
+	seenCreated := make(map[string]struct{})
+	seenDeleted := make(map[string]struct{})
+
+	for _, ev := range events {
+		obj := ev.GetObject()
+		objType, objID, ok := strings.Cut(obj, ":")
+		if !ok || objType == "" || objID == "" {
+			return nil, permanent("invalid_resource_event",
+				fmt.Errorf("resource event object %q is not in \"type:id\" form", obj))
+		}
+
+		switch ev.GetOp() {
+		case messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED:
+			owns, err := p.resRepo.ServiceOwnsBackfillType(ctx, row.Service, objType)
+			if err != nil {
+				return nil, fmt.Errorf("check backfill type ownership for %q: %w", objType, err)
+			}
+			if !owns {
+				return nil, permanent("unmapped_resource_type",
+					fmt.Errorf("service %q has no backfill mapping for resource type %q", row.Service, objType))
+			}
+
+			if !systemRolesEnsured {
+				if err := p.roleEnsurer.EnsureSystemRoles(ctx, tenant); err != nil {
+					return nil, fmt.Errorf("ensure system roles for tenant %q: %w", tenant, err)
+				}
+				systemRolesEnsured = true
+			}
+
+			grants, err := p.resRepo.ListBackfillGrants(ctx, row.Service, objType, tenant)
+			if err != nil {
+				return nil, fmt.Errorf("list backfill grants for (%q, %q, %q): %w", row.Service, objType, tenant, err)
+			}
+			for _, g := range grants {
+				addWrite("role:"+g.RoleID+"#assignee", g.Relation, obj)
+			}
+
+			if _, exists := seenCreated[obj]; !exists {
+				seenCreated[obj] = struct{}{}
+				plan.createdResources = append(plan.createdResources, permissions.ResourceRecord{
+					Tenant:     tenant,
+					Service:    row.Service,
+					ObjectType: objType,
+					ObjectID:   objID,
+				})
+			}
+			plan.resourceEventOps = append(plan.resourceEventOps, "created")
+
+		case messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED:
+			ownsType, err := p.resRepo.ServiceOwnsBackfillType(ctx, row.Service, objType)
+			if err != nil {
+				return nil, fmt.Errorf("check backfill type ownership for %q: %w", objType, err)
+			}
+			if !ownsType {
+				ownsRes, err := p.resRepo.ServiceOwnsResource(ctx, tenant, row.Service, objType, objID)
+				if err != nil {
+					return nil, fmt.Errorf("check resource ownership for %q: %w", obj, err)
+				}
+				if !ownsRes {
+					return nil, permanent("unauthorized_resource_type",
+						fmt.Errorf("service %q is not authorized to delete resource %q", row.Service, obj))
+				}
+			}
+
+			tuples, err := p.tupleReader.ListTuplesByObject(ctx, tenant, obj)
+			if err != nil {
+				return nil, fmt.Errorf("list tuples for object %q: %w", obj, err)
+			}
+			for _, t := range tuples {
+				addDelete(t.Subject, t.Relation, t.Object)
+			}
+
+			if _, exists := seenDeleted[obj]; !exists {
+				seenDeleted[obj] = struct{}{}
+				plan.deletedResources = append(plan.deletedResources, permissions.ResourceRecord{
+					Tenant:     tenant,
+					Service:    row.Service,
+					ObjectType: objType,
+					ObjectID:   objID,
+				})
+			}
+			plan.resourceEventOps = append(plan.resourceEventOps, "deleted")
+
+		default:
+			return nil, permanent("invalid_resource_event",
+				fmt.Errorf("unsupported resource event op %v for message %s", ev.GetOp(), env.GetMessageId()))
+		}
+	}
+
+	return plan, nil
 }
 
 // classifyAndRecord decides whether an OpenFGA write error is permanent or

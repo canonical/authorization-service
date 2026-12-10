@@ -55,17 +55,18 @@ func (f *fakeRepo) InsertReturningID(context.Context, permissions.WorkRow) (stri
 	return "", nil
 }
 
-func (f *fakeRepo) GetIDByIdempotencyKey(context.Context, string, string) (string, error) {
-	return "", nil
-}
-
 func (f *fakeRepo) GetByID(context.Context, string) (*permissions.OperationRecord, error) {
 	return nil, nil
+}
+
+func (f *fakeRepo) GetIDByIdempotencyKey(context.Context, string, string) (string, error) {
+	return "", nil
 }
 
 func (f *fakeRepo) IsRoleDeleted(_ context.Context, roleID string) (bool, error) {
 	return f.deletedRoles[roleID], nil
 }
+
 func (f *fakeRepo) ClaimBatch(context.Context, int, time.Duration) ([]permissions.ClaimedRow, error) {
 	return nil, nil
 }
@@ -98,6 +99,87 @@ func (f *fakeRepo) MarkRetry(_ context.Context, id, errCode, _ string, incAttemp
 }
 
 func (f *fakeRepo) ReclaimStale(context.Context, time.Duration) (int64, error) { return 0, nil }
+
+// fakeResourceRepo extends fakeRepo to implement repository.ResourceWorkRepository.
+type fakeResourceRepo struct {
+	fakeRepo
+
+	ownsBackfillType map[string]bool
+	ownsTypeErr      error
+	ownsResource     map[string]bool
+	ownsResourceErr  error
+	grants           map[string][]permissions.BackfillTupleGrant
+	grantsErr        error
+
+	createdResources []permissions.ResourceRecord
+	deletedResources []permissions.ResourceRecord
+}
+
+func (f *fakeResourceRepo) ServiceOwnsBackfillType(_ context.Context, serviceSlug, objectType string) (bool, error) {
+	if f.ownsTypeErr != nil {
+		return false, f.ownsTypeErr
+	}
+	return f.ownsBackfillType[serviceSlug+":"+objectType], nil
+}
+
+func (f *fakeResourceRepo) ServiceOwnsResource(_ context.Context, tenant, serviceSlug, objectType, objectID string) (bool, error) {
+	if f.ownsResourceErr != nil {
+		return false, f.ownsResourceErr
+	}
+	return f.ownsResource[tenant+":"+serviceSlug+":"+objectType+":"+objectID], nil
+}
+
+func (f *fakeResourceRepo) ListBackfillGrants(_ context.Context, serviceSlug, objectType, tenant string) ([]permissions.BackfillTupleGrant, error) {
+	if f.grantsErr != nil {
+		return nil, f.grantsErr
+	}
+	return f.grants[tenant+":"+serviceSlug+":"+objectType], nil
+}
+
+func (f *fakeResourceRepo) RecordResourceProcessed(
+	_ context.Context,
+	id, service string,
+	writes, deletes []permissions.Tuple,
+	createdResources, deletedResources []permissions.ResourceRecord,
+) error {
+	f.calls = append(f.calls, "RecordResourceProcessed")
+	if f.recordProcessedErr != nil {
+		return f.recordProcessedErr
+	}
+	f.processedID = id
+	f.processedService = service
+	f.processedWrites = writes
+	f.processedDeletes = deletes
+	f.createdResources = createdResources
+	f.deletedResources = deletedResources
+	return nil
+}
+
+func (f *fakeResourceRepo) ListResourcesForBackfill(context.Context, string, string, int64, int) ([]permissions.ResourceRecord, int64, error) {
+	return nil, 0, nil
+}
+
+type fakeRoleEnsurer struct {
+	tenants []string
+	err     error
+}
+
+func (f *fakeRoleEnsurer) EnsureSystemRoles(_ context.Context, tenant string) error {
+	f.tenants = append(f.tenants, tenant)
+	return f.err
+}
+
+type fakeTupleReader struct {
+	tuples map[string][]permissions.Tuple
+	err    error
+}
+
+func (f *fakeTupleReader) ListTuplesByObject(_ context.Context, tenant, object string) ([]permissions.Tuple, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.tuples[tenant+":"+object], nil
+}
 
 // fakeApplier records the tuples applied and returns a configurable error.
 type fakeApplier struct {
@@ -413,49 +495,6 @@ func TestProcessRow_InvalidOperation_IsPermanent(t *testing.T) {
 	assertIncPermanentFailure(t, metrics, permanentFailureCall{service: "payments", messageID: "", code: "invalid_operation"})
 }
 
-func TestProcessRow_CoreGroupObject_IsPermanent(t *testing.T) {
-	for _, op := range []*messagesv1.PermissionOperation{
-		writeOp("user:u1", "member", "group:g-1"),
-		deleteOp("user:u1", "member", "group:g-1"),
-	} {
-		repo := &fakeRepo{}
-		applier := &fakeApplier{}
-		metrics := &fakeMetrics{}
-		p := newTestProcessor(repo, applier, 5, metrics)
-
-		row := permissions.ClaimedRow{
-			ID:      "row-group",
-			Service: "payments",
-			Payload: encodeEnvelope(t, op),
-		}
-		if err := p.ProcessRow(context.Background(), row); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if applier.called {
-			t.Fatal("applier must not be called for core group object")
-		}
-		if repo.failedID != "row-group" || repo.failedCode != "invalid_operation" {
-			t.Fatalf("expected permanent invalid_operation, got %+v", repo)
-		}
-	}
-
-	repo := &fakeRepo{}
-	applier := &fakeApplier{}
-	metrics := &fakeMetrics{}
-	p := newTestProcessor(repo, applier, 5, metrics)
-	row := permissions.ClaimedRow{
-		ID:      "row-scoped-group",
-		Service: "support",
-		Payload: encodeEnvelope(t, writeOp("user:u1", "member", "support/group:g-1")),
-	}
-	if err := p.ProcessRow(context.Background(), row); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !applier.called || len(applier.writes) != 1 || applier.writes[0].Object != "support/group:g-1" {
-		t.Fatalf("expected scoped support/group write to succeed, got %+v", applier)
-	}
-}
-
 func TestProcessRow_LogsCorrelationID_OnSuccess(t *testing.T) {
 	repo := &fakeRepo{}
 	applier := &fakeApplier{}
@@ -526,6 +565,367 @@ func TestProcessRow_LogsCorrelationID_OnRetry(t *testing.T) {
 	entry := findLogLine(t, buf, "Transient processing failure; scheduling retry")
 	if got := entry["correlation_id"]; got != corrID {
 		t.Errorf("expected correlation_id %q, got %v", corrID, got)
+	}
+}
+
+func encodeResourceEnvelope(t *testing.T, tenant string, ops []*messagesv1.PermissionOperation, events ...*messagesv1.ResourceLifecycleEvent) []byte {
+	t.Helper()
+	env := &messagesv1.PermissionUpdateEnvelope{
+		Service:        "svc-x",
+		MessageId:      "msg-re",
+		Operations:     ops,
+		ResourceEvents: events,
+	}
+	if tenant != "" {
+		tCopy := tenant
+		env.Tenant = &tCopy
+	}
+	b, err := proto.Marshal(env)
+	if err != nil {
+		t.Fatalf("failed to marshal envelope: %v", err)
+	}
+	return b
+}
+
+func TestProcessRow_ResourceCreated_ExpandsRolesAndDeduplicates(t *testing.T) {
+	resRepo := &fakeResourceRepo{
+		ownsBackfillType: map[string]bool{"svc-x:svc-x/contract": true},
+		grants: map[string][]permissions.BackfillTupleGrant{
+			"300:svc-x:svc-x/contract": {
+				{RoleID: "role-admin", Relation: "can_delete"},
+				{RoleID: "role-editor", Relation: "can_edit"},
+				{RoleID: "role-admin", Relation: "can_delete"}, // duplicate grant
+			},
+		},
+	}
+	ensurer := &fakeRoleEnsurer{}
+	reader := &fakeTupleReader{}
+	applier := &fakeApplier{}
+	m := &fakeMetrics{}
+
+	p := NewProcessor(
+		resRepo,
+		applier,
+		listenDecoder(),
+		5,
+		m,
+		testLogger(),
+		WithResourceBackfill(resRepo, ensurer, reader),
+	)
+
+	row := permissions.ClaimedRow{
+		ID:      "row-re-1",
+		Service: "svc-x",
+		Payload: encodeResourceEnvelope(t, "300",
+			[]*messagesv1.PermissionOperation{
+				writeOp("user:creator", "can_edit", "svc-x/contract:1"),
+				writeOp("role:role-admin#assignee", "can_delete", "svc-x/contract:1"), // overlaps with grant
+			},
+			&messagesv1.ResourceLifecycleEvent{
+				Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED,
+				Object: "svc-x/contract:1",
+			},
+			&messagesv1.ResourceLifecycleEvent{
+				Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED,
+				Object: "svc-x/contract:2",
+			},
+		),
+	}
+
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// EnsureSystemRoles called once for the envelope's tenant.
+	if len(ensurer.tenants) != 1 || ensurer.tenants[0] != "300" {
+		t.Fatalf("EnsureSystemRoles tenants = %v, want [300]", ensurer.tenants)
+	}
+
+	// Deduplicated writes: user:creator + 2 role grants for contract:1 + 2 role grants for contract:2 = 5.
+	if len(applier.writes) != 5 {
+		t.Fatalf("expected 5 deduplicated writes, got %d: %+v", len(applier.writes), applier.writes)
+	}
+	for _, w := range applier.writes {
+		if w.Condition != nil {
+			t.Errorf("expected unconditioned write, got %+v", w.Condition)
+		}
+	}
+
+	if len(resRepo.createdResources) != 2 {
+		t.Fatalf("expected 2 createdResources, got %+v", resRepo.createdResources)
+	}
+	assertIncProcessed(t, m, "svc-x")
+	events := m.resourceEvents()
+	if len(events) != 2 || events[0] != (resourceEventCall{service: "svc-x", op: "created"}) || events[1] != (resourceEventCall{service: "svc-x", op: "created"}) {
+		t.Fatalf("resource events = %v, want 2 created", events)
+	}
+}
+
+func TestProcessRow_ResourceCreated_UnmappedType_IsPermanent(t *testing.T) {
+	resRepo := &fakeResourceRepo{
+		ownsBackfillType: map[string]bool{},
+	}
+	ensurer := &fakeRoleEnsurer{}
+	reader := &fakeTupleReader{}
+	applier := &fakeApplier{}
+	m := &fakeMetrics{}
+
+	p := NewProcessor(resRepo, applier, listenDecoder(), 5, m, testLogger(),
+		WithResourceBackfill(resRepo, ensurer, reader))
+
+	row := permissions.ClaimedRow{
+		ID:      "row-unmapped",
+		Service: "svc-x",
+		Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+			Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED,
+			Object: "tenant:300",
+		}),
+	}
+
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if applier.called {
+		t.Fatal("applier must not be called on unmapped resource type")
+	}
+	if len(ensurer.tenants) != 0 {
+		t.Fatal("EnsureSystemRoles must not be called on unmapped resource type")
+	}
+	if resRepo.failedID != "row-unmapped" || resRepo.failedCode != "unmapped_resource_type" {
+		t.Fatalf("expected permanent unmapped_resource_type, got %+v", resRepo)
+	}
+}
+
+func TestProcessRow_ResourceDeleted_PurgesAllObjectTuples(t *testing.T) {
+	resRepo := &fakeResourceRepo{
+		ownsBackfillType: map[string]bool{"svc-x:svc-x/contract": true},
+	}
+	ensurer := &fakeRoleEnsurer{}
+	reader := &fakeTupleReader{
+		tuples: map[string][]permissions.Tuple{
+			"300:svc-x/contract:1": {
+				{Subject: "role:r1#assignee", Relation: "can_view", Object: "svc-x/contract:1"},
+				{Subject: "user:u1", Relation: "can_edit", Object: "svc-x/contract:1"},
+			},
+		},
+	}
+	applier := &fakeApplier{}
+	m := &fakeMetrics{}
+
+	p := NewProcessor(resRepo, applier, listenDecoder(), 5, m, testLogger(),
+		WithResourceBackfill(resRepo, ensurer, reader))
+
+	row := permissions.ClaimedRow{
+		ID:      "row-del-1",
+		Service: "svc-x",
+		Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+			Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+			Object: "svc-x/contract:1",
+		}),
+	}
+
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(applier.deletes) != 2 {
+		t.Fatalf("expected 2 deletes, got %d: %+v", len(applier.deletes), applier.deletes)
+	}
+	if len(resRepo.deletedResources) != 1 || resRepo.deletedResources[0].ObjectID != "1" {
+		t.Fatalf("expected deletedResources for contract:1, got %+v", resRepo.deletedResources)
+	}
+	events := m.resourceEvents()
+	if len(events) != 1 || events[0] != (resourceEventCall{service: "svc-x", op: "deleted"}) {
+		t.Fatalf("resource events = %v, want 1 deleted", events)
+	}
+}
+
+func TestProcessRow_ResourceDeleted_FallbackResourceOwnership_AndIdempotentEmpty(t *testing.T) {
+	resRepo := &fakeResourceRepo{
+		ownsBackfillType: map[string]bool{},
+		ownsResource:     map[string]bool{"300:svc-x:svc-x/contract:999": true},
+	}
+	ensurer := &fakeRoleEnsurer{}
+	reader := &fakeTupleReader{tuples: map[string][]permissions.Tuple{}}
+	applier := &fakeApplier{}
+	m := &fakeMetrics{}
+
+	p := NewProcessor(resRepo, applier, listenDecoder(), 5, m, testLogger(),
+		WithResourceBackfill(resRepo, ensurer, reader))
+
+	row := permissions.ClaimedRow{
+		ID:      "row-del-empty",
+		Service: "svc-x",
+		Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+			Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+			Object: "svc-x/contract:999",
+		}),
+	}
+
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(applier.deletes) != 0 {
+		t.Fatalf("expected 0 deletes, got %d", len(applier.deletes))
+	}
+	if resRepo.processedID != "row-del-empty" {
+		t.Fatalf("expected row to be marked processed, got %+v", resRepo)
+	}
+}
+
+func TestProcessRow_ResourceDeleted_Unauthorized_IsPermanent(t *testing.T) {
+	resRepo := &fakeResourceRepo{
+		ownsBackfillType: map[string]bool{},
+		ownsResource:     map[string]bool{},
+	}
+	ensurer := &fakeRoleEnsurer{}
+	reader := &fakeTupleReader{}
+	applier := &fakeApplier{}
+	m := &fakeMetrics{}
+
+	p := NewProcessor(resRepo, applier, listenDecoder(), 5, m, testLogger(),
+		WithResourceBackfill(resRepo, ensurer, reader))
+
+	row := permissions.ClaimedRow{
+		ID:      "row-unauth",
+		Service: "svc-x",
+		Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+			Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+			Object: "tenant:300",
+		}),
+	}
+
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if applier.called {
+		t.Fatal("applier must not be called on unauthorized delete")
+	}
+	if resRepo.failedID != "row-unauth" || resRepo.failedCode != "unauthorized_resource_type" {
+		t.Fatalf("expected permanent unauthorized_resource_type, got %+v", resRepo)
+	}
+}
+
+func TestProcessRow_ResourceExpansionTransientError_Retries(t *testing.T) {
+	resRepo := &fakeResourceRepo{
+		ownsBackfillType: map[string]bool{"svc-x:svc-x/contract": true},
+		grantsErr:        errors.New("postgres timeout"),
+	}
+	ensurer := &fakeRoleEnsurer{}
+	reader := &fakeTupleReader{}
+	applier := &fakeApplier{}
+	m := &fakeMetrics{}
+
+	p := NewProcessor(resRepo, applier, listenDecoder(), 5, m, testLogger(),
+		WithResourceBackfill(resRepo, ensurer, reader))
+
+	row := permissions.ClaimedRow{
+		ID:           "row-db-err",
+		Service:      "svc-x",
+		AttemptCount: 1,
+		Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+			Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED,
+			Object: "svc-x/contract:1",
+		}),
+	}
+
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resRepo.retryID != "row-db-err" || !resRepo.retryIncAttempt {
+		t.Fatalf("expected retry with attempt increment, got %+v", resRepo)
+	}
+	assertIncRetry(t, m, "svc-x")
+}
+
+func TestProcessRow_ResourceEvent_UnconfiguredProcessor_IsPermanent(t *testing.T) {
+	repo := &fakeRepo{}
+	applier := &fakeApplier{}
+	m := &fakeMetrics{}
+
+	p := newTestProcessor(repo, applier, 5, m)
+	row := permissions.ClaimedRow{
+		ID:      "row-unconf",
+		Service: "svc-x",
+		Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+			Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED,
+			Object: "svc-x/contract:1",
+		}),
+	}
+
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if repo.failedID != "row-unconf" || repo.failedCode != "resource_backfill_unconfigured" {
+		t.Fatalf("expected resource_backfill_unconfigured, got %+v", repo)
+	}
+}
+
+func TestProcessRow_ResourceEvent_Malformed_IsPermanent(t *testing.T) {
+	resRepo := &fakeResourceRepo{}
+	p := NewProcessor(resRepo, &fakeApplier{}, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+		WithResourceBackfill(resRepo, &fakeRoleEnsurer{}, &fakeTupleReader{}))
+
+	for name, ev := range map[string]*messagesv1.ResourceLifecycleEvent{
+		"bad object": {Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "invalid"},
+		"bad op":     {Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_UNSPECIFIED, Object: "svc-x/contract:1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resRepo.failedID = ""
+			resRepo.failedCode = ""
+			row := permissions.ClaimedRow{
+				ID:      "row-bad",
+				Service: "svc-x",
+				Payload: encodeResourceEnvelope(t, "300", nil, ev),
+			}
+			if err := p.ProcessRow(context.Background(), row); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if resRepo.failedID != "row-bad" || resRepo.failedCode != "invalid_resource_event" {
+				t.Fatalf("expected invalid_resource_event, got %+v", resRepo)
+			}
+		})
+	}
+}
+func TestProcessRow_CoreGroupObject_IsPermanent(t *testing.T) {
+	for _, op := range []*messagesv1.PermissionOperation{
+		writeOp("user:u1", "member", "group:g-1"),
+		deleteOp("user:u1", "member", "group:g-1"),
+	} {
+		repo := &fakeRepo{}
+		applier := &fakeApplier{}
+		metrics := &fakeMetrics{}
+		p := newTestProcessor(repo, applier, 5, metrics)
+
+		row := permissions.ClaimedRow{
+			ID:      "row-group",
+			Service: "payments",
+			Payload: encodeEnvelope(t, op),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if applier.called {
+			t.Fatal("applier must not be called for core group object")
+		}
+		if repo.failedID != "row-group" || repo.failedCode != "invalid_operation" {
+			t.Fatalf("expected permanent invalid_operation, got %+v", repo)
+		}
+	}
+
+	repo := &fakeRepo{}
+	applier := &fakeApplier{}
+	metrics := &fakeMetrics{}
+	p := newTestProcessor(repo, applier, 5, metrics)
+	row := permissions.ClaimedRow{
+		ID:      "row-scoped-group",
+		Service: "support",
+		Payload: encodeEnvelope(t, writeOp("user:u1", "member", "support/group:g-1")),
+	}
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !applier.called || len(applier.writes) != 1 || applier.writes[0].Object != "support/group:g-1" {
+		t.Fatalf("expected scoped support/group write to succeed, got %+v", applier)
 	}
 }
 
