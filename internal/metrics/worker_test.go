@@ -4,6 +4,7 @@
 package metrics
 
 import (
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -21,6 +22,8 @@ func TestProcessorRecorder(t *testing.T) {
 	m.IncPermanentFailure("dummy", "msg-id-ignored", "decode_failed")
 	m.IncCleanupBatch("authorization-service")
 	m.IncCompensatingDelete("authorization-service")
+	m.IncResourceEvent("dummy", "created")
+	m.IncResourceEvent("dummy", "deleted")
 
 	if got := testutil.ToFloat64(m.processedTotal.WithLabelValues("dummy")); got != 1 {
 		t.Errorf("processedTotal{dummy} = %v, want 1", got)
@@ -37,6 +40,12 @@ func TestProcessorRecorder(t *testing.T) {
 	if got := testutil.ToFloat64(m.compensatingDeletesTot.WithLabelValues("authorization-service")); got != 1 {
 		t.Errorf("compensatingDeletesTot{authorization-service} = %v, want 1", got)
 	}
+	if got := testutil.ToFloat64(m.resourceEventsTotal.WithLabelValues("dummy", "created")); got != 1 {
+		t.Errorf("resourceEventsTotal{dummy,created} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.resourceEventsTotal.WithLabelValues("dummy", "deleted")); got != 1 {
+		t.Errorf("resourceEventsTotal{dummy,deleted} = %v, want 1", got)
+	}
 
 	families, err := reg.Gather()
 	if err != nil {
@@ -52,6 +61,7 @@ func TestProcessorRecorder(t *testing.T) {
 		"authz_worker_permanent_failures_total",
 		"authz_worker_cleanup_batches_total",
 		"authz_worker_compensating_deletes_total",
+		"authz_worker_resource_events_total",
 	} {
 		if !found[name] {
 			t.Errorf("expected metric %q to be registered on reg", name)
@@ -111,5 +121,33 @@ func TestReaperRecorder_SetLastRunTimestamp(t *testing.T) {
 	}
 	if math.IsNaN(got) {
 		t.Error("lastRunSeconds is NaN")
+	}
+}
+
+func TestApplierRecorder_ObserveChunkWrite(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewApplierRecorder(reg)
+
+	m.ObserveChunkWrite(100, nil, 15*time.Millisecond)
+	m.ObserveChunkWrite(20, errors.New("boom"), 5*time.Millisecond)
+
+	if got := testutil.ToFloat64(m.chunksTotal.WithLabelValues("ok")); got != 1 {
+		t.Errorf("chunksTotal{ok} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.chunksTotal.WithLabelValues("error")); got != 1 {
+		t.Errorf("chunksTotal{error} = %v, want 1", got)
+	}
+
+	sizeSnap := histogramSnapshot(t, m.chunkSize)
+	if sizeSnap.GetSampleCount() != 2 {
+		t.Errorf("chunkSize sample count = %d, want 2", sizeSnap.GetSampleCount())
+	}
+	if got, want := sizeSnap.GetSampleSum(), 120.0; got != want {
+		t.Errorf("chunkSize sample sum = %v, want %v", got, want)
+	}
+
+	durSnap := histogramSnapshot(t, m.chunkDuration.WithLabelValues("ok"))
+	if durSnap.GetSampleCount() != 1 {
+		t.Errorf("chunkDuration{ok} sample count = %d, want 1", durSnap.GetSampleCount())
 	}
 }

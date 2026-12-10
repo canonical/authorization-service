@@ -18,6 +18,7 @@ type ProcessorRecorder struct {
 	failuresTotal          *prometheus.CounterVec
 	cleanupBatchesTotal    *prometheus.CounterVec
 	compensatingDeletesTot *prometheus.CounterVec
+	resourceEventsTotal    *prometheus.CounterVec
 }
 
 // NewProcessorRecorder registers the row-processing collectors on reg.
@@ -43,8 +44,12 @@ func NewProcessorRecorder(reg *prometheus.Registry) *ProcessorRecorder {
 			Name: "authz_worker_compensating_deletes_total",
 			Help: "Total number of writes converted to deletes for soft-deleted roles, by service.",
 		}, []string{"service"}),
+		resourceEventsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "authz_worker_resource_events_total",
+			Help: "Total number of resource lifecycle events processed by the worker, by service and op.",
+		}, []string{"service", "op"}),
 	}
-	reg.MustRegister(m.processedTotal, m.retriedTotal, m.failuresTotal, m.cleanupBatchesTotal, m.compensatingDeletesTot)
+	reg.MustRegister(m.processedTotal, m.retriedTotal, m.failuresTotal, m.cleanupBatchesTotal, m.compensatingDeletesTot, m.resourceEventsTotal)
 	return m
 }
 
@@ -72,6 +77,12 @@ func (m *ProcessorRecorder) IncCleanupBatch(service string) {
 // IncCompensatingDelete implements worker.Metrics.
 func (m *ProcessorRecorder) IncCompensatingDelete(service string) {
 	m.compensatingDeletesTot.WithLabelValues(service).Inc()
+}
+
+// IncResourceEvent records a resource lifecycle event processed by the worker
+// (op is "created" or "deleted").
+func (m *ProcessorRecorder) IncResourceEvent(service, op string) {
+	m.resourceEventsTotal.WithLabelValues(service, op).Inc()
 }
 
 // WorkerLoopRecorder implements worker.WorkerMetrics.
@@ -145,4 +156,45 @@ func (m *ReaperRecorder) ObserveReclaim(count int64, duration time.Duration) {
 // SetLastRunTimestamp implements worker.ReaperMetrics.
 func (m *ReaperRecorder) SetLastRunTimestamp() {
 	m.lastRunSeconds.Set(float64(time.Now().Unix()))
+}
+
+// ApplierRecorder records OpenFGA chunk write observations for the worker
+// tuple applier.
+type ApplierRecorder struct {
+	chunksTotal   *prometheus.CounterVec
+	chunkSize     prometheus.Histogram
+	chunkDuration *prometheus.HistogramVec
+}
+
+// NewApplierRecorder registers the OpenFGA applier collectors on reg.
+func NewApplierRecorder(reg *prometheus.Registry) *ApplierRecorder {
+	m := &ApplierRecorder{
+		chunksTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "authz_worker_openfga_chunks_total",
+			Help: "Total number of OpenFGA tuple write chunks executed, by result.",
+		}, []string{"result"}),
+		chunkSize: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "authz_worker_openfga_chunk_size",
+			Help:    "Number of tuples (writes + deletes) sent in each OpenFGA Write chunk.",
+			Buckets: []float64{1, 5, 10, 25, 50, 100},
+		}),
+		chunkDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "authz_worker_openfga_chunk_duration_seconds",
+			Help:    "Duration of a single OpenFGA Write chunk call in seconds, by result.",
+			Buckets: prometheus.DefBuckets,
+		}, []string{"result"}),
+	}
+	reg.MustRegister(m.chunksTotal, m.chunkSize, m.chunkDuration)
+	return m
+}
+
+// ObserveChunkWrite records a single OpenFGA Write chunk execution.
+func (m *ApplierRecorder) ObserveChunkWrite(size int, err error, duration time.Duration) {
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	m.chunksTotal.WithLabelValues(result).Inc()
+	m.chunkSize.Observe(float64(size))
+	m.chunkDuration.WithLabelValues(result).Observe(duration.Seconds())
 }

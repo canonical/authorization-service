@@ -20,6 +20,8 @@ type Role struct {
 	Tenant      string
 	Name        string
 	Description string
+	IsSystem    bool
+	RoleTypes   []string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 	DeletedAt   *time.Time
@@ -85,6 +87,40 @@ type PermissionItem struct {
 // whitespace, and control characters).
 func ValidateUserID(id string) bool {
 	return ValidateGroupID(id)
+}
+
+// RoleType describes a built-in or service-defined role template and its
+// seeded resource permission rules.
+type RoleType struct {
+	ID          string
+	Slug        string
+	Service     string
+	Description string
+	IsBuiltin   bool
+	Rules       []RoleTypeRule
+}
+
+// RoleTypeRule maps one object resource type to the relations granted by a
+// role type.
+type RoleTypeRule struct {
+	ObjectResourceType string
+	Relations          []string
+}
+
+// ResourceRecord represents a tracked resource in authorization_resources.
+type ResourceRecord struct {
+	SeqID      int64
+	Tenant     string
+	Service    string
+	ObjectType string
+	ObjectID   string
+}
+
+// BackfillTupleGrant is a role-to-relation grant resolved from role_types and
+// role_type_mappings for resource creation backfill.
+type BackfillTupleGrant struct {
+	RoleID   string
+	Relation string
 }
 
 // ValidateGroupID reports whether id is a syntactically valid OpenFGA group

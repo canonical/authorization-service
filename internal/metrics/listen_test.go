@@ -21,6 +21,8 @@ func TestIngestRecorder(t *testing.T) {
 	m.IncDuplicate("dummy")
 	m.IncPermanentFailure("dummy", "msg-id-ignored", "decode_failed")
 	m.ObserveIngestDuration("dummy", 10*time.Millisecond)
+	m.IncResourceEvent("dummy", "created")
+	m.IncResourceEvent("dummy", "deleted")
 
 	if got := testutil.ToFloat64(m.ingestedTotal.WithLabelValues("dummy")); got != 1 {
 		t.Errorf("ingestedTotal{dummy} = %v, want 1", got)
@@ -35,6 +37,12 @@ func TestIngestRecorder(t *testing.T) {
 	snap := histogramSnapshot(t, m.ingestDuration.WithLabelValues("dummy"))
 	if snap.GetSampleCount() != 1 {
 		t.Errorf("ingestDuration{dummy} sample count = %d, want 1", snap.GetSampleCount())
+	}
+	if got := testutil.ToFloat64(m.resourceEventsTotal.WithLabelValues("dummy", "created")); got != 1 {
+		t.Errorf("resourceEventsTotal{dummy,created} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.resourceEventsTotal.WithLabelValues("dummy", "deleted")); got != 1 {
+		t.Errorf("resourceEventsTotal{dummy,deleted} = %v, want 1", got)
 	}
 }
 

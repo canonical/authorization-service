@@ -88,3 +88,31 @@ func (r *PostgresRuleRepository) ReplaceServiceRules(ctx context.Context, tx pgx
 
 	return nil
 }
+
+// ReplaceBackfillMappings atomically replaces all role_type_mappings rows for a service.
+func (r *PostgresRuleRepository) ReplaceBackfillMappings(ctx context.Context, tx pgx.Tx, serviceID, revision string, mappings []rules.CompiledBackfillMapping) error {
+	if _, err := tx.Exec(ctx, "DELETE FROM role_type_mappings WHERE service_id = $1", serviceID); err != nil {
+		return fmt.Errorf("failed to delete existing role_type_mappings: %w", err)
+	}
+
+	for _, m := range mappings {
+		id, err := uuid.NewV7()
+		if err != nil {
+			return fmt.Errorf("failed to generate UUIDv7 for role_type_mapping: %w", err)
+		}
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO role_type_mappings (id, service_id, revision, object_resource_type, role_type_id, relation)
+			SELECT $1, $2, $3, $4, rt.id, $5
+			FROM role_types rt
+			WHERE rt.slug = $6
+		`, id.String(), serviceID, revision, m.ObjectResourceType, m.Relation, m.RoleTypeSlug)
+		if err != nil {
+			return fmt.Errorf("failed to insert role_type_mapping (%s, %s, %s): %w", m.ObjectResourceType, m.RoleTypeSlug, m.Relation, err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("role_type slug %q not found", m.RoleTypeSlug)
+		}
+	}
+
+	return nil
+}
