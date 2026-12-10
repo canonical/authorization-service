@@ -17,7 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/canonical/authorization-service/internal/model/rules"
-	"github.com/canonical/authorization-service/internal/repository"
 )
 
 type mockDBClient struct {
@@ -536,12 +535,175 @@ func TestValidateSeedFile(t *testing.T) {
 		ve := &ValidationErrors{Errors: []error{errors.New("other"), sentinel}}
 		assert.True(t, errors.Is(ve, sentinel))
 	})
+
+	t.Run("valid backfill section passes", func(t *testing.T) {
+		sf := rules.SeedFile{
+			Version:  "1",
+			Service:  "svc-x",
+			Revision: "1.0",
+			Rules: []rules.SeedRule{
+				{
+					Method: "GET",
+					Match:  "/svc-x/contracts/{id}",
+					Tuples: []rules.SeedTuple{
+						{UserResourceType: "user", Permission: "can_view", ObjectResourceType: "svc-x/contract", ObjectResourceId: "{id}"},
+					},
+				},
+			},
+			Backfill: []rules.SeedBackfill{
+				{
+					ObjectResourceType: "svc-x/contract",
+					RoleTypes: map[string][]string{
+						"admin":  {"can_delete"},
+						"editor": {"can_edit"},
+						"viewer": {"can_view"},
+					},
+				},
+			},
+		}
+		assert.NoError(t, ValidateSeedFile(sf))
+	})
+
+	t.Run("backfill validation rejects unknown role_types, empty lists, duplicates, and cross-service types in single pass", func(t *testing.T) {
+		sf := rules.SeedFile{
+			Version:  "1",
+			Service:  "svc-x",
+			Revision: "1.0",
+			FilePath: "services/svc-x/rules.yaml",
+			Rules: []rules.SeedRule{
+				{
+					Method: "GET",
+					Match:  "/svc-x/contracts/{id}",
+					Tuples: []rules.SeedTuple{
+						{UserResourceType: "user", Permission: "can_view", ObjectResourceType: "svc-x/contract", ObjectResourceId: "{id}"},
+					},
+				},
+			},
+			Backfill: []rules.SeedBackfill{
+				{
+					ObjectResourceType: "billing/invoice",
+					RoleTypes: map[string][]string{
+						"reader": {"can_view"},
+						"admin":  {},
+					},
+				},
+				{
+					ObjectResourceType: "billing/invoice",
+					RoleTypes: map[string][]string{
+						"viewer": {"can_view", "can_view", ""},
+					},
+				},
+				{
+					ObjectResourceType: "",
+					RoleTypes:          map[string][]string{},
+				},
+			},
+		}
+		err := ValidateSeedFile(sf)
+		require.Error(t, err)
+		var ve *ValidationErrors
+		require.ErrorAs(t, err, &ve)
+		assert.ErrorContains(t, err, `scoped namespace "billing" does not match service "svc-x"`)
+		assert.ErrorContains(t, err, `invalid role_type "reader"`)
+		assert.ErrorContains(t, err, `role_type "admin" at backfill[0]`)
+		assert.ErrorContains(t, err, `duplicate backfill objectResourceType "billing/invoice"`)
+		assert.ErrorContains(t, err, `duplicate relation "can_view"`)
+		assert.ErrorContains(t, err, `cannot be empty`)
+		assert.ErrorContains(t, err, `objectResourceType cannot be empty at backfill[2]`)
+		assert.ErrorContains(t, err, `must define at least one role_types entry`)
+	})
+}
+
+type fakeRuleSeedRepo struct {
+	serviceID         string
+	currentRevision   string
+	hasRevision       bool
+	upsertErr         error
+	getRevErr         error
+	replaceRulesErr   error
+	replaceBackfillEr error
+
+	replacedRulesRevision    string
+	replacedRules            []rules.CompiledRuleWithTuples
+	replacedBackfillCalls    int
+	replacedBackfillRevision string
+	replacedBackfill         []rules.CompiledBackfillMapping
+}
+
+func (f *fakeRuleSeedRepo) UpsertFederatedService(_ context.Context, _ pgx.Tx, _, _ string) (string, error) {
+	if f.upsertErr != nil {
+		return "", f.upsertErr
+	}
+	return f.serviceID, nil
+}
+
+func (f *fakeRuleSeedRepo) GetCurrentRevision(_ context.Context, _ pgx.Tx, _ string) (string, bool, error) {
+	if f.getRevErr != nil {
+		return "", false, f.getRevErr
+	}
+	return f.currentRevision, f.hasRevision, nil
+}
+
+func (f *fakeRuleSeedRepo) ReplaceServiceRules(_ context.Context, _ pgx.Tx, _ string, revision string, compiledRules []rules.CompiledRuleWithTuples) error {
+	if f.replaceRulesErr != nil {
+		return f.replaceRulesErr
+	}
+	f.replacedRulesRevision = revision
+	f.replacedRules = compiledRules
+	return nil
+}
+
+func (f *fakeRuleSeedRepo) ReplaceBackfillMappings(_ context.Context, _ pgx.Tx, _ string, revision string, mappings []rules.CompiledBackfillMapping) error {
+	f.replacedBackfillCalls++
+	if f.replaceBackfillEr != nil {
+		return f.replaceBackfillEr
+	}
+	f.replacedBackfillRevision = revision
+	f.replacedBackfill = mappings
+	return nil
+}
+
+func TestValidateCrossFileBackfillOwnership(t *testing.T) {
+	t.Run("distinct types across services pass", func(t *testing.T) {
+		err := ValidateCrossFileBackfillOwnership([]rules.SeedFile{
+			{
+				Service:  "tenant-service",
+				FilePath: "services/tenant-service/rules.yaml",
+				Backfill: []rules.SeedBackfill{{ObjectResourceType: "tenant", RoleTypes: map[string][]string{"viewer": {"can_view"}}}},
+			},
+			{
+				Service:  "support",
+				FilePath: "services/support/rules.yaml",
+				Backfill: []rules.SeedBackfill{{ObjectResourceType: "support/ticket", RoleTypes: map[string][]string{"viewer": {"can_view"}}}},
+			},
+		})
+		assert.NoError(t, err)
+	})
+
+	t.Run("duplicate object_resource_type across two services fails", func(t *testing.T) {
+		err := ValidateCrossFileBackfillOwnership([]rules.SeedFile{
+			{
+				Service:  "tenant-service",
+				FilePath: "services/tenant-service/rules.yaml",
+				Backfill: []rules.SeedBackfill{{ObjectResourceType: "tenant", RoleTypes: map[string][]string{"viewer": {"can_view"}}}},
+			},
+			{
+				Service:  "support",
+				FilePath: "services/support/rules.yaml",
+				Backfill: []rules.SeedBackfill{{ObjectResourceType: "tenant", RoleTypes: map[string][]string{"admin": {"can_delete"}}}},
+			},
+		})
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `"tenant"`)
+		assert.ErrorContains(t, err, `"tenant-service"`)
+		assert.ErrorContains(t, err, `"support"`)
+	})
 }
 
 func TestSeedService(t *testing.T) {
 	ctx := context.Background()
 
-	sf := rules.SeedFile{
+	baseSF := rules.SeedFile{
 		Version:     "1",
 		Service:     "dummy",
 		Revision:    "2026.07.24.1",
@@ -563,58 +725,28 @@ func TestSeedService(t *testing.T) {
 		},
 	}
 
-	t.Run("db empty -> successful insert", func(t *testing.T) {
+	t.Run("db empty -> successful insert and clears backfill when omitted", func(t *testing.T) {
 		pool, err := pgxmock.NewPool()
 		require.NoError(t, err)
 		defer pool.Close()
 
 		db := &mockDBClient{pool}
-		repo := repository.NewPostgresRuleRepository(db, nil)
+		repo := &fakeRuleSeedRepo{serviceID: "service-uuid-1111"}
 		seeder := NewRuleSeeder(db, repo)
 
-		// Start tx expectation
 		pool.ExpectBegin()
-
-		// Upsert service expectation
-		serviceID := "service-uuid-1111"
-		pool.ExpectQuery("INSERT INTO federated_service").
-			WithArgs(pgxmock.AnyArg(), sf.Service, sf.Description).
-			WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(serviceID))
-
-		// Get current revision expectation (none found)
-		pool.ExpectQuery("SELECT revision FROM authorization_rule").
-			WithArgs(serviceID).
-			WillReturnError(pgx.ErrNoRows)
-
-		// ReplaceServiceRules expectation:
-		// Delete existing tuples
-		pool.ExpectExec("DELETE FROM authorization_rule_tuple").
-			WithArgs(serviceID).
-			WillReturnResult(pgxmock.NewResult("DELETE", 0))
-
-		// Delete existing rules
-		pool.ExpectExec("DELETE FROM authorization_rule WHERE service_id").
-			WithArgs(serviceID).
-			WillReturnResult(pgxmock.NewResult("DELETE", 0))
-
-		// Insert new rule
-		pool.ExpectExec("INSERT INTO authorization_rule").
-			WithArgs(pgxmock.AnyArg(), sf.Revision, serviceID, "GET", 4, "/api/v1/dummy/", `^/api/v1/dummy/(?P<dummy_id>[^/]+)$`, 100).
-			WillReturnResult(pgxmock.NewResult("INSERT", 1))
-
-		// Insert tuple
-		pool.ExpectExec("INSERT INTO authorization_rule_tuple").
-			WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), "user", "viewer", "domainAdmin", "{dummy_id}").
-			WillReturnResult(pgxmock.NewResult("INSERT", 1))
-
-		// Commit tx expectation
 		pool.ExpectCommit()
 
-		inserted, skipped, err := seeder.SeedService(ctx, sf)
+		inserted, skipped, err := seeder.SeedService(ctx, baseSF)
 		require.NoError(t, err)
 		assert.True(t, inserted)
 		assert.False(t, skipped)
 
+		require.Len(t, repo.replacedRules, 1)
+		assert.Equal(t, baseSF.Revision, repo.replacedRulesRevision)
+		assert.Equal(t, 1, repo.replacedBackfillCalls)
+		assert.Equal(t, baseSF.Revision, repo.replacedBackfillRevision)
+		assert.Empty(t, repo.replacedBackfill)
 		assert.NoError(t, pool.ExpectationsWereMet())
 	})
 
@@ -624,69 +756,50 @@ func TestSeedService(t *testing.T) {
 		defer pool.Close()
 
 		db := &mockDBClient{pool}
-		repo := repository.NewPostgresRuleRepository(db, nil)
+		repo := &fakeRuleSeedRepo{
+			serviceID:       "service-uuid-1111",
+			hasRevision:     true,
+			currentRevision: "2026.07.24.1",
+		}
 		seeder := NewRuleSeeder(db, repo)
 
 		pool.ExpectBegin()
-
-		serviceID := "service-uuid-1111"
-		pool.ExpectQuery("INSERT INTO federated_service").
-			WithArgs(pgxmock.AnyArg(), sf.Service, sf.Description).
-			WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(serviceID))
-
-		// DB has equal revision (2026.07.24.1)
-		pool.ExpectQuery("SELECT revision FROM authorization_rule").
-			WithArgs(serviceID).
-			WillReturnRows(pgxmock.NewRows([]string{"revision"}).AddRow("2026.07.24.1"))
-
-		// No further statements, rollback on rollback defer (tx.Rollback() does nothing if no changes or after commit, but in pgxmock it expectation is rollback since we didn't commit)
 		pool.ExpectRollback()
 
-		inserted, skipped, err := seeder.SeedService(ctx, sf)
+		inserted, skipped, err := seeder.SeedService(ctx, baseSF)
 		require.NoError(t, err)
 		assert.False(t, inserted)
 		assert.True(t, skipped)
-
+		assert.Equal(t, 0, repo.replacedBackfillCalls)
 		assert.NoError(t, pool.ExpectationsWereMet())
 	})
 
-	t.Run("db has older revision -> replace", func(t *testing.T) {
+	t.Run("db has older revision -> replaces rules and compiles sorted backfill mappings", func(t *testing.T) {
 		pool, err := pgxmock.NewPool()
 		require.NoError(t, err)
 		defer pool.Close()
 
 		db := &mockDBClient{pool}
-		repo := repository.NewPostgresRuleRepository(db, nil)
+		repo := &fakeRuleSeedRepo{
+			serviceID:       "service-uuid-1111",
+			hasRevision:     true,
+			currentRevision: "2026.07.24.0",
+		}
 		seeder := NewRuleSeeder(db, repo)
 
+		sf := baseSF
+		sf.Backfill = []rules.SeedBackfill{
+			{
+				ObjectResourceType: "dummy/item",
+				RoleTypes: map[string][]string{
+					"viewer": {"can_view"},
+					"admin":  {"can_delete", "can_manage"},
+					"editor": {"can_edit"},
+				},
+			},
+		}
+
 		pool.ExpectBegin()
-
-		serviceID := "service-uuid-1111"
-		pool.ExpectQuery("INSERT INTO federated_service").
-			WithArgs(pgxmock.AnyArg(), sf.Service, sf.Description).
-			WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(serviceID))
-
-		// DB has older revision (2026.07.24.0)
-		pool.ExpectQuery("SELECT revision FROM authorization_rule").
-			WithArgs(serviceID).
-			WillReturnRows(pgxmock.NewRows([]string{"revision"}).AddRow("2026.07.24.0"))
-
-		pool.ExpectExec("DELETE FROM authorization_rule_tuple").
-			WithArgs(serviceID).
-			WillReturnResult(pgxmock.NewResult("DELETE", 2))
-
-		pool.ExpectExec("DELETE FROM authorization_rule WHERE service_id").
-			WithArgs(serviceID).
-			WillReturnResult(pgxmock.NewResult("DELETE", 1))
-
-		pool.ExpectExec("INSERT INTO authorization_rule").
-			WithArgs(pgxmock.AnyArg(), sf.Revision, serviceID, "GET", 4, "/api/v1/dummy/", `^/api/v1/dummy/(?P<dummy_id>[^/]+)$`, 100).
-			WillReturnResult(pgxmock.NewResult("INSERT", 1))
-
-		pool.ExpectExec("INSERT INTO authorization_rule_tuple").
-			WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), "user", "viewer", "domainAdmin", "{dummy_id}").
-			WillReturnResult(pgxmock.NewResult("INSERT", 1))
-
 		pool.ExpectCommit()
 
 		inserted, skipped, err := seeder.SeedService(ctx, sf)
@@ -694,6 +807,35 @@ func TestSeedService(t *testing.T) {
 		assert.True(t, inserted)
 		assert.False(t, skipped)
 
+		assert.Equal(t, 1, repo.replacedBackfillCalls)
+		assert.Equal(t, []rules.CompiledBackfillMapping{
+			{ObjectResourceType: "dummy/item", RoleTypeSlug: "admin", Relation: "can_delete"},
+			{ObjectResourceType: "dummy/item", RoleTypeSlug: "admin", Relation: "can_manage"},
+			{ObjectResourceType: "dummy/item", RoleTypeSlug: "editor", Relation: "can_edit"},
+			{ObjectResourceType: "dummy/item", RoleTypeSlug: "viewer", Relation: "can_view"},
+		}, repo.replacedBackfill)
+		assert.NoError(t, pool.ExpectationsWereMet())
+	})
+
+	t.Run("ReplaceBackfillMappings error rolls back tx", func(t *testing.T) {
+		pool, err := pgxmock.NewPool()
+		require.NoError(t, err)
+		defer pool.Close()
+
+		db := &mockDBClient{pool}
+		repo := &fakeRuleSeedRepo{
+			serviceID:         "service-uuid-1111",
+			replaceBackfillEr: errors.New("unique constraint violation"),
+		}
+		seeder := NewRuleSeeder(db, repo)
+
+		pool.ExpectBegin()
+		pool.ExpectRollback()
+
+		inserted, skipped, err := seeder.SeedService(ctx, baseSF)
+		require.ErrorContains(t, err, "failed to replace backfill mappings")
+		assert.False(t, inserted)
+		assert.False(t, skipped)
 		assert.NoError(t, pool.ExpectationsWereMet())
 	})
 }

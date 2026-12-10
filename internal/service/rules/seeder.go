@@ -9,22 +9,31 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 
+	"github.com/jackc/pgx/v5"
 	"gopkg.in/yaml.v3"
 
 	"github.com/canonical/authorization-service/internal/integration/postgres"
 	"github.com/canonical/authorization-service/internal/model/rules"
-	"github.com/canonical/authorization-service/internal/repository"
 )
+
+// RuleSeedRepository defines the persistence operations required by RuleSeeder.
+type RuleSeedRepository interface {
+	UpsertFederatedService(ctx context.Context, tx pgx.Tx, slug, description string) (string, error)
+	GetCurrentRevision(ctx context.Context, tx pgx.Tx, serviceID string) (string, bool, error)
+	ReplaceServiceRules(ctx context.Context, tx pgx.Tx, serviceID, revision string, compiledRules []rules.CompiledRuleWithTuples) error
+	ReplaceBackfillMappings(ctx context.Context, tx pgx.Tx, serviceID, revision string, mappings []rules.CompiledBackfillMapping) error
+}
 
 type RuleSeeder struct {
 	db   postgres.DBClientInterface
-	repo *repository.PostgresRuleRepository
+	repo RuleSeedRepository
 }
 
-func NewRuleSeeder(db postgres.DBClientInterface, repo *repository.PostgresRuleRepository) *RuleSeeder {
+func NewRuleSeeder(db postgres.DBClientInterface, repo RuleSeedRepository) *RuleSeeder {
 	return &RuleSeeder{
 		db:   db,
 		repo: repo,
@@ -211,6 +220,106 @@ func ValidateSeedFile(f rules.SeedFile) error {
 		}
 	}
 
+	validRoleTypes := map[string]bool{
+		"admin":  true,
+		"editor": true,
+		"viewer": true,
+	}
+	seenBackfillTypes := make(map[string]bool)
+	for bIdx, b := range f.Backfill {
+		if b.ObjectResourceType == "" {
+			errs = append(errs, fmt.Errorf("objectResourceType cannot be empty at backfill[%d] in file %s", bIdx, f.FilePath))
+		} else {
+			if seenBackfillTypes[b.ObjectResourceType] {
+				errs = append(errs, fmt.Errorf("duplicate backfill objectResourceType %q at backfill[%d] in file %s", b.ObjectResourceType, bIdx, f.FilePath))
+			}
+			seenBackfillTypes[b.ObjectResourceType] = true
+
+			if f.Service != "" {
+				if err := validateResourceTypeScope(f.Service, b.ObjectResourceType); err != nil {
+					errs = append(errs, fmt.Errorf("invalid backfill objectResourceType %q at backfill[%d] in file %s: %w", b.ObjectResourceType, bIdx, f.FilePath, err))
+				}
+			}
+		}
+
+		if len(b.RoleTypes) == 0 {
+			errs = append(errs, fmt.Errorf("backfill[%d] (%q) in file %s must define at least one role_types entry", bIdx, b.ObjectResourceType, f.FilePath))
+			continue
+		}
+
+		roleTypeKeys := make([]string, 0, len(b.RoleTypes))
+		for rt := range b.RoleTypes {
+			roleTypeKeys = append(roleTypeKeys, rt)
+		}
+		sort.Strings(roleTypeKeys)
+
+		for _, roleType := range roleTypeKeys {
+			if !validRoleTypes[roleType] {
+				errs = append(errs, fmt.Errorf("invalid role_type %q at backfill[%d] (%q) in file %s: must be one of admin, editor, viewer", roleType, bIdx, b.ObjectResourceType, f.FilePath))
+			}
+
+			relations := b.RoleTypes[roleType]
+			if len(relations) == 0 {
+				errs = append(errs, fmt.Errorf("role_type %q at backfill[%d] (%q) in file %s must define at least one relation", roleType, bIdx, b.ObjectResourceType, f.FilePath))
+				continue
+			}
+
+			seenRelations := make(map[string]bool)
+			for rIdx, rel := range relations {
+				if strings.TrimSpace(rel) == "" {
+					errs = append(errs, fmt.Errorf("relation at index %d for role_type %q in backfill[%d] (%q) in file %s cannot be empty", rIdx, roleType, bIdx, b.ObjectResourceType, f.FilePath))
+					continue
+				}
+				if strings.ContainsFunc(rel, unicode.IsSpace) {
+					errs = append(errs, fmt.Errorf("relation %q for role_type %q in backfill[%d] (%q) in file %s cannot contain whitespace", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))
+				}
+				if seenRelations[rel] {
+					errs = append(errs, fmt.Errorf("duplicate relation %q for role_type %q at backfill[%d] (%q) in file %s", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))
+				}
+				seenRelations[rel] = true
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return &ValidationErrors{Errors: errs}
+	}
+	return nil
+}
+
+// ValidateCrossFileBackfillOwnership verifies that no two services declare backfill mappings
+// for the same object_resource_type across seedFiles.
+func ValidateCrossFileBackfillOwnership(seedFiles []rules.SeedFile) error {
+	type ownerInfo struct {
+		service  string
+		filePath string
+	}
+
+	owners := make(map[string]ownerInfo)
+	var errs []error
+
+	for _, sf := range seedFiles {
+		for _, b := range sf.Backfill {
+			if b.ObjectResourceType == "" {
+				continue
+			}
+			prev, exists := owners[b.ObjectResourceType]
+			if !exists {
+				owners[b.ObjectResourceType] = ownerInfo{
+					service:  sf.Service,
+					filePath: sf.FilePath,
+				}
+				continue
+			}
+			if prev.service != sf.Service {
+				errs = append(errs, fmt.Errorf(
+					"backfill objectResourceType %q is declared by multiple services: %q (%s) and %q (%s)",
+					b.ObjectResourceType, prev.service, prev.filePath, sf.Service, sf.FilePath,
+				))
+			}
+		}
+	}
+
 	if len(errs) > 0 {
 		return &ValidationErrors{Errors: errs}
 	}
@@ -371,6 +480,28 @@ func (s *RuleSeeder) SeedService(ctx context.Context, file rules.SeedFile) (inse
 	err = s.repo.ReplaceServiceRules(ctx, tx, serviceID, file.Revision, compiledRules)
 	if err != nil {
 		return false, false, fmt.Errorf("failed to replace service rules: %w", err)
+	}
+
+	// 6. Compile and replace backfill mappings (clears prior mappings when backfill is omitted)
+	var compiledBackfill []rules.CompiledBackfillMapping
+	for _, b := range file.Backfill {
+		roleTypeKeys := make([]string, 0, len(b.RoleTypes))
+		for rt := range b.RoleTypes {
+			roleTypeKeys = append(roleTypeKeys, rt)
+		}
+		sort.Strings(roleTypeKeys)
+		for _, rt := range roleTypeKeys {
+			for _, rel := range b.RoleTypes[rt] {
+				compiledBackfill = append(compiledBackfill, rules.CompiledBackfillMapping{
+					ObjectResourceType: b.ObjectResourceType,
+					RoleTypeSlug:       rt,
+					Relation:           rel,
+				})
+			}
+		}
+	}
+	if err := s.repo.ReplaceBackfillMappings(ctx, tx, serviceID, file.Revision, compiledBackfill); err != nil {
+		return false, false, fmt.Errorf("failed to replace backfill mappings: %w", err)
 	}
 
 	// Commit transaction

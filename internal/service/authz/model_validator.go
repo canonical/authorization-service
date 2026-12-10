@@ -125,11 +125,21 @@ func CrossValidateRulesWithModel(authModel *openfgav1.AuthorizationModel, seedFi
 		return fmt.Errorf("compiled authorization model cannot be nil")
 	}
 
-	typeRelations := make(map[string]map[string]struct{}, len(authModel.GetTypeDefinitions()))
+	typeRelations := make(map[string]map[string]bool, len(authModel.GetTypeDefinitions()))
 	for _, td := range authModel.GetTypeDefinitions() {
-		rels := make(map[string]struct{}, len(td.GetRelations()))
+		rels := make(map[string]bool, len(td.GetRelations()))
+		meta := td.GetMetadata().GetRelations()
 		for relName := range td.GetRelations() {
-			rels[relName] = struct{}{}
+			acceptsRoleAssignee := false
+			if rm, ok := meta[relName]; ok {
+				for _, drut := range rm.GetDirectlyRelatedUserTypes() {
+					if drut.GetType() == "role" && drut.GetRelation() == "assignee" {
+						acceptsRoleAssignee = true
+						break
+					}
+				}
+			}
+			rels[relName] = acceptsRoleAssignee
 		}
 		typeRelations[td.GetType()] = rels
 	}
@@ -176,6 +186,46 @@ func CrossValidateRulesWithModel(authModel *openfgav1.AuthorizationModel, seedFi
 								sf.FilePath, sf.Service, idx, r.Method, r.Match, tIdx, t.Permission, resolvedObjType,
 							))
 						}
+					}
+				}
+			}
+		}
+
+		for bIdx, b := range sf.Backfill {
+			if b.ObjectResourceType == "" {
+				continue
+			}
+			resolvedObjType, ok := resolveType(b.ObjectResourceType)
+			if !ok {
+				errs = append(errs, fmt.Errorf(
+					"cross-check failed in %s (service %q, backfill[%d]): objectResourceType %q is not defined in the OpenFGA model",
+					sf.FilePath, sf.Service, bIdx, b.ObjectResourceType,
+				))
+				continue
+			}
+
+			roleTypeKeys := make([]string, 0, len(b.RoleTypes))
+			for rt := range b.RoleTypes {
+				roleTypeKeys = append(roleTypeKeys, rt)
+			}
+			sort.Strings(roleTypeKeys)
+
+			for _, roleType := range roleTypeKeys {
+				for _, rel := range b.RoleTypes[roleType] {
+					if rel == "" {
+						continue
+					}
+					acceptsRoleAssignee, relOK := typeRelations[resolvedObjType][rel]
+					if !relOK {
+						errs = append(errs, fmt.Errorf(
+							"cross-check failed in %s (service %q, backfill[%d], role_type %q): relation %q is not defined on type %q in the OpenFGA model",
+							sf.FilePath, sf.Service, bIdx, roleType, rel, resolvedObjType,
+						))
+					} else if !acceptsRoleAssignee {
+						errs = append(errs, fmt.Errorf(
+							"cross-check failed in %s (service %q, backfill[%d], role_type %q): relation %q on type %q does not accept role#assignee in the OpenFGA model",
+							sf.FilePath, sf.Service, bIdx, roleType, rel, resolvedObjType,
+						))
 					}
 				}
 			}
@@ -244,6 +294,17 @@ func ValidateModelAndRulesFS(fsys fs.FS, logger *slog.Logger) error {
 		logger.Info("Cross-checking route rules against compiled OpenFGA model", "files", len(seedFiles))
 		if err := CrossValidateRulesWithModel(authModel, seedFiles); err != nil {
 			logger.Error("Model/rules cross-check failed", "error", err)
+			var ve *rules.ValidationErrors
+			if errors.As(err, &ve) {
+				allErrs = append(allErrs, ve.Errors...)
+			} else {
+				allErrs = append(allErrs, err)
+			}
+		}
+
+		logger.Info("Checking cross-file backfill ownership", "files", len(seedFiles))
+		if err := rules.ValidateCrossFileBackfillOwnership(seedFiles); err != nil {
+			logger.Error("Cross-file backfill ownership validation failed", "error", err)
 			var ve *rules.ValidationErrors
 			if errors.As(err, &ve) {
 				allErrs = append(allErrs, ve.Errors...)
