@@ -82,6 +82,22 @@ type PermissionWorkRepository interface {
 	ReclaimStale(ctx context.Context, staleAfter time.Duration) (int64, error)
 }
 
+// ResourceWorkRepository extends PermissionWorkRepository with resource-event
+// backfill ownership checks, role-grant lookups, resource tracking, and
+// backfill replay pagination.
+type ResourceWorkRepository interface {
+	PermissionWorkRepository
+
+	ServiceOwnsBackfillType(ctx context.Context, serviceSlug, objectType string) (bool, error)
+	ServiceOwnsResource(ctx context.Context, tenant, serviceSlug, objectType, objectID string) (bool, error)
+	ListBackfillGrants(ctx context.Context, serviceSlug, objectType, tenant string) ([]permissions.BackfillTupleGrant, error)
+	RecordResourceProcessed(ctx context.Context, id, service string, writes, deletes []permissions.Tuple, createdResources, deletedResources []permissions.ResourceRecord) error
+	ListResourcesForBackfill(ctx context.Context, serviceSlug, tenant string, afterSeqID int64, limit int) ([]permissions.ResourceRecord, int64, error)
+}
+
+// Compile-time check to ensure PostgresPermissionWorkRepository implements ResourceWorkRepository.
+var _ ResourceWorkRepository = (*PostgresPermissionWorkRepository)(nil)
+
 // Compile-time check to ensure PostgresPermissionWorkRepository implements the interface.
 var _ PermissionWorkRepository = (*PostgresPermissionWorkRepository)(nil)
 
@@ -375,7 +391,31 @@ func scanClaimedRows(rows pgx.Rows) ([]permissions.ClaimedRow, error) {
 func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, id, service string, writes, deletes []permissions.Tuple) (err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("record_processed", err, time.Since(start)) }()
+	return r.recordProcessed(ctx, id, service, writes, deletes, nil, nil)
+}
 
+// RecordResourceProcessed mirrors applied tuples into authorization_tuples,
+// syncs user_roles/group_roles, upserts/deletes authorization_resources, and
+// marks the work row 'processed' in a single transaction.
+func (r *PostgresPermissionWorkRepository) RecordResourceProcessed(
+	ctx context.Context,
+	id, service string,
+	writes, deletes []permissions.Tuple,
+	createdResources []permissions.ResourceRecord,
+	deletedResources []permissions.ResourceRecord,
+) (err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("record_resource_processed", err, time.Since(start)) }()
+	return r.recordProcessed(ctx, id, service, writes, deletes, createdResources, deletedResources)
+}
+
+func (r *PostgresPermissionWorkRepository) recordProcessed(
+	ctx context.Context,
+	id, service string,
+	writes, deletes []permissions.Tuple,
+	createdResources []permissions.ResourceRecord,
+	deletedResources []permissions.ResourceRecord,
+) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin bookkeeping transaction: %w", err)
@@ -459,6 +499,33 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 		}
 	}
 
+	for _, res := range createdResources {
+		resService := res.Service
+		if resService == "" {
+			resService = service
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO authorization_resources (tenant, service, object_type, object_id)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (tenant, service, object_type, object_id) DO NOTHING
+		`, res.Tenant, resService, res.ObjectType, res.ObjectID); err != nil {
+			return fmt.Errorf("failed to upsert authorization_resources: %w", err)
+		}
+	}
+
+	for _, res := range deletedResources {
+		resService := res.Service
+		if resService == "" {
+			resService = service
+		}
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM authorization_resources
+			WHERE tenant = $1 AND service = $2 AND object_type = $3 AND object_id = $4
+		`, res.Tenant, resService, res.ObjectType, res.ObjectID); err != nil {
+			return fmt.Errorf("failed to delete authorization_resources: %w", err)
+		}
+	}
+
 	query, args, err := r.db.Builder().
 		Update("permission_update_work").
 		Set("status", string(permissions.StatusProcessed)).
@@ -476,6 +543,134 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 		return fmt.Errorf("failed to commit bookkeeping: %w", err)
 	}
 	return nil
+}
+
+// ServiceOwnsBackfillType reports whether serviceSlug owns at least one
+// role_type_mappings entry for objectType.
+func (r *PostgresPermissionWorkRepository) ServiceOwnsBackfillType(ctx context.Context, serviceSlug, objectType string) (owns bool, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("service_owns_backfill_type", err, time.Since(start)) }()
+
+	err = r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM role_type_mappings rtm
+			JOIN federated_service fs ON fs.id = rtm.service_id
+			WHERE fs.slug = $1 AND rtm.object_resource_type = $2
+		)
+	`, serviceSlug, objectType).Scan(&owns)
+	if err != nil {
+		return false, fmt.Errorf("failed to check backfill type ownership: %w", err)
+	}
+	return owns, nil
+}
+
+// ServiceOwnsResource reports whether authorization_resources records
+// (tenant, serviceSlug, objectType, objectID).
+func (r *PostgresPermissionWorkRepository) ServiceOwnsResource(ctx context.Context, tenant, serviceSlug, objectType, objectID string) (owns bool, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("service_owns_resource", err, time.Since(start)) }()
+
+	err = r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM authorization_resources
+			WHERE tenant = $1 AND service = $2 AND object_type = $3 AND object_id = $4
+		)
+	`, tenant, serviceSlug, objectType, objectID).Scan(&owns)
+	if err != nil {
+		return false, fmt.Errorf("failed to check resource ownership: %w", err)
+	}
+	return owns, nil
+}
+
+// ListBackfillGrants resolves distinct (role_id, relation) grants for active
+// roles in tenant linked via role_role_types -> role_types -> role_type_mappings
+// for (serviceSlug, objectType).
+func (r *PostgresPermissionWorkRepository) ListBackfillGrants(ctx context.Context, serviceSlug, objectType, tenant string) (grants []permissions.BackfillTupleGrant, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("list_backfill_grants", err, time.Since(start)) }()
+
+	rows, err := r.db.Query(ctx, `
+		SELECT DISTINCT r.id, rtm.relation
+		FROM roles r
+		JOIN role_role_types rrt ON rrt.role_id = r.id
+		JOIN role_types rt ON rt.id = rrt.role_type_id
+		JOIN role_type_mappings rtm ON rtm.role_type_id = rt.id
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE fs.slug = $1
+		  AND rtm.object_resource_type = $2
+		  AND r.tenant = $3
+		  AND r.deleted_at IS NULL
+		ORDER BY r.id ASC, rtm.relation ASC
+	`, serviceSlug, objectType, tenant)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list backfill grants: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var g permissions.BackfillTupleGrant
+		if err := rows.Scan(&g.RoleID, &g.Relation); err != nil {
+			return nil, fmt.Errorf("failed to scan backfill grant: %w", err)
+		}
+		grants = append(grants, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return grants, nil
+}
+
+// ListResourcesForBackfill streams live resources for serviceSlug (optionally
+// filtered to a non-empty tenant) ordered by seq_id using keyset pagination.
+func (r *PostgresPermissionWorkRepository) ListResourcesForBackfill(ctx context.Context, serviceSlug, tenant string, afterSeqID int64, limit int) (records []permissions.ResourceRecord, nextSeqID int64, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("list_resources_for_backfill", err, time.Since(start)) }()
+
+	if limit <= 0 {
+		limit = 25
+	}
+
+	var rows pgx.Rows
+	if tenant != "" {
+		rows, err = r.db.Query(ctx, `
+			SELECT seq_id, tenant, service, object_type, object_id
+			FROM authorization_resources
+			WHERE service = $1 AND tenant = $2 AND seq_id > $3
+			ORDER BY seq_id ASC
+			LIMIT $4
+		`, serviceSlug, tenant, afterSeqID, limit+1)
+	} else {
+		rows, err = r.db.Query(ctx, `
+			SELECT seq_id, tenant, service, object_type, object_id
+			FROM authorization_resources
+			WHERE service = $1 AND seq_id > $2
+			ORDER BY seq_id ASC
+			LIMIT $3
+		`, serviceSlug, afterSeqID, limit+1)
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to list resources for backfill: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var rec permissions.ResourceRecord
+		if err := rows.Scan(&rec.SeqID, &rec.Tenant, &rec.Service, &rec.ObjectType, &rec.ObjectID); err != nil {
+			return nil, 0, fmt.Errorf("failed to scan resource record: %w", err)
+		}
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	if len(records) > limit {
+		nextSeqID = records[limit-1].SeqID
+		records = records[:limit]
+	}
+	return records, nextSeqID, nil
 }
 
 // MarkFailed moves a row to 'failed', incrementing attempt_count and recording

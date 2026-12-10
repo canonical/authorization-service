@@ -36,6 +36,11 @@ type ManagementRepository interface {
 	// clean up and returns the work row to insert. found is false when no active
 	// role exists in the tenant.
 	SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error)) (opID string, found bool, err error)
+	EnsureSystemRoles(ctx context.Context, tenant string) error
+
+	// Role-types catalog
+	ListRoleTypes(ctx context.Context, service, resourceType string) ([]permissions.RoleType, error)
+	GetRoleType(ctx context.Context, slug string) (*permissions.RoleType, error)
 
 	// Role links
 	ListUserRoles(ctx context.Context, tenant, userID string, after int64, pageSize int) ([]permissions.Role, int64, error)
@@ -45,6 +50,7 @@ type ManagementRepository interface {
 	ListUserPermissions(ctx context.Context, tenant, userID string, f PermissionFilter) ([]permissions.DirectGrant, int64, error)
 	ListRolePermissions(ctx context.Context, tenant, roleID string, f PermissionFilter) ([]permissions.DirectGrant, int64, error)
 	ListGroupPermissions(ctx context.Context, tenant, groupID string, f PermissionFilter) ([]permissions.DirectGrant, int64, error)
+	ListTuplesByObject(ctx context.Context, tenant, object string) ([]permissions.Tuple, error)
 }
 
 // PermissionFilter narrows direct permission projections. Relations is the
@@ -106,11 +112,19 @@ func (r *PostgresManagementRepository) GetRole(ctx context.Context, tenant, id s
 
 	role = &permissions.Role{}
 	err = r.db.QueryRow(ctx, `
-		SELECT id, seq_id, tenant, name, description, created_at, updated_at, deleted_at
-		FROM roles
-		WHERE id = $1 AND tenant = $2 AND deleted_at IS NULL
+		SELECT r.id, r.seq_id, r.tenant, r.name, r.description, r.is_system,
+			COALESCE((
+				SELECT array_agg(rt.slug ORDER BY rt.slug)
+				FROM role_role_types rrt
+				JOIN role_types rt ON rt.id = rrt.role_type_id
+				WHERE rrt.role_id = r.id
+			), '{}'),
+			r.created_at, r.updated_at, r.deleted_at
+		FROM roles r
+		WHERE r.id = $1 AND r.tenant = $2 AND r.deleted_at IS NULL
 	`, id, tenant).Scan(
 		&role.ID, &role.SeqID, &role.Tenant, &role.Name, &role.Description,
+		&role.IsSystem, &role.RoleTypes,
 		&role.CreatedAt, &role.UpdatedAt, &role.DeletedAt,
 	)
 	if err == pgx.ErrNoRows {
@@ -132,10 +146,17 @@ func (r *PostgresManagementRepository) ListRoles(ctx context.Context, tenant str
 	}
 
 	rows, err := r.db.Query(ctx, `
-		SELECT id, seq_id, tenant, name, description, created_at, updated_at, deleted_at
-		FROM roles
-		WHERE tenant = $1 AND deleted_at IS NULL AND seq_id > $2
-		ORDER BY seq_id ASC
+		SELECT r.id, r.seq_id, r.tenant, r.name, r.description, r.is_system,
+			COALESCE((
+				SELECT array_agg(rt.slug ORDER BY rt.slug)
+				FROM role_role_types rrt
+				JOIN role_types rt ON rt.id = rrt.role_type_id
+				WHERE rrt.role_id = r.id
+			), '{}'),
+			r.created_at, r.updated_at, r.deleted_at
+		FROM roles r
+		WHERE r.tenant = $1 AND r.deleted_at IS NULL AND r.seq_id > $2
+		ORDER BY r.seq_id ASC
 		LIMIT $3
 	`, tenant, after, pageSize+1)
 	if err != nil {
@@ -145,7 +166,7 @@ func (r *PostgresManagementRepository) ListRoles(ctx context.Context, tenant str
 
 	for rows.Next() {
 		var ro permissions.Role
-		if err := rows.Scan(&ro.ID, &ro.SeqID, &ro.Tenant, &ro.Name, &ro.Description, &ro.CreatedAt, &ro.UpdatedAt, &ro.DeletedAt); err != nil {
+		if err := rows.Scan(&ro.ID, &ro.SeqID, &ro.Tenant, &ro.Name, &ro.Description, &ro.IsSystem, &ro.RoleTypes, &ro.CreatedAt, &ro.UpdatedAt, &ro.DeletedAt); err != nil {
 			return nil, 0, fmt.Errorf("failed to scan role: %w", err)
 		}
 		roles = append(roles, ro)
@@ -277,7 +298,14 @@ func (r *PostgresManagementRepository) ListUserRoles(ctx context.Context, tenant
 	}
 
 	rows, err := r.db.Query(ctx, `
-		SELECT r.id, r.seq_id, r.tenant, r.name, r.description, r.created_at, r.updated_at, r.deleted_at, ur.seq_id
+		SELECT r.id, r.seq_id, r.tenant, r.name, r.description, r.is_system,
+			COALESCE((
+				SELECT array_agg(rt.slug ORDER BY rt.slug)
+				FROM role_role_types rrt
+				JOIN role_types rt ON rt.id = rrt.role_type_id
+				WHERE rrt.role_id = r.id
+			), '{}'),
+			r.created_at, r.updated_at, r.deleted_at, ur.seq_id
 		FROM user_roles ur
 		JOIN roles r ON r.id = ur.role_id
 		WHERE ur.user_id = $1 AND r.tenant = $2 AND r.deleted_at IS NULL AND ur.seq_id > $3
@@ -293,7 +321,7 @@ func (r *PostgresManagementRepository) ListUserRoles(ctx context.Context, tenant
 	for rows.Next() {
 		var ro permissions.Role
 		var linkSeq int64
-		if err := rows.Scan(&ro.ID, &ro.SeqID, &ro.Tenant, &ro.Name, &ro.Description, &ro.CreatedAt, &ro.UpdatedAt, &ro.DeletedAt, &linkSeq); err != nil {
+		if err := rows.Scan(&ro.ID, &ro.SeqID, &ro.Tenant, &ro.Name, &ro.Description, &ro.IsSystem, &ro.RoleTypes, &ro.CreatedAt, &ro.UpdatedAt, &ro.DeletedAt, &linkSeq); err != nil {
 			return nil, 0, fmt.Errorf("failed to scan user role: %w", err)
 		}
 		roles = append(roles, ro)
@@ -320,7 +348,14 @@ func (r *PostgresManagementRepository) ListGroupRoles(ctx context.Context, tenan
 	}
 
 	rows, err := r.db.Query(ctx, `
-		SELECT r.id, r.seq_id, r.tenant, r.name, r.description, r.created_at, r.updated_at, r.deleted_at, gr.seq_id
+		SELECT r.id, r.seq_id, r.tenant, r.name, r.description, r.is_system,
+			COALESCE((
+				SELECT array_agg(rt.slug ORDER BY rt.slug)
+				FROM role_role_types rrt
+				JOIN role_types rt ON rt.id = rrt.role_type_id
+				WHERE rrt.role_id = r.id
+			), '{}'),
+			r.created_at, r.updated_at, r.deleted_at, gr.seq_id
 		FROM group_roles gr
 		JOIN roles r ON r.id = gr.role_id
 		WHERE gr.group_id = $1 AND r.tenant = $2 AND r.deleted_at IS NULL AND gr.seq_id > $3
@@ -336,7 +371,7 @@ func (r *PostgresManagementRepository) ListGroupRoles(ctx context.Context, tenan
 	for rows.Next() {
 		var ro permissions.Role
 		var linkSeq int64
-		if err := rows.Scan(&ro.ID, &ro.SeqID, &ro.Tenant, &ro.Name, &ro.Description, &ro.CreatedAt, &ro.UpdatedAt, &ro.DeletedAt, &linkSeq); err != nil {
+		if err := rows.Scan(&ro.ID, &ro.SeqID, &ro.Tenant, &ro.Name, &ro.Description, &ro.IsSystem, &ro.RoleTypes, &ro.CreatedAt, &ro.UpdatedAt, &ro.DeletedAt, &linkSeq); err != nil {
 			return nil, 0, fmt.Errorf("failed to scan group role: %w", err)
 		}
 		roles = append(roles, ro)
@@ -448,6 +483,221 @@ func (r *PostgresManagementRepository) listDirectPermissions(ctx context.Context
 		grants = grants[:pageSize]
 	}
 	return grants, next, nil
+}
+
+var builtinRoleNames = []string{"admin", "editor", "viewer"}
+
+// EnsureSystemRoles idempotently materializes the three built-in system roles
+// (admin, editor, viewer) for tenant and links each to its built-in role_type
+// via role_role_types in a single transaction.
+func (r *PostgresManagementRepository) EnsureSystemRoles(ctx context.Context, tenant string) (err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("management_ensure_system_roles", err, time.Since(start)) }()
+
+	var existing int
+	err = r.db.QueryRow(ctx, `
+		SELECT count(DISTINCT rt.slug)
+		FROM roles r
+		JOIN role_role_types rrt ON rrt.role_id = r.id
+		JOIN role_types rt ON rt.id = rrt.role_type_id
+		WHERE r.tenant = $1 AND r.deleted_at IS NULL AND rt.slug = ANY($2)
+	`, tenant, builtinRoleNames).Scan(&existing)
+	if err != nil {
+		return fmt.Errorf("failed to check existing system roles: %w", err)
+	}
+	if existing == len(builtinRoleNames) {
+		return nil
+	}
+
+	adminID, err := NewRoleID()
+	if err != nil {
+		return fmt.Errorf("failed to generate admin role ID: %w", err)
+	}
+	editorID, err := NewRoleID()
+	if err != nil {
+		return fmt.Errorf("failed to generate editor role ID: %w", err)
+	}
+	viewerID, err := NewRoleID()
+	if err != nil {
+		return fmt.Errorf("failed to generate viewer role ID: %w", err)
+	}
+
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin ensure system roles transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO roles (id, tenant, name, description, is_system)
+		VALUES
+			($1, $4, 'admin',  'Built-in administrator role', true),
+			($2, $4, 'editor', 'Built-in editor role', true),
+			($3, $4, 'viewer', 'Built-in viewer role', true)
+		ON CONFLICT (tenant, name) WHERE deleted_at IS NULL DO NOTHING
+	`, adminID, editorID, viewerID, tenant); err != nil {
+		return fmt.Errorf("failed to ensure system roles: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO role_role_types (role_id, role_type_id)
+		SELECT r.id, rt.id
+		FROM roles r
+		JOIN role_types rt ON rt.slug = r.name
+		WHERE r.tenant = $1 AND r.deleted_at IS NULL AND rt.is_builtin = true AND rt.slug = ANY($2)
+		ON CONFLICT (role_id, role_type_id) DO NOTHING
+	`, tenant, builtinRoleNames); err != nil {
+		return fmt.Errorf("failed to link system roles to role_types: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit ensure system roles: %w", err)
+	}
+	return nil
+}
+
+// ListRoleTypes returns all role types and their seeded resource permission rules,
+// optionally filtered by federated service slug and/or mapped object resource type.
+func (r *PostgresManagementRepository) ListRoleTypes(ctx context.Context, service, resourceType string) (roleTypes []permissions.RoleType, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("management_list_role_types", err, time.Since(start)) }()
+
+	rows, err := r.db.Query(ctx, `
+		SELECT rt.id, rt.slug, COALESCE(rt_fs.slug, ''), rt.description, rt.is_builtin,
+		       COALESCE(rtm.object_resource_type, ''), COALESCE(rtm.relation, '')
+		FROM role_types rt
+		LEFT JOIN federated_service rt_fs ON rt_fs.id = rt.service_id
+		LEFT JOIN role_type_mappings rtm ON rtm.role_type_id = rt.id
+			AND ($2 = '' OR rtm.object_resource_type = $2)
+		LEFT JOIN federated_service rtm_fs ON rtm_fs.id = rtm.service_id
+		WHERE ($1 = '' OR rt_fs.slug = $1 OR rtm_fs.slug = $1)
+		  AND ($2 = '' OR rtm.id IS NOT NULL)
+		ORDER BY rt.slug ASC, rtm.object_resource_type ASC, rtm.relation ASC
+	`, service, resourceType)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list role types: %w", err)
+	}
+	defer rows.Close()
+
+	return scanRoleTypes(rows)
+}
+
+// GetRoleType returns a single role type by slug with its seeded resource
+// permission rules, or nil if no role type with that slug exists.
+func (r *PostgresManagementRepository) GetRoleType(ctx context.Context, slug string) (roleType *permissions.RoleType, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("management_get_role_type", err, time.Since(start)) }()
+
+	rows, err := r.db.Query(ctx, `
+		SELECT rt.id, rt.slug, COALESCE(rt_fs.slug, ''), rt.description, rt.is_builtin,
+		       COALESCE(rtm.object_resource_type, ''), COALESCE(rtm.relation, '')
+		FROM role_types rt
+		LEFT JOIN federated_service rt_fs ON rt_fs.id = rt.service_id
+		LEFT JOIN role_type_mappings rtm ON rtm.role_type_id = rt.id
+		WHERE rt.slug = $1
+		ORDER BY rtm.object_resource_type ASC, rtm.relation ASC
+	`, slug)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get role type: %w", err)
+	}
+	defer rows.Close()
+
+	list, err := scanRoleTypes(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(list) == 0 {
+		return nil, nil
+	}
+	return &list[0], nil
+}
+
+func scanRoleTypes(rows pgx.Rows) ([]permissions.RoleType, error) {
+	type ruleKey struct {
+		roleTypeID string
+		objectType string
+	}
+	var result []permissions.RoleType
+	rtIndex := make(map[string]int)
+	ruleIndex := make(map[ruleKey]int)
+
+	for rows.Next() {
+		var (
+			id, slug, svc, desc, objType, rel string
+			isBuiltin                         bool
+		)
+		if err := rows.Scan(&id, &slug, &svc, &desc, &isBuiltin, &objType, &rel); err != nil {
+			return nil, fmt.Errorf("failed to scan role type: %w", err)
+		}
+		idx, ok := rtIndex[id]
+		if !ok {
+			idx = len(result)
+			rtIndex[id] = idx
+			result = append(result, permissions.RoleType{
+				ID:          id,
+				Slug:        slug,
+				Service:     svc,
+				Description: desc,
+				IsBuiltin:   isBuiltin,
+			})
+		}
+		if objType != "" && rel != "" {
+			rk := ruleKey{roleTypeID: id, objectType: objType}
+			rIdx, ok := ruleIndex[rk]
+			if !ok {
+				rIdx = len(result[idx].Rules)
+				ruleIndex[rk] = rIdx
+				result[idx].Rules = append(result[idx].Rules, permissions.RoleTypeRule{
+					ObjectResourceType: objType,
+				})
+			}
+			result[idx].Rules[rIdx].Relations = append(result[idx].Rules[rIdx].Relations, rel)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ListTuplesByObject returns all mirrored authorization_tuples referencing
+// object within tenant, ordered by seq_id.
+func (r *PostgresManagementRepository) ListTuplesByObject(ctx context.Context, tenant, object string) (tuples []permissions.Tuple, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("management_list_tuples_by_object", err, time.Since(start)) }()
+
+	rows, err := r.db.Query(ctx, `
+		SELECT subject, user_set_subject_relation, relation, object
+		FROM authorization_tuples
+		WHERE tenant = $1 AND object = $2
+		ORDER BY seq_id ASC
+	`, tenant, object)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list tuples by object: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var subject, relation, obj string
+		var userset sql.NullString
+		if err := rows.Scan(&subject, &userset, &relation, &obj); err != nil {
+			return nil, fmt.Errorf("failed to scan authorization tuple: %w", err)
+		}
+		var us *string
+		if userset.Valid {
+			v := userset.String
+			us = &v
+		}
+		tuples = append(tuples, permissions.Tuple{
+			Subject:  permissions.FormatSubject(subject, us),
+			Relation: relation,
+			Object:   obj,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return tuples, nil
 }
 
 // NewRoleID generates a new UUIDv7 role ID.
