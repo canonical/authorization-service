@@ -223,3 +223,50 @@ After updating a service's `backfill` mappings and running `seed`, replay the up
 ./bin/app backfill --service <service-slug> [--tenant <tenant>] [--batch-size 25]
 ```
 This streams tracked resources and enqueues chunked idempotent `CREATED` rows into `permission_update_work` for `worker` to apply.
+## 7. Dynamic Rule Ingestion over gRPC
+
+The deployment manager can validate, apply, and inspect route rules at runtime against `serve` (`RuleIngestionService` on gRPC `:9091`) without restarting `authorization-service`.
+
+### Access model
+
+Phase 1 uses the private deployment network as the only access-control boundary. Callers do not present application credentials. The service performs no authentication or authorization for rule ingestion. Any caller that can reach the private gRPC endpoint can manage rules for any service slug.
+
+The deployment must restrict network reachability to the deployment manager. Do not expose the endpoint through public ingress or REST. Phase 1 has no TLS, so use a private network path only. This is an admin-only setup performed once.
+
+The deployment manager is the sole dynamic writer and owns path partitioning across services. The service returns advisory warnings when an incoming rule may overlap another service's active rules. Warnings do not block the write.
+
+### CLI examples
+
+```bash
+# Dry-run validate against the live OpenFGA model
+./bin/app authz rules apply -f authz/model/services/<service>/rules.yaml --dry-run --grpc-addr localhost:9091
+
+# Apply rules (rollforward by default)
+./bin/app authz rules apply -f authz/model/services/<service>/rules.yaml --grpc-addr localhost:9091
+
+# Overwrite the active rule set, including seed-written rules
+./bin/app authz rules apply -f authz/model/services/<service>/rules.yaml --grpc-addr localhost:9091 --force
+
+# Inspect active rules for a service
+./bin/app authz rules get <service> --grpc-addr localhost:9091
+```
+
+`apply` prints the ingestion status and any overlap warnings. `--force` bypasses only the revision check. Validation always runs.
+
+### Seed and dynamic writers
+
+`seed` remains the deployment-time writer. The deployment manager is the sole dynamic writer. Both use the same natural revision comparison. A higher seed revision can replace dynamic rules. The deployment manager can use `--force` to take precedence over seed-written rules. Force overwrites whatever is active, including another dynamic write.
+
+### Legacy rows
+
+The migration adds `authorization_rule.match` with an empty default. It cannot reconstruct the original path template for existing rows. `GetServiceRules` returns `FailedPrecondition` for these rows until the service is re-seeded or re-applied.
+
+### Rollout sequence
+
+1. Run `authz-service migrate up` to add `authorization_rule.match`.
+2. Establish the private network path from the deployment manager to the Kubernetes Service. Verify that no public ingress or REST route exposes rule ingestion.
+3. Deploy the updated `serve` instances.
+4. Re-seed or re-apply services that have legacy rows with an empty `match`.
+5. Verify credential-free gRPC access, overlap warnings, forced overwrite, and REST 404 responses.
+
+Juju service integration and application-level authentication are phase 2.

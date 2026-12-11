@@ -41,6 +41,7 @@ type CompiledBackfillMapping struct {
 }
 
 type CompiledRuleWithTuples struct {
+	Match        string
 	Method       string
 	SegmentCount int
 	StaticPrefix string

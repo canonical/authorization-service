@@ -43,6 +43,24 @@ func TestNewGateway_HealthzEndpoint(t *testing.T) {
 	assert.Equal(t, `{"status":"SERVING"}`, rec.Body.String())
 }
 
+func TestGateway_RuleIngestionNotExposed(t *testing.T) {
+	logger, _ := testutil.CapturingLogger(t)
+	gw, err := NewGateway(stubServerConfig{addr: "127.0.0.1:0"}, metrics.NewRegistry(), logger)
+	require.NoError(t, err)
+
+	paths := []string{
+		"/authorization.service.api.v1.RuleIngestionService/IngestServiceRules",
+		"/authorization.service.api.v1.RuleIngestionService/GetServiceRules",
+		"/v1/rules:ingest",
+	}
+	for _, path := range paths {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		rec := httptest.NewRecorder()
+		gw.server.Handler.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusNotFound, rec.Code, path)
+	}
+}
+
 func decodeLogLine(t *testing.T, raw []byte) map[string]any {
 	t.Helper()
 	var entry map[string]any
