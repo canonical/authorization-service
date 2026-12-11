@@ -234,40 +234,6 @@ func managedRoleID(t client.ClientTupleKey) (string, bool) {
 	return "", false
 }
 
-// buildTuples decodes the stored envelope and splits its operations into OpenFGA
-// write and delete tuples. The subject/relation/object are already in "type:id"
-// form and were validated at ingestion, so the mapping is 1:1.
-func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupleKey, []client.ClientTupleKeyWithoutCondition, error) {
-	env, err := p.decoder.Decode(row.Payload)
-	if err != nil {
-		return nil, nil, permanent("decode_failed", err)
-	}
-
-	var writes []client.ClientTupleKey
-	var deletes []client.ClientTupleKeyWithoutCondition
-	for _, op := range env.GetOperations() {
-		if err := permissions.ValidatePersistedObject(op.GetObject()); err != nil {
-			return nil, nil, permanent("invalid_operation",
-				fmt.Errorf("message %s: %w", env.GetMessageId(), err))
-		}
-		switch op.GetOp() {
-		case messagesv1.PermissionOp_PERMISSION_OP_WRITE:
-			writes = append(writes, client.ClientTupleKey{
-				User:     op.GetSubject(),
-				Relation: op.GetRelation(),
-				Object:   op.GetObject(),
-			})
-		case messagesv1.PermissionOp_PERMISSION_OP_DELETE:
-			deletes = append(deletes, client.ClientTupleKeyWithoutCondition{
-				User:     op.GetSubject(),
-				Relation: op.GetRelation(),
-				Object:   op.GetObject(),
-			})
-		}
-	}
-	return writes, deletes, nil
-}
-
 // buildTuplePlan decodes the stored envelope and expands its operations and
 // resource lifecycle events into deduplicated OpenFGA writes/deletes and
 // resource catalog updates.

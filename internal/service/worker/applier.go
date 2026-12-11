@@ -16,9 +16,6 @@ import (
 // Write request.
 const maxTuplesPerWrite = 100
 
-// maxOpenFGAWriteBatch is kept as an alias for the same limit.
-const maxOpenFGAWriteBatch = maxTuplesPerWrite
-
 // openFGAApplier is the production TupleApplier: it issues transactional Writes
 // to OpenFGA carrying the batch of writes and deletes for one work row. Batches
 // are split to stay within OpenFGA's per-write tuple limit.
