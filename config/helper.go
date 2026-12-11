@@ -46,6 +46,7 @@ type Services struct {
 	Permissions     *permissions.Service
 	ExternalAuthz   *authz.ExternalAuthzService
 	RebacManagement *management.GRPCServer
+	RuleIngestion   *rules.RuleIngestionServer
 }
 
 // Integrations holds all external service clients
@@ -53,6 +54,7 @@ type Integrations struct {
 	jwkSetUrl       string
 	openFGAModelID  string
 	openFGATimeout  time.Duration
+	fgaModelID      string
 	OpenFGA         openfga.OpenFGAClientInterface
 	Valkey          valkey.CacheClientInterface
 	STS             stsv1.SecurityTokenServiceClient
@@ -66,6 +68,9 @@ type Integrations struct {
 func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Tracer) (*Integrations, error) {
 	var err error
 	integrations := &Integrations{}
+	if cfg.OpenFGA != nil {
+		integrations.fgaModelID = cfg.OpenFGA.AuthorizationModelID
+	}
 
 	if cfg.ExtAuthzService != nil && (cfg.HasComponent(ComponentExtAuthz) || cfg.HasComponent(ComponentListener)) {
 		integrations.jwkSetUrl = cfg.ExtAuthzService.JwkSetURL
@@ -321,6 +326,7 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 	services := &Services{
 		Permissions:   permissions.NewService(i.Valkey, metrics.NewPermissionsRecorder(reg), serviceLogger),
 		ExternalAuthz: extAuthz,
+		RuleIngestion: rules.NewRuleIngestionServer(i.OpenFGA, i.fgaModelID, i.Postgres, ruleRepo, metrics.NewRuleIngestRecorder(reg), serviceLogger),
 	}
 
 	// ReBAC management service is only constructed when OpenFGA, Postgres, and a

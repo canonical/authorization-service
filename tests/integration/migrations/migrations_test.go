@@ -18,6 +18,45 @@ import (
 	"github.com/canonical/authorization-service/tests/integration/suite"
 )
 
+func TestMigrations_AddRuleMatchColumns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	pgCtr, dsn, _, err := suite.StartPostgres(ctx)
+	require.NoError(t, err)
+	defer testutil.StopContainer(ctx, pgCtr)
+
+	db, err := sql.Open("pgx/v5", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.PingContext(ctx))
+
+	goose.SetBaseFS(migrations.EmbedMigrations)
+	require.NoError(t, goose.SetDialect("postgres"))
+	require.NoError(t, goose.UpToContext(ctx, db, ".", 3, goose.WithNoColor(true)))
+
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO federated_service (id, slug, description, tenant)
+		VALUES ('00000000-0000-0000-0000-000000000001', 'legacy', 'Legacy service', NULL)
+	`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO authorization_rule (id, revision, service_id, method, segment_count, static_prefix, path_regex, priority)
+		VALUES ('00000000-0000-0000-0000-000000000002', '1.0.0', '00000000-0000-0000-0000-000000000001', 'GET', 2, '/legacy', '^/legacy$', 100)
+	`)
+	require.NoError(t, err)
+
+	require.NoError(t, goose.UpContext(ctx, db, ".", goose.WithNoColor(true)))
+
+	var description string
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT description FROM federated_service WHERE slug = 'legacy'`).Scan(&description))
+	assert.Equal(t, "Legacy service", description)
+
+	var match string
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT match FROM authorization_rule WHERE id = '00000000-0000-0000-0000-000000000002'`).Scan(&match))
+	assert.Equal(t, "", match)
+}
+
 // TestMigrations_Lifecycle verifies the full Up -> Down -> Up migration lifecycle
 // on a clean PostgreSQL database, ensuring schema reversibility and idempotency.
 func TestMigrations_Lifecycle(t *testing.T) {
