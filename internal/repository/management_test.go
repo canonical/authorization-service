@@ -31,7 +31,9 @@ func TestManagementRepository_UpsertAndGetRole(t *testing.T) {
 			return pool.Exec(ctx, query, args...)
 		})
 
-	require.NoError(t, repo.UpsertRole(context.Background(), role))
+	written, err := repo.UpsertRole(context.Background(), role)
+	require.NoError(t, err)
+	assert.True(t, written)
 	require.NoError(t, pool.ExpectationsWereMet())
 }
 
@@ -104,22 +106,40 @@ func TestManagementRepository_SoftDeleteRole(t *testing.T) {
 				WithArgs("role-1").
 				WillReturnRows(pgxmock.NewRows([]string{"group_id"}).AddRow("g1"))
 			pool.ExpectQuery("SELECT subject, user_set_subject_relation, relation, object FROM authorization_tuples").
-				WithArgs("t-1", "role-1").
+				WithArgs("role-1").
 				WillReturnRows(pgxmock.NewRows([]string{"subject", "user_set_subject_relation", "relation", "object"}).
 					AddRow("role:role-1", "assignee", "can_edit", "svc-x/contract:1"))
+			pool.ExpectExec("INSERT INTO permission_update_work").
+				WithArgs(
+					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+				).
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
 			pool.ExpectCommit()
 			return pool.Begin(ctx)
 		})
 
-	userIDs, groupIDs, grants, found, err := repo.SoftDeleteRole(context.Background(), "t-1", "role-1")
+	opID, found, err := repo.SoftDeleteRole(context.Background(), "t-1", "role-1", func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error) {
+		assert.Equal(t, []string{"u1"}, userIDs)
+		assert.Equal(t, []string{"g1"}, groupIDs)
+		require.Len(t, grants, 1)
+		assert.Equal(t, "role:role-1#assignee", grants[0].Subject)
+		assert.Equal(t, "can_edit", grants[0].Relation)
+		assert.Equal(t, "svc-x/contract:1", grants[0].Object)
+		return permissions.WorkRow{
+			Service:        "authorization-service",
+			MessageID:      "msg-1",
+			IdempotencyKey: "t-1:key",
+			Version:        "1",
+			Payload:        []byte{1},
+			Partition:      -1,
+			Offset:         -1,
+		}, nil
+	})
 	require.NoError(t, err)
 	assert.True(t, found)
-	assert.Equal(t, []string{"u1"}, userIDs)
-	assert.Equal(t, []string{"g1"}, groupIDs)
-	require.Len(t, grants, 1)
-	assert.Equal(t, "role:role-1#assignee", grants[0].Subject)
-	assert.Equal(t, "can_edit", grants[0].Relation)
-	assert.Equal(t, "svc-x/contract:1", grants[0].Object)
+	assert.NotEmpty(t, opID)
 }
 
 func TestManagementRepository_ListUserPermissions_DirectOnly(t *testing.T) {

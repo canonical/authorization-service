@@ -74,24 +74,26 @@ func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Re
 	}
 
 	grpcMetrics := metrics.NewGRPCMetrics(reg)
-	grpcServer := grpc.NewServer(
-		grpc.ChainUnaryInterceptor(
-			requestIDInterceptor(),
-			loggingInterceptor(logger),
-			recoveryInterceptor(logger),
-			grpcMetrics.UnaryServerInterceptor(),
-		),
-	)
-
 	server := &Server{
-		grpcServer: grpcServer,
-		listener:   listener,
-		logger:     logger,
+		listener: listener,
+		logger:   logger,
 	}
 
 	for _, opt := range opts {
 		opt(server)
 	}
+
+	interceptors := []grpc.UnaryServerInterceptor{
+		requestIDInterceptor(),
+		loggingInterceptor(logger),
+		recoveryInterceptor(logger),
+		grpcMetrics.UnaryServerInterceptor(),
+	}
+	if server.rebacManagement != nil {
+		interceptors = append(interceptors, server.rebacManagement.UnaryInterceptor())
+	}
+	server.grpcServer = grpc.NewServer(grpc.ChainUnaryInterceptor(interceptors...))
+	grpcServer := server.grpcServer
 
 	// Health check service
 	healthServer := health.NewServer()

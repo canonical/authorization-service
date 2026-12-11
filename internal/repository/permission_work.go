@@ -41,9 +41,17 @@ type PermissionWorkRepository interface {
 	// same (service, idempotency_key) already exists.
 	InsertReturningID(ctx context.Context, row permissions.WorkRow) (string, error)
 
+	// GetIDByIdempotencyKey returns the operation ID previously stored for
+	// (service, idempotency_key), or "" when no such row exists. It lets callers
+	// turn an idempotent replay into the original operation handle.
+	GetIDByIdempotencyKey(ctx context.Context, service, idempotencyKey string) (string, error)
+
 	// GetByID returns a single operation record by ID for status inspection.
 	GetByID(ctx context.Context, id string) (*permissions.OperationRecord, error)
 
+	// IsRoleDeleted reports whether roleID references a soft-deleted role. It is
+	// used by the worker to drop queued writes that would resurrect access.
+	IsRoleDeleted(ctx context.Context, roleID string) (bool, error)
 	// ClaimBatch atomically claims up to limit rows eligible for processing and
 	// transitions them to 'processing'. A row is eligible when it is 'received'
 	// and either was never attempted or its last attempt is older than retryAfter.
@@ -104,12 +112,24 @@ func (r *PostgresPermissionWorkRepository) InsertReturningID(ctx context.Context
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("insert", err, time.Since(start)) }()
 
+	return insertWorkRow(ctx, r.db, row)
+}
+
+// workRowExecer is satisfied by both the pool and a pgx.Tx.
+type workRowExecer interface {
+	Exec(ctx context.Context, sql string, args ...interface{}) (pgconn.CommandTag, error)
+}
+
+// insertWorkRow inserts one work row and returns its generated UUIDv7. It is
+// shared by the ingestion repository and the management role-delete transaction
+// so both paths use identical SQL and duplicate handling.
+func insertWorkRow(ctx context.Context, db workRowExecer, row permissions.WorkRow) (string, error) {
 	id, err := uuid.NewV7()
 	if err != nil {
 		return "", fmt.Errorf("failed to generate UUIDv7: %w", err)
 	}
 
-	query, args, err := r.db.Builder().
+	query, args, err := sq.StatementBuilder.PlaceholderFormat(sq.Dollar).
 		Insert("permission_update_work").
 		Columns(
 			"id",
@@ -142,7 +162,7 @@ func (r *PostgresPermissionWorkRepository) InsertReturningID(ctx context.Context
 		return "", fmt.Errorf("failed to build permission work insert: %w", err)
 	}
 
-	if _, err := r.db.Exec(ctx, query, args...); err != nil {
+	if _, err := db.Exec(ctx, query, args...); err != nil {
 		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == pgUniqueViolation {
 			return "", ErrDuplicate
 		}
@@ -150,6 +170,43 @@ func (r *PostgresPermissionWorkRepository) InsertReturningID(ctx context.Context
 	}
 
 	return id.String(), nil
+}
+
+// GetIDByIdempotencyKey returns the operation ID stored for an idempotency key.
+func (r *PostgresPermissionWorkRepository) GetIDByIdempotencyKey(ctx context.Context, service, idempotencyKey string) (id string, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("get_id_by_idempotency_key", err, time.Since(start)) }()
+
+	query, args, err := r.db.Builder().
+		Select("id").
+		From("permission_update_work").
+		Where(sq.Eq{"service": service, "idempotency_key": idempotencyKey}).
+		ToSql()
+	if err != nil {
+		return "", fmt.Errorf("failed to build idempotency lookup: %w", err)
+	}
+	if err := r.db.QueryRow(ctx, query, args...).Scan(&id); err != nil {
+		if err == pgx.ErrNoRows {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to look up idempotency key: %w", err)
+	}
+	return id, nil
+}
+
+// IsRoleDeleted reports whether roleID references a soft-deleted role.
+func (r *PostgresPermissionWorkRepository) IsRoleDeleted(ctx context.Context, roleID string) (deleted bool, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("is_role_deleted", err, time.Since(start)) }()
+
+	if err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM roles WHERE id = $1 AND deleted_at IS NOT NULL
+		)
+	`, roleID).Scan(&deleted); err != nil {
+		return false, fmt.Errorf("failed to check role deletion: %w", err)
+	}
+	return deleted, nil
 }
 
 // GetByID returns a single operation record by ID for status inspection. The
@@ -167,6 +224,7 @@ func (r *PostgresPermissionWorkRepository) GetByID(ctx context.Context, id strin
 			"created_at",
 			"COALESCE(processed_at, processing_started_at, created_at)",
 			"last_error_message",
+			"last_error_code",
 		).
 		From("permission_update_work").
 		Where(sq.Eq{"id": id}).
@@ -182,9 +240,10 @@ func (r *PostgresPermissionWorkRepository) GetByID(ctx context.Context, id strin
 		createdAt time.Time
 		updatedAt time.Time
 		lastErr   *string
+		lastCode  *string
 	)
 	row := r.db.QueryRow(ctx, query, args...)
-	if err := row.Scan(&id, &service, &status, &payload, &createdAt, &updatedAt, &lastErr); err != nil {
+	if err := row.Scan(&id, &service, &status, &payload, &createdAt, &updatedAt, &lastErr, &lastCode); err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, nil
 		}
@@ -192,13 +251,14 @@ func (r *PostgresPermissionWorkRepository) GetByID(ctx context.Context, id strin
 	}
 
 	rec = &permissions.OperationRecord{
-		ID:        id,
-		Service:   service,
-		Status:    permissions.WorkStatus(status),
-		Tenant:    decodeEnvelopeTenant(payload),
-		CreatedAt: createdAt,
-		UpdatedAt: updatedAt,
-		LastError: lastErr,
+		ID:            id,
+		Service:       service,
+		Status:        permissions.WorkStatus(status),
+		Tenant:        decodeEnvelopeTenant(payload),
+		CreatedAt:     createdAt,
+		UpdatedAt:     updatedAt,
+		LastError:     lastErr,
+		LastErrorCode: lastCode,
 	}
 	return rec, nil
 }
@@ -323,10 +383,11 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Decode the envelope tenant scope from the stored payload so tuple rows and
-	// role-link syncs stay scoped per tenant ("" when global).
+	// role-link syncs stay scoped per tenant ("" when global). A failed read must
+	// abort: silently continuing would stamp every tuple with the global tenant.
 	var payload []byte
 	if err := tx.QueryRow(ctx, "SELECT payload FROM permission_update_work WHERE id = $1", id).Scan(&payload); err != nil {
-		payload = nil
+		return fmt.Errorf("failed to read work row payload for tenant scoping: %w", err)
 	}
 	tenant := decodeEnvelopeTenant(payload)
 
@@ -367,11 +428,13 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 	for _, t := range deletes {
 		baseSubject, userSetRelation := permissions.ParseSubject(t.Subject)
 
+		// The OpenFGA tuple and the mirror unique key are tenant-less, so the
+		// delete must not be scoped by the envelope tenant. Otherwise a revoke
+		// under a different tenant label leaves a phantom mirror row.
 		eq := sq.Eq{
 			"subject":  baseSubject,
 			"relation": t.Relation,
 			"object":   t.Object,
-			"tenant":   tenant,
 		}
 		if userSetRelation == nil {
 			eq["user_set_subject_relation"] = nil
@@ -549,7 +612,7 @@ func (r *PostgresPermissionWorkRepository) syncRoleAssignment(ctx context.Contex
 	if t.Relation != "assignee" {
 		return nil
 	}
-	roleID, ok := roleUUID(t.Object)
+	roleID, ok := permissions.ParseRoleUUID(t.Object)
 	if !ok {
 		return nil
 	}
@@ -580,7 +643,7 @@ func (r *PostgresPermissionWorkRepository) syncUserRole(ctx context.Context, tx 
 	if isWrite {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO user_roles (user_id, role_id)
-			VALUES ($1, $2)
+			SELECT $1, id FROM roles WHERE id = $2
 			ON CONFLICT (user_id, role_id) DO NOTHING
 		`, userID, roleID)
 		if err != nil {
@@ -604,7 +667,7 @@ func (r *PostgresPermissionWorkRepository) syncGroupRole(ctx context.Context, tx
 	if isWrite {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO group_roles (group_id, role_id)
-			VALUES ($1, $2)
+			SELECT $1, id FROM roles WHERE id = $2
 			ON CONFLICT (group_id, role_id) DO NOTHING
 		`, groupID, roleID)
 		if err != nil {
@@ -639,19 +702,4 @@ func decodeEnvelopeTenant(payload []byte) string {
 		return ""
 	}
 	return env.GetTenant()
-}
-
-// roleUUID parses a role object ID ("role:<uuid>") into its UUID part, returning
-// false when the object is not a UUID-backed tenant role (for example the
-// platform role "role:admin").
-func roleUUID(object string) (string, bool) {
-	const prefix = "role:"
-	if !strings.HasPrefix(object, prefix) {
-		return "", false
-	}
-	id := object[len(prefix):]
-	if _, err := uuid.Parse(id); err != nil {
-		return "", false
-	}
-	return id, true
 }

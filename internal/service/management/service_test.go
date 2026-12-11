@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 	"time"
@@ -94,21 +95,21 @@ func (f *fakeOpenFGA) BatchCheck(context.Context) client.SdkClientBatchCheckRequ
 // mgmtRepo is a minimal in-memory ManagementRepository.
 type mgmtRepo struct {
 	roles      map[string]*permissions.Role
-	softDelete func(ctx context.Context, tenant, id string) ([]string, []string, []permissions.Tuple, bool, error)
+	softDelete func(ctx context.Context, tenant, id string, buildWork func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error)) (string, bool, error)
 }
 
-func (m *mgmtRepo) UpsertRole(_ context.Context, r *permissions.Role) error {
+func (m *mgmtRepo) UpsertRole(_ context.Context, r *permissions.Role) (bool, error) {
 	if m.roles == nil {
 		m.roles = map[string]*permissions.Role{}
 	}
 	existing := m.roles[r.Tenant+":"+r.ID]
 	if existing != nil && existing.Name != r.Name {
-		return errors.New("conflict")
+		return false, errors.New("conflict")
 	}
 	r.CreatedAt = time.Now()
 	r.UpdatedAt = time.Now()
 	m.roles[r.Tenant+":"+r.ID] = r
-	return nil
+	return true, nil
 }
 func (m *mgmtRepo) GetRole(_ context.Context, tenant, id string) (*permissions.Role, error) {
 	return m.roles[tenant+":"+id], nil
@@ -116,11 +117,11 @@ func (m *mgmtRepo) GetRole(_ context.Context, tenant, id string) (*permissions.R
 func (m *mgmtRepo) ListRoles(context.Context, string, int64, int) ([]permissions.Role, int64, error) {
 	return nil, 0, nil
 }
-func (m *mgmtRepo) SoftDeleteRole(ctx context.Context, tenant, id string) ([]string, []string, []permissions.Tuple, bool, error) {
+func (m *mgmtRepo) SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error)) (string, bool, error) {
 	if m.softDelete != nil {
-		return m.softDelete(ctx, tenant, id)
+		return m.softDelete(ctx, tenant, id, buildWork)
 	}
-	return nil, nil, nil, false, nil
+	return "", false, nil
 }
 func (m *mgmtRepo) ListUserRoles(context.Context, string, string, int64, int) ([]permissions.Role, int64, error) {
 	return nil, 0, nil
@@ -142,6 +143,7 @@ func (m *mgmtRepo) ListGroupPermissions(context.Context, string, string, reposit
 type workRepo struct {
 	inserted []permissions.WorkRow
 	err      error
+	byKey    map[string]string
 }
 
 func (w *workRepo) Insert(context.Context, permissions.WorkRow) error { return w.err }
@@ -152,23 +154,30 @@ func (w *workRepo) InsertReturningID(_ context.Context, row permissions.WorkRow)
 	w.inserted = append(w.inserted, row)
 	return "op-1", nil
 }
+func (w *workRepo) GetIDByIdempotencyKey(_ context.Context, _, key string) (string, error) {
+	if w.byKey == nil {
+		return "", nil
+	}
+	return w.byKey[key], nil
+}
 func (w *workRepo) GetByID(context.Context, string) (*permissions.OperationRecord, error) {
 	return nil, nil
 }
+func (w *workRepo) IsRoleDeleted(context.Context, string) (bool, error) { return false, nil }
 func (w *workRepo) ClaimBatch(context.Context, int, time.Duration) ([]permissions.ClaimedRow, error) {
 	return nil, nil
 }
 func (w *workRepo) RecordProcessed(context.Context, string, string, []permissions.Tuple, []permissions.Tuple) error {
 	return nil
 }
-func (w *workRepo) MarkFailed(context.Context, string, string, string) error        { return nil }
-func (w *workRepo) MarkRetry(context.Context, string, string, string, bool) error   { return nil }
-func (w *workRepo) ReclaimStale(context.Context, time.Duration) (int64, error)      { return 0, nil }
+func (w *workRepo) MarkFailed(context.Context, string, string, string) error      { return nil }
+func (w *workRepo) MarkRetry(context.Context, string, string, string, bool) error { return nil }
+func (w *workRepo) ReclaimStale(context.Context, time.Duration) (int64, error)    { return 0, nil }
 
 type noopRecorder struct{}
 
-func (noopRecorder) IncOperation(string, error)              {}
-func (noopRecorder) ObserveOperation(string, time.Duration)  {}
+func (noopRecorder) IncOperation(string, error)                     {}
+func (noopRecorder) ObserveOperation(string, time.Duration)         {}
 func (noopRecorder) ObservePayloadInspection(string, time.Duration) {}
 
 // ── Helpers ───────────────────────────────────────────────────────────────
@@ -266,7 +275,7 @@ func TestIsValidGroupID(t *testing.T) {
 func TestInspectGrantPayload(t *testing.T) {
 	t.Run("rejects empty payload", func(t *testing.T) {
 		svc, _ := newTestService(t, map[string]any{"sub": "u1"}, true)
-		err := svc.inspectGrantPayload(context.Background(), &caller{sub: "u1"}, nil)
+		err := svc.inspectGrantPayload(context.Background(), &caller{sub: "u1"}, nil, "user", "test")
 		require.ErrorIs(t, err, errInvalidArgument)
 	})
 
@@ -274,7 +283,7 @@ func TestInspectGrantPayload(t *testing.T) {
 		svc, _ := newTestService(t, map[string]any{"sub": "u1"}, true)
 		err := svc.inspectGrantPayload(context.Background(), &caller{sub: "u1"}, []permissions.PermissionItem{
 			{ResourceType: "tenant", ResourceID: "1", PermissionType: "can_grant"},
-		})
+		}, "user", "test")
 		require.ErrorIs(t, err, errInvalidArgument)
 	})
 
@@ -282,7 +291,7 @@ func TestInspectGrantPayload(t *testing.T) {
 		svc, _ := newTestService(t, map[string]any{"sub": "u1"}, false)
 		err := svc.inspectGrantPayload(context.Background(), &caller{sub: "u1"}, []permissions.PermissionItem{
 			{ResourceType: "tenant", ResourceID: "1", PermissionType: "can_edit"},
-		})
+		}, "user", "test")
 		require.ErrorIs(t, err, errPermissionDenied)
 	})
 
@@ -290,7 +299,7 @@ func TestInspectGrantPayload(t *testing.T) {
 		svc, _ := newTestService(t, map[string]any{"sub": "u1"}, true)
 		err := svc.inspectGrantPayload(context.Background(), &caller{sub: "u1"}, []permissions.PermissionItem{
 			{ResourceType: "tenant", ResourceID: "1", PermissionType: "can_edit"},
-		})
+		}, "user", "test")
 		require.NoError(t, err)
 	})
 }
@@ -315,4 +324,39 @@ func TestEnqueue_NamespacesIdempotencyKeyAndSetsTenant(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(row.Payload, &env))
 	assert.Equal(t, "t1", env.GetTenant())
 	assert.NotEmpty(t, row.Payload)
+}
+
+func TestEnqueue_ReplaysExistingOperationOnDuplicate(t *testing.T) {
+	svc, wr := newTestService(t, map[string]any{"sub": "u1"}, true)
+	wr.err = repository.ErrDuplicate
+	wr.byKey = map[string]string{"t1:my-key": "op-existing"}
+
+	opID, err := svc.enqueue(context.Background(), "t1", []*messagesv1.PermissionOperation{{
+		Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
+		Subject:  "user:u2",
+		Relation: "assignee",
+		Object:   "role:r1",
+	}}, "my-key")
+	require.NoError(t, err)
+	assert.Equal(t, "op-existing", opID)
+}
+
+func TestBuildContextualTuples_GroupLimit(t *testing.T) {
+	groups := make([]string, 100)
+	for i := range groups {
+		groups[i] = fmt.Sprintf("g-%d", i)
+	}
+	tuples, err := buildContextualTuples("u1", groups)
+	require.NoError(t, err)
+	assert.Len(t, tuples, 100)
+
+	// Duplicates do not count towards the cap.
+	withDuplicate := append(append([]string{}, groups...), "g-0")
+	tuples, err = buildContextualTuples("u1", withDuplicate)
+	require.NoError(t, err)
+	assert.Len(t, tuples, 100)
+
+	tooMany := append(append([]string{}, groups...), "g-100")
+	_, err = buildContextualTuples("u1", tooMany)
+	require.Error(t, err)
 }

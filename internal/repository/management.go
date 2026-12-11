@@ -6,6 +6,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,23 +14,28 @@ import (
 	sq "github.com/Masterminds/squirrel"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/canonical/authorization-service/internal/integration/postgres"
 	"github.com/canonical/authorization-service/internal/model/permissions"
 )
+
+// ErrAlreadyExists is returned when a role name is already active in the tenant.
+var ErrAlreadyExists = errors.New("role already exists")
 
 // ManagementRepository provides the read/write surface for the ReBAC management
 // API: tenant-scoped roles, user_roles/group_roles soft links, and direct-only
 // keyset-paginated permission projections over authorization_tuples.
 type ManagementRepository interface {
 	// Role lifecycle
-	UpsertRole(ctx context.Context, role *permissions.Role) error
+	UpsertRole(ctx context.Context, role *permissions.Role) (written bool, err error)
 	GetRole(ctx context.Context, tenant, id string) (*permissions.Role, error)
 	ListRoles(ctx context.Context, tenant string, after int64, pageSize int) ([]permissions.Role, int64, error)
-	// SoftDeleteRole marks the role deleted and returns the user and group
-	// assignments and direct resource permissions to clean up asynchronously.
-	// found is false when no active role exists in the tenant.
-	SoftDeleteRole(ctx context.Context, tenant, id string) (userIDs []string, groupIDs []string, grants []permissions.Tuple, found bool, err error)
+	// SoftDeleteRole marks the role deleted and builds its cleanup work row in
+	// the same transaction. buildWork receives the assignments and grants to
+	// clean up and returns the work row to insert. found is false when no active
+	// role exists in the tenant.
+	SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error)) (opID string, found bool, err error)
 
 	// Role links
 	ListUserRoles(ctx context.Context, tenant, userID string, after int64, pageSize int) ([]permissions.Role, int64, error)
@@ -71,22 +77,26 @@ func NewPostgresManagementRepository(db postgres.DBClientInterface, metrics Metr
 	return &PostgresManagementRepository{db: db, metrics: metrics}
 }
 
-// UpsertRole creates or updates a role by ID within its tenant.
-func (r *PostgresManagementRepository) UpsertRole(ctx context.Context, role *permissions.Role) (err error) {
+// UpsertRole creates or updates a role by ID within its tenant. written is
+// false when the ID belongs to another tenant or a soft-deleted role.
+func (r *PostgresManagementRepository) UpsertRole(ctx context.Context, role *permissions.Role) (written bool, err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("management_upsert_role", err, time.Since(start)) }()
 
-	_, err = r.db.Exec(ctx, `
+	tag, err := r.db.Exec(ctx, `
 		INSERT INTO roles (id, tenant, name, description)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (id) DO UPDATE
 		SET name = EXCLUDED.name, description = EXCLUDED.description, updated_at = now()
-		WHERE roles.deleted_at IS NULL
+		WHERE roles.deleted_at IS NULL AND roles.tenant = EXCLUDED.tenant
 	`, role.ID, role.Tenant, role.Name, role.Description)
 	if err != nil {
-		return fmt.Errorf("failed to upsert role: %w", err)
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == pgUniqueViolation {
+			return false, ErrAlreadyExists
+		}
+		return false, fmt.Errorf("failed to upsert role: %w", err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
 // GetRole returns one active role by ID within a tenant.
@@ -151,15 +161,17 @@ func (r *PostgresManagementRepository) ListRoles(ctx context.Context, tenant str
 	return roles, next, nil
 }
 
-// SoftDeleteRole marks a role deleted in the target tenant and returns the
-// assignments and direct resource grants to clean up asynchronously.
-func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenant, id string) (userIDs []string, groupIDs []string, grants []permissions.Tuple, found bool, err error) {
+// SoftDeleteRole marks a role deleted in the target tenant, reads the
+// assignments and direct resource grants to clean up, and inserts the cleanup
+// work row in the same transaction. buildWork turns that snapshot into the
+// durable work row; an error rolls the soft-delete back.
+func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error)) (opID string, found bool, err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("management_soft_delete_role", err, time.Since(start)) }()
 
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("failed to begin soft-delete transaction: %w", err)
+		return "", false, fmt.Errorf("failed to begin soft-delete transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -171,58 +183,61 @@ func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenan
 		RETURNING seq_id
 	`, id, tenant).Scan(&seqID)
 	if err == pgx.ErrNoRows {
-		return nil, nil, nil, false, nil
+		return "", false, nil
 	}
 	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("failed to soft-delete role: %w", err)
+		return "", false, fmt.Errorf("failed to soft-delete role: %w", err)
 	}
-	found = true
 
 	// Read user assignments.
+	var userIDs []string
 	urRows, err := tx.Query(ctx, `SELECT user_id FROM user_roles WHERE role_id = $1`, id)
 	if err != nil {
-		return nil, nil, nil, true, fmt.Errorf("failed to read user_roles: %w", err)
+		return "", true, fmt.Errorf("failed to read user_roles: %w", err)
 	}
 	for urRows.Next() {
 		var uid string
 		if err := urRows.Scan(&uid); err != nil {
 			urRows.Close()
-			return nil, nil, nil, true, err
+			return "", true, err
 		}
 		userIDs = append(userIDs, uid)
 	}
 	urRows.Close()
 
 	// Read group assignments.
+	var groupIDs []string
 	grRows, err := tx.Query(ctx, `SELECT group_id FROM group_roles WHERE role_id = $1`, id)
 	if err != nil {
-		return nil, nil, nil, true, fmt.Errorf("failed to read group_roles: %w", err)
+		return "", true, fmt.Errorf("failed to read group_roles: %w", err)
 	}
 	for grRows.Next() {
 		var gid string
 		if err := grRows.Scan(&gid); err != nil {
 			grRows.Close()
-			return nil, nil, nil, true, err
+			return "", true, err
 		}
 		groupIDs = append(groupIDs, gid)
 	}
 	grRows.Close()
 
 	// Read direct resource grants for the role (subject role:<id>#assignee).
+	// The tuple mirror is tenant-less, so match the role across all labels.
+	var grants []permissions.Tuple
 	grantRows, err := tx.Query(ctx, `
 		SELECT subject, user_set_subject_relation, relation, object
 		FROM authorization_tuples
-		WHERE tenant = $1 AND subject_type = 'role' AND subject_id = $2
-	`, tenant, id)
+		WHERE subject_type = 'role' AND subject_id = $1
+	`, id)
 	if err != nil {
-		return nil, nil, nil, true, fmt.Errorf("failed to read role grants: %w", err)
+		return "", true, fmt.Errorf("failed to read role grants: %w", err)
 	}
 	for grantRows.Next() {
 		var subject, object, relation string
 		var userset sql.NullString
 		if err := grantRows.Scan(&subject, &userset, &relation, &object); err != nil {
 			grantRows.Close()
-			return nil, nil, nil, true, err
+			return "", true, err
 		}
 		var us *string
 		if userset.Valid {
@@ -237,10 +252,19 @@ func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenan
 	}
 	grantRows.Close()
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, nil, true, fmt.Errorf("failed to commit soft-delete: %w", err)
+	workRow, err := buildWork(userIDs, groupIDs, grants)
+	if err != nil {
+		return "", true, err
 	}
-	return userIDs, groupIDs, grants, true, nil
+	opID, err = insertWorkRow(ctx, tx, workRow)
+	if err != nil {
+		return "", true, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return "", true, fmt.Errorf("failed to commit soft-delete: %w", err)
+	}
+	return opID, true, nil
 }
 
 // ListUserRoles returns active roles assigned to a user via seq_id keyset pagination.

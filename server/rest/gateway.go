@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -51,6 +52,7 @@ type Gateway struct {
 func NewGateway(cfg ServerConfig, reg *prometheus.Registry, logger *slog.Logger) (*Gateway, error) {
 	mux := runtime.NewServeMux(
 		runtime.WithMetadata(requestIDAnnotator),
+		runtime.WithIncomingHeaderMatcher(managementHeaderMatcher),
 		runtime.WithForwardResponseOption(acceptedStatusModifier),
 	)
 	if err := mux.HandlePath(http.MethodGet, "/healthz", func(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -104,18 +106,40 @@ func (g *Gateway) Shutdown(ctx context.Context) error {
 	return g.server.Shutdown(ctx)
 }
 
+// managementHeaderMatcher maps the REST credentials and idempotency header into
+// the gRPC metadata keys the management handlers read. It deliberately does
+// not forward Grpc-Metadata-* request headers, so a client cannot smuggle a
+// second authorization value alongside the real Authorization header.
+func managementHeaderMatcher(key string) (string, bool) {
+	canonical := http.CanonicalHeaderKey(key)
+	switch canonical {
+	case "Authorization":
+		return "authorization", true
+	case "Idempotency-Key":
+		return "idempotency-key", true
+	}
+	if strings.HasPrefix(canonical, "Grpc-Metadata-") {
+		return "", false
+	}
+	return runtime.DefaultHeaderMatcher(key)
+}
+
 // acceptedStatusModifier translates the gRPC `x-http-status: 202` header set by
 // asynchronous management mutations into an HTTP 202 Accepted response and
 // surfaces the operation Location header set alongside it.
 func acceptedStatusModifier(ctx context.Context, w http.ResponseWriter, _ proto.Message) error {
-	md, ok := metadata.FromIncomingContext(ctx)
+	md, ok := runtime.ServerMetadataFromContext(ctx)
 	if !ok {
 		return nil
 	}
-	if loc := md.Get("location"); len(loc) > 0 {
+	// The default outgoing header matcher would otherwise expose these as
+	// Grpc-Metadata-* response headers.
+	w.Header().Del("Grpc-Metadata-Location")
+	w.Header().Del("Grpc-Metadata-X-Http-Status")
+	if loc := md.HeaderMD.Get("location"); len(loc) > 0 {
 		w.Header().Set("Location", loc[0])
 	}
-	if st := md.Get("x-http-status"); len(st) > 0 && st[0] == "202" {
+	if st := md.HeaderMD.Get("x-http-status"); len(st) > 0 && st[0] == "202" {
 		w.WriteHeader(http.StatusAccepted)
 	}
 	return nil

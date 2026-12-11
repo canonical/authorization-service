@@ -9,15 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-
-	"github.com/coreos/go-oidc/v3/oidc"
-	openfgav1 "github.com/openfga/api/proto/openfga/v1"
-	"github.com/openfga/go-sdk/client"
-	"github.com/openfga/go-sdk/credentials"
-	"github.com/prometheus/client_golang/prometheus"
-	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc"
-	"google.golang.org/protobuf/encoding/protojson"
+	"time"
 
 	"github.com/canonical/authorization-service/authz/model"
 	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
@@ -34,6 +26,14 @@ import (
 	"github.com/canonical/authorization-service/internal/service/management"
 	"github.com/canonical/authorization-service/internal/service/permissions"
 	"github.com/canonical/authorization-service/internal/service/rules"
+	"github.com/coreos/go-oidc/v3/oidc"
+	openfgav1 "github.com/openfga/api/proto/openfga/v1"
+	"github.com/openfga/go-sdk/client"
+	"github.com/openfga/go-sdk/credentials"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 type ClosableClientConnInterface interface {
@@ -52,6 +52,7 @@ type Services struct {
 type Integrations struct {
 	jwkSetUrl       string
 	openFGAModelID  string
+	openFGATimeout  time.Duration
 	OpenFGA         openfga.OpenFGAClientInterface
 	Valkey          valkey.CacheClientInterface
 	STS             stsv1.SecurityTokenServiceClient
@@ -102,9 +103,13 @@ func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Trace
 				return nil, fmt.Errorf("failed to set OpenFGA store ID: %w", err)
 			}
 		}
+		if cfg.OpenFGA.Timeout > 0 && openfgaClient.GetConfig().HTTPClient != nil {
+			openfgaClient.GetConfig().HTTPClient.Timeout = cfg.OpenFGA.Timeout
+		}
 
 		integrations.OpenFGA = openfgaClient
 		integrations.openFGAModelID = cfg.OpenFGA.AuthorizationModelID
+		integrations.openFGATimeout = cfg.OpenFGA.Timeout
 	}
 
 	// Initialize Valkey
@@ -199,7 +204,7 @@ func BuildServiceRegistry(cfg *ListenerConfig) (*listen.ServiceRegistry, error) 
 	}
 
 	if useFS {
-		return listen.NewServiceRegistryFromFS(model.ModelFS, "services", "dummy", "core")
+		return listen.NewServiceRegistryFromFS(model.ModelFS, "services", "dummy", "core", "authorization-service")
 	}
 
 	return listen.NewServiceRegistry(cfg.FederatedServices)
@@ -299,12 +304,12 @@ func (i *Integrations) InitKafkaConsumer(cfg *Config, logger *slog.Logger) error
 	return nil
 }
 
-
 // InitializeServices builds the business-logic services. reg registers the
 // recorders backing each service's Metrics seam; pass a fresh
 // internal/metrics.NewRegistry() per process.
-func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *slog.Logger, reg *prometheus.Registry) *Services {
-	ruleRepo := ruleRepository.NewPostgresRuleRepository(i.Postgres, metrics.NewRepositoryRecorder(reg))
+func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *slog.Logger, reg *prometheus.Registry) (*Services, error) {
+	repoMetrics := metrics.NewRepositoryRecorder(reg)
+	ruleRepo := ruleRepository.NewPostgresRuleRepository(i.Postgres, repoMetrics)
 	matcher := rules.NewRuleMatcher()
 	resolver := rules.NewTupleResolver()
 	resourceMapper := rules.NewResourceMapper(ruleRepo, matcher, resolver)
@@ -320,29 +325,39 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 
 	// ReBAC management service is only constructed when OpenFGA, Postgres, and a
 	// configured authorization model are all present (serve component).
-	if i.OpenFGA != nil && i.Postgres != nil && i.openFGAModelID != "" {
-		insp, inspErr := permissions_model.NewModelInspectorFromReader(context.Background(), &openfgaModelReader{client: i.OpenFGA}, i.openFGAModelID)
-		if inspErr != nil {
-			serviceLogger.Error("Failed to build authorization model inspector; ReBAC management service disabled", "error", inspErr)
-		} else {
-			mgmtRepo := ruleRepository.NewPostgresManagementRepository(i.Postgres, metrics.NewRepositoryRecorder(reg))
-			workRepo := ruleRepository.NewPostgresPermissionWorkRepository(i.Postgres, metrics.NewRepositoryRecorder(reg))
-			mgmtSvc := management.NewService(
-				management.NewOIDCVerifierAdapter(func(ctx context.Context, token string) (management.TokenClaimsCarrier, error) {
-					return verifier.Verify(ctx, token)
-				}),
-				i.OpenFGA,
-				mgmtRepo,
-				workRepo,
-				insp,
-				metrics.NewManagementRecorder(reg),
-				serviceLogger,
-			)
-			services.RebacManagement = management.NewGRPCServer(mgmtSvc)
-		}
+	if i.OpenFGA == nil || i.Postgres == nil || i.openFGAModelID == "" {
+		serviceLogger.Info("ReBAC management service disabled: OpenFGA, Postgres or authorization model ID not configured")
+		return services, nil
 	}
 
-	return services
+	ctx := context.Background()
+	cancel := func() {}
+	if i.openFGATimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, i.openFGATimeout)
+	}
+	defer cancel()
+
+	insp, err := permissions_model.NewModelInspectorFromReader(ctx, &openfgaModelReader{client: i.OpenFGA}, i.openFGAModelID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build authorization model inspector: %w", err)
+	}
+
+	mgmtRepo := ruleRepository.NewPostgresManagementRepository(i.Postgres, repoMetrics)
+	workRepo := ruleRepository.NewPostgresPermissionWorkRepository(i.Postgres, repoMetrics)
+	mgmtSvc := management.NewService(
+		management.NewOIDCVerifierAdapter(func(ctx context.Context, token string) (management.TokenClaimsCarrier, error) {
+			return verifier.Verify(ctx, token)
+		}),
+		i.OpenFGA,
+		mgmtRepo,
+		workRepo,
+		insp,
+		metrics.NewManagementRecorder(reg),
+		serviceLogger,
+	)
+	services.RebacManagement = management.NewGRPCServer(mgmtSvc)
+
+	return services, nil
 }
 
 func (i *Integrations) CleanupIntegrations(logger *slog.Logger) {

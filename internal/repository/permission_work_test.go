@@ -199,13 +199,13 @@ func TestPermissionWork_RecordProcessed_Success(t *testing.T) {
 				WithArgs(pgxmock.AnyArg(), "payments", "role:admin", new("assignee"), "reader", "doc:d3", "300").
 				WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
-			// Direct subject delete (4 args; IS NULL userset adds none, tenant adds "300")
+			// Direct subject delete (tenant is no longer part of the predicate).
 			pool.ExpectExec("DELETE FROM authorization_tuples").
-				WithArgs("doc:d2", "editor", "user:u2", "300").
+				WithArgs("doc:d2", "editor", "user:u2").
 				WillReturnResult(pgxmock.NewResult("DELETE", 1))
-			// Userset subject delete (5 args)
+			// Userset subject delete.
 			pool.ExpectExec("DELETE FROM authorization_tuples").
-				WithArgs("doc:d4", "editor", "role:member", "300", "assignee").
+				WithArgs("doc:d4", "editor", "role:member", "assignee").
 				WillReturnResult(pgxmock.NewResult("DELETE", 1))
 
 			pool.ExpectExec("UPDATE permission_update_work").
@@ -305,4 +305,25 @@ func TestPermissionWork_ReclaimStale(t *testing.T) {
 		t.Fatalf("expected 3 reclaimed rows, got %d", n)
 	}
 	assertObserveQuery(t, metrics, "reclaim_stale", false)
+}
+
+func TestPermissionWork_RecordProcessed_PayloadReadFailure(t *testing.T) {
+	mockDB, pool := setupWorkMocks(t)
+
+	mockDB.EXPECT().
+		Begin(gomock.Any()).
+		DoAndReturn(func(ctx context.Context) (interface{}, error) {
+			pool.ExpectBegin()
+			pool.ExpectQuery("SELECT payload FROM permission_update_work").
+				WithArgs("row-1").
+				WillReturnError(errors.New("db down"))
+			pool.ExpectRollback()
+			return pool.Begin(ctx)
+		})
+
+	repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+	err := repo.RecordProcessed(context.Background(), "row-1", "payments", nil, nil)
+	if err == nil {
+		t.Fatal("expected payload read failure to abort bookkeeping")
+	}
 }

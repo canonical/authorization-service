@@ -7,11 +7,19 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	sq "github.com/Masterminds/squirrel"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/openfga/go-sdk/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace/noop"
+
+	"github.com/canonical/authorization-service/internal/metrics"
 )
 
 func TestBuildServiceRegistry_Strategies(t *testing.T) {
@@ -25,6 +33,7 @@ func TestBuildServiceRegistry_Strategies(t *testing.T) {
 		assert.Contains(t, reg.Slugs(), "tenant-service")
 		assert.NotContains(t, reg.Slugs(), "dummy")
 		assert.NotContains(t, reg.Slugs(), "core")
+		assert.NotContains(t, reg.Slugs(), "authorization-service")
 		assert.NotContains(t, reg.Slugs(), "custom-ignored")
 	})
 
@@ -48,6 +57,7 @@ func TestBuildServiceRegistry_Strategies(t *testing.T) {
 		assert.Contains(t, reg.Slugs(), "tenant-service")
 		assert.NotContains(t, reg.Slugs(), "dummy")
 		assert.NotContains(t, reg.Slugs(), "core")
+		assert.NotContains(t, reg.Slugs(), "authorization-service")
 	})
 
 	t.Run("strategy auto with non-empty slice uses config slice", func(t *testing.T) {
@@ -125,4 +135,47 @@ func TestInitializeIntegrations_ComponentScoped(t *testing.T) {
 	assert.Nil(t, integrations.Valkey)
 	assert.Nil(t, integrations.STS)
 	assert.Equal(t, "http://localhost:8080/.well-known/jwks.json", integrations.jwkSetUrl)
+}
+
+// stubDB satisfies postgres.DBClientInterface for wiring tests. The management
+// branch only constructs repositories; it does not issue queries.
+type stubDB struct{}
+
+func (stubDB) Query(context.Context, string, ...interface{}) (pgx.Rows, error) { return nil, nil }
+func (stubDB) QueryRow(context.Context, string, ...interface{}) pgx.Row        { return nil }
+func (stubDB) Exec(context.Context, string, ...interface{}) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
+func (stubDB) Begin(context.Context) (pgx.Tx, error) { return nil, nil }
+func (stubDB) Builder() sq.StatementBuilderType {
+	return sq.StatementBuilder.PlaceholderFormat(sq.Dollar)
+}
+func (stubDB) Ping(context.Context) error { return nil }
+func (stubDB) Close()                     {}
+
+func TestInitializeServices_ManagementBranchSharesRepositoryRecorder(t *testing.T) {
+	const modelID = "01J00000000000000000000001"
+	const modelJSON = `{"authorization_model":{"id":"01J00000000000000000000001","schema_version":"1.1","type_definitions":[{"type":"user"},{"type":"tenant","relations":{"can_edit":{"this":{}}},"metadata":{"relations":{"can_edit":{"directly_related_user_types":[{"type":"user"}]}}}}]}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(modelJSON))
+	}))
+	defer srv.Close()
+
+	sdk, err := client.NewSdkClient(&client.ClientConfiguration{ApiUrl: srv.URL})
+	require.NoError(t, err)
+	require.NoError(t, sdk.SetStoreId("01J00000000000000000000000"))
+
+	integrations := &Integrations{
+		OpenFGA:        sdk,
+		Postgres:       stubDB{},
+		openFGAModelID: modelID,
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracer := noop.NewTracerProvider().Tracer("test")
+
+	services, err := integrations.InitializeServices(tracer, logger, metrics.NewRegistry())
+	require.NoError(t, err)
+	require.NotNil(t, services)
+	assert.NotNil(t, services.RebacManagement)
 }

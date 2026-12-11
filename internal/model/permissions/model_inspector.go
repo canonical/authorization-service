@@ -6,6 +6,7 @@ package permissions
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
@@ -29,9 +30,12 @@ type ModelInspector struct {
 }
 
 type relationInfo struct {
-	// assignable is true when the relation declares a direct [user] or
-	// [role#assignee] type restriction (i.e., it is a stored, assignable
-	// relation rather than a computed-only alias).
+	// userAssignable is true when the relation accepts a direct [user] subject.
+	userAssignable bool
+	// roleAssignable is true when the relation accepts a [role#assignee] subject.
+	roleAssignable bool
+	// assignable is true when either subject kind can be stored directly. It is
+	// used for concentric expansion, where the subject kind is irrelevant.
 	assignable bool
 	// implied lists the concrete stored relations a computed relation expands
 	// to through same-object concentric unions and computedUserset chains
@@ -41,7 +45,8 @@ type relationInfo struct {
 }
 
 type typeInfo struct {
-	relations map[string]*relationInfo
+	relations   map[string]*relationInfo
+	hasCanGrant bool
 }
 
 // NewModelInspector builds a ModelInspector from a compiled authorization model.
@@ -70,15 +75,17 @@ func NewModelInspector(model *openfgav1.AuthorizationModel) (*ModelInspector, er
 					t := drut.GetType()
 					usersetRel := drut.GetRelation()
 					if t == "user" && usersetRel == "" {
-						ri.assignable = true
+						ri.userAssignable = true
 					}
 					if t == "role" && usersetRel == "assignee" {
-						ri.assignable = true
+						ri.roleAssignable = true
 					}
 				}
 			}
+			ri.assignable = ri.userAssignable || ri.roleAssignable
 			ti.relations[relName] = ri
 		}
+		_, ti.hasCanGrant = ti.relations["can_grant"]
 	}
 
 	// Resolve implied concentric relations per type.
@@ -106,12 +113,16 @@ func NewModelInspectorFromReader(ctx context.Context, reader AuthorizationModelR
 }
 
 // AssignableCatalog returns the assignable resource types and permission types
-// defined in the model, excluding computed-only relations such as can_grant.
-// When resourceType is non-empty it filters to that type.
+// defined in the model, excluding computed-only relations such as can_grant
+// and types that do not define can_grant (which cannot be granted through the
+// management API). When resourceType is non-empty it filters to that type.
 func (m *ModelInspector) AssignableCatalog(resourceType string) map[string][]string {
 	out := make(map[string][]string)
 	for typeName, ti := range m.types {
 		if resourceType != "" && typeName != resourceType {
+			continue
+		}
+		if !ti.hasCanGrant {
 			continue
 		}
 		var perms []string
@@ -147,21 +158,35 @@ func (m *ModelInspector) ExpandPermissionType(resourceType, permissionType strin
 	if len(ri.implied) == 0 {
 		return []string{permissionType}, nil
 	}
-	out := append([]string(nil), ri.implied...)
+	out := slices.Clone(ri.implied)
 	sort.Strings(out)
 	return out, nil
 }
 
-// IsAssignable reports whether (resourceType, permissionType) is a directly
-// assignable relation (not a computed-only alias). Unknown types/relations
-// return false.
-func (m *ModelInspector) IsAssignable(resourceType, permissionType string) bool {
+// IsAssignable reports whether (resourceType, permissionType) can be granted
+// to the given subject kind ("user" or "role"). With no subject kind it reports
+// whether either kind is directly assignable. Unknown types/relations and
+// types without a can_grant relation return false.
+func (m *ModelInspector) IsAssignable(resourceType, permissionType string, subjectKind ...string) bool {
 	ti, ok := m.types[resourceType]
-	if !ok {
+	if !ok || !ti.hasCanGrant {
 		return false
 	}
 	ri, ok := ti.relations[permissionType]
-	return ok && ri.assignable
+	if !ok {
+		return false
+	}
+	if len(subjectKind) == 0 {
+		return ri.assignable
+	}
+	switch subjectKind[0] {
+	case "user":
+		return ri.userAssignable
+	case "role":
+		return ri.roleAssignable
+	default:
+		return false
+	}
 }
 
 // resolveImplied walks same-object union and computedUserset chains from

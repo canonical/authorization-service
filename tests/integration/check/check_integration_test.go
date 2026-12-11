@@ -33,7 +33,6 @@ import (
 	"github.com/canonical/authorization-service/tests/integration/suite"
 )
 
-
 type recordedCheckMetric struct {
 	result   string
 	reason   string
@@ -61,6 +60,7 @@ func (m *recordingAuthzMetrics) reset() []recordedCheckMetric {
 	m.checks = nil
 	return out
 }
+
 // newTestIDToken creates an *oidc.IDToken with the given claims JSON set via reflection.
 func newTestIDToken(t *testing.T, claimsJSON []byte) *oidc.IDToken {
 	t.Helper()
@@ -265,12 +265,13 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 		AnyTimes()
 
 	// Instantiate ExternalAuthzService and register it.
+	metrics := &recordingAuthzMetrics{}
 	extSvcMultitenant := authz.NewExternalAuthzService(
 		mockVerifier,
 		mockSTS,
 		mockResourceMapper,
 		fgaClient,
-		nil,
+		metrics,
 		suite.TestLogger,
 		noop.NewTracerProvider().Tracer("test"),
 	)

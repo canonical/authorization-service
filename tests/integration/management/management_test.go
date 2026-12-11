@@ -28,7 +28,9 @@ import (
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/internal/model/permissions"
 	"github.com/canonical/authorization-service/internal/repository"
+	"github.com/canonical/authorization-service/internal/service/listen"
 	mgmt "github.com/canonical/authorization-service/internal/service/management"
+	"github.com/canonical/authorization-service/internal/service/worker"
 	"github.com/canonical/authorization-service/internal/testutil"
 	"github.com/canonical/authorization-service/tests/integration/suite"
 )
@@ -183,9 +185,10 @@ func TestManagement_EndToEnd(t *testing.T) {
 	workRepo := repository.NewPostgresPermissionWorkRepository(pgClient, nil)
 
 	verifier := &stubVerifier{tokens: map[string]map[string]any{
-		"tok-group-admin": {"sub": "u-alice", "tenant_id": "acme", "groups": []any{"g-admins"}},
-		"tok-plain":       {"sub": "u-bob", "tenant_id": "acme"},
-		"tok-no-tenant":   {"sub": "u-carol"},
+		"tok-group-admin":  {"sub": "u-alice", "tenant_id": "acme", "groups": []any{"g-admins"}},
+		"tok-plain":        {"sub": "u-bob", "tenant_id": "acme"},
+		"tok-no-tenant":    {"sub": "u-carol"},
+		"tok-other-tenant": {"sub": "u-dave", "tenant_id": "other"},
 	}}
 
 	svc := mgmt.NewService(
@@ -199,6 +202,26 @@ func TestManagement_EndToEnd(t *testing.T) {
 		nil,
 		suite.TestLogger,
 	)
+
+	processor := worker.NewProcessor(
+		workRepo,
+		worker.NewOpenFGAApplier(fga, modelID),
+		listen.NewDecoder(),
+		5,
+		nil,
+		suite.TestLogger,
+	)
+	claimOne := func() permissions.ClaimedRow {
+		t.Helper()
+		rows, err := workRepo.ClaimBatch(ctx, 10, 0)
+		if err != nil {
+			t.Fatalf("claim work: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("expected one work row, got %d", len(rows))
+		}
+		return rows[0]
+	}
 	grpcSvc := mgmt.NewGRPCServer(svc)
 
 	// Serve gRPC on an in-process listener.
@@ -258,6 +281,14 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("unexpected upserted role: %+v", upResp.GetRole())
 	}
 
+	// Duplicate active role name in the same tenant → AlreadyExists.
+	if _, err := cli.UpsertRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.UpsertRoleRequest{
+		RoleId: "00000000-0000-7000-8000-0000000000a3",
+		Name:   "editors",
+	}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("expected AlreadyExists for duplicate role name, got %v", err)
+	}
+
 	// Non-admin (plain member, no can_edit on tenant:acme) is denied role writes.
 	if _, err := cli.UpsertRole(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.UpsertRoleRequest{
 		RoleId: "00000000-0000-7000-8000-0000000000a2",
@@ -289,12 +320,63 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("GetOperation returned wrong id: %v", opResp.GetOperationId())
 	}
 
+	if _, err := cli.GetOperation(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.GetOperationRequest{
+		OperationId: "not-a-uuid",
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for malformed operation id, got %v", err)
+	}
+
+	// Run the worker and verify the assignment is applied to OpenFGA and mirrored.
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process assignment: %v", err)
+	}
+	opResp, err = cli.GetOperation(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.GetOperationRequest{
+		OperationId: assignResp.GetOperationId(),
+	})
+	if err != nil {
+		t.Fatalf("GetOperation after worker: %v", err)
+	}
+	if opResp.GetStatus() != "completed" {
+		t.Fatalf("expected completed operation, got %q", opResp.GetStatus())
+	}
+	rolesResp, err := cli.ListUserRoles(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListUserRolesRequest{
+		UserId: "u-bob",
+	})
+	if err != nil {
+		t.Fatalf("ListUserRoles after worker: %v", err)
+	}
+	if len(rolesResp.GetRoles()) != 1 || rolesResp.GetRoles()[0].GetRoleId() != roleID {
+		t.Fatalf("expected assigned role in mirror, got %+v", rolesResp.GetRoles())
+	}
+
+	// A caller whose token tenant differs cannot read the operation even when it
+	// names the operation's tenant explicitly.
+	if _, err := cli.GetOperation(metadata.NewOutgoingContext(ctx, bearer("tok-other-tenant")), &messagesv1.GetOperationRequest{
+		Tenant:      new("acme"),
+		OperationId: assignResp.GetOperationId(),
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for explicit cross-tenant read, got %v", err)
+	}
+	if _, err := cli.GetOperation(metadata.NewOutgoingContext(ctx, bearer("tok-other-tenant")), &messagesv1.GetOperationRequest{
+		OperationId: assignResp.GetOperationId(),
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for token-tenant read, got %v", err)
+	}
+
 	// Operation from tenant acme is hidden from a different tenant scope.
 	if _, err := cli.GetOperation(metadata.NewOutgoingContext(ctx, bearer("tok-no-tenant")), &messagesv1.GetOperationRequest{
 		Tenant:      new("other-tenant"),
 		OperationId: assignResp.GetOperationId(),
 	}); status.Code(err) != codes.NotFound {
 		t.Fatalf("expected NotFound for cross-tenant operation, got %v", err)
+	}
+
+	// A no-tenant caller cannot read an acme operation either.
+	if _, err := cli.GetOperation(metadata.NewOutgoingContext(ctx, bearer("tok-no-tenant")), &messagesv1.GetOperationRequest{
+		Tenant:      new("acme"),
+		OperationId: assignResp.GetOperationId(),
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for no-tenant caller reading acme, got %v", err)
 	}
 
 	// ── Group role read gate: member allowed, non-member denied ───────────
@@ -354,6 +436,62 @@ func TestManagement_EndToEnd(t *testing.T) {
 	// Role now soft-deleted: GetRole returns NotFound.
 	if _, err := cli.GetRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.GetRoleRequest{RoleId: roleID}); status.Code(err) != codes.NotFound {
 		t.Fatalf("expected NotFound after soft-delete, got %v", err)
+	}
+
+	// The cleanup row removes the assignment from OpenFGA and the mirror.
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process role cleanup: %v", err)
+	}
+	delOp, err := cli.GetOperation(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.GetOperationRequest{
+		OperationId: delResp.GetOperationId(),
+	})
+	if err != nil {
+		t.Fatalf("GetOperation for cleanup: %v", err)
+	}
+	if delOp.GetStatus() != "completed" {
+		t.Fatalf("expected completed cleanup, got %q", delOp.GetStatus())
+	}
+	checkResp, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
+		User:     "user:u-bob",
+		Relation: "assignee",
+		Object:   "role:" + roleID,
+	}).Execute()
+	if err != nil {
+		t.Fatalf("check assignment after cleanup: %v", err)
+	}
+	if checkResp.GetAllowed() {
+		t.Fatal("expected role assignment tuple to be deleted from OpenFGA")
+	}
+	rolesResp, err = cli.ListUserRoles(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListUserRolesRequest{
+		UserId: "u-bob",
+	})
+	if err != nil {
+		t.Fatalf("ListUserRoles after cleanup: %v", err)
+	}
+	if len(rolesResp.GetRoles()) != 0 {
+		t.Fatalf("expected role links to be removed, got %+v", rolesResp.GetRoles())
+	}
+
+	// Deleted roles cannot be used for new assignments or removals.
+	if _, err := cli.RemoveUserRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.RemoveRoleAssignmentRequest{
+		UserId: "u-bob",
+		RoleId: roleID,
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied for deleted role, got %v", err)
+	}
+	if _, err := cli.AssignUserRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.AssignUserRoleRequest{
+		UserId: "u-bob",
+		RoleId: "not-a-uuid",
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for malformed role id, got %v", err)
+	}
+	if _, err := cli.GrantUserPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.GrantUserPermissionsRequest{
+		UserId: "*",
+		Items: []*messagesv1.PermissionItem{
+			{ResourceType: "generic-asset", ResourceId: "doc-1", PermissionType: "viewer"},
+		},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for wildcard user id, got %v", err)
 	}
 }
 

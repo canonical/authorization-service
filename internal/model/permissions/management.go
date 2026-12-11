@@ -4,7 +4,10 @@
 package permissions
 
 import (
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // Role is a tenant-scoped named grouping managed by the ReBAC management API.
@@ -43,28 +46,29 @@ type GroupRole struct {
 // authorization_tuples for keyset-paginated listing. It carries the decomposed
 // subject and object parts plus the cursor sequence.
 type DirectGrant struct {
-	SeqID             int64
-	Tenant            string
-	SubjectType       string
-	SubjectID         string
-	UsersetRelation   *string
-	Relation          string
-	ObjectType        string
-	ObjectID          string
-	Object            string
-	CreatedAt         time.Time
+	SeqID           int64
+	Tenant          string
+	SubjectType     string
+	SubjectID       string
+	UsersetRelation *string
+	Relation        string
+	ObjectType      string
+	ObjectID        string
+	Object          string
+	CreatedAt       time.Time
 }
 
 // OperationRecord is the status view of a queued management mutation returned
 // by GET /api/v1/operations/{operation_id}.
 type OperationRecord struct {
-	ID         string
-	Service    string
-	Status     WorkStatus
-	Tenant     string
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
-	LastError  *string
+	ID            string
+	Service       string
+	Status        WorkStatus
+	Tenant        string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	LastError     *string
+	LastErrorCode *string
 }
 
 // PermissionItem is a natural-key permission operation on a resource supplied
@@ -73,6 +77,13 @@ type PermissionItem struct {
 	ResourceType   string
 	ResourceID     string
 	PermissionType string
+}
+
+// ValidateUserID reports whether id is a syntactically valid STS subject
+// identifier (non-empty, not "*", <= 250 bytes, and free of "#", ":",
+// whitespace, and control characters).
+func ValidateUserID(id string) bool {
+	return ValidateGroupID(id)
 }
 
 // ValidateGroupID reports whether id is a syntactically valid OpenFGA group
@@ -92,4 +103,18 @@ func ValidateGroupID(id string) bool {
 		}
 	}
 	return true
+}
+
+// ParseRoleUUID extracts the canonical UUID from a "role:<uuid>" object.
+// It returns false for platform roles such as "role:admin".
+func ParseRoleUUID(object string) (string, bool) {
+	const prefix = "role:"
+	if !strings.HasPrefix(object, prefix) {
+		return "", false
+	}
+	id, err := uuid.Parse(object[len(prefix):])
+	if err != nil {
+		return "", false
+	}
+	return id.String(), true
 }

@@ -42,10 +42,17 @@ func (f *fakeRepo) InsertReturningID(context.Context, permissions.WorkRow) (stri
 	return "", nil
 }
 
+func (f *fakeRepo) GetIDByIdempotencyKey(context.Context, string, string) (string, error) {
+	return "", nil
+}
+
 func (f *fakeRepo) GetByID(context.Context, string) (*permissions.OperationRecord, error) {
 	return nil, nil
 }
 
+func (f *fakeRepo) IsRoleDeleted(context.Context, string) (bool, error) {
+	return false, nil
+}
 func (f *fakeRepo) ClaimBatch(context.Context, int, time.Duration) ([]permissions.ClaimedRow, error) {
 	return nil, nil
 }

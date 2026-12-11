@@ -69,8 +69,11 @@ func serve(cmd *cobra.Command, args []string) error {
 
 	// Metrics registry and services
 	reg := metrics.NewRegistry()
-	services := integrations.InitializeServices(tracer, logger, reg)
-
+	services, err := integrations.InitializeServices(tracer, logger, reg)
+	if err != nil {
+		logger.Error("Failed to initialize services", "error", err)
+		return fmt.Errorf("service initialization failed: %w", err)
+	}
 	// Start gRPC server with functional options
 	grpcOpts := []grpc.ServerOption{
 		grpc.WithPermissionsService(services.Permissions),

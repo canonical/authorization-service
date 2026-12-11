@@ -4,13 +4,16 @@
 package rest
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/metrics"
@@ -129,4 +132,48 @@ func TestLoggingMiddleware_DefaultsStatusOKWhenNotWritten(t *testing.T) {
 
 	entry := decodeLogLine(t, buf.Bytes())
 	assert.Equal(t, float64(http.StatusOK), entry["status"])
+}
+
+func TestManagementHeaderMatcher(t *testing.T) {
+	cases := []struct {
+		header string
+		key    string
+		ok     bool
+	}{
+		{header: "Authorization", key: "authorization", ok: true},
+		{header: "Idempotency-Key", key: "idempotency-key", ok: true},
+		{header: "Grpc-Metadata-Authorization", key: "", ok: false},
+		{header: "Grpc-Metadata-Idempotency-Key", key: "", ok: false},
+		{header: "X-Request-Id", key: "", ok: false},
+		{header: "Accept", key: "grpcgateway-Accept", ok: true},
+	}
+	for _, tc := range cases {
+		key, ok := managementHeaderMatcher(tc.header)
+		assert.Equal(t, tc.ok, ok, tc.header)
+		assert.Equal(t, tc.key, key, tc.header)
+	}
+}
+
+func TestAcceptedStatusModifier_UsesServerMetadata(t *testing.T) {
+	md := runtime.ServerMetadata{HeaderMD: metadata.Pairs(
+		"location", "/api/v1/operations/op-1",
+		"x-http-status", "202",
+	)}
+	ctx := runtime.NewServerMetadataContext(context.Background(), md)
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Grpc-Metadata-Location", "leaked")
+	rec.Header().Set("Grpc-Metadata-X-Http-Status", "leaked")
+
+	require.NoError(t, acceptedStatusModifier(ctx, rec, nil))
+	assert.Equal(t, http.StatusAccepted, rec.Code)
+	assert.Equal(t, "/api/v1/operations/op-1", rec.Header().Get("Location"))
+	assert.Empty(t, rec.Header().Get("Grpc-Metadata-Location"))
+	assert.Empty(t, rec.Header().Get("Grpc-Metadata-X-Http-Status"))
+}
+
+func TestAcceptedStatusModifier_NoServerMetadata(t *testing.T) {
+	rec := httptest.NewRecorder()
+	require.NoError(t, acceptedStatusModifier(context.Background(), rec, nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Empty(t, rec.Header().Get("Location"))
 }

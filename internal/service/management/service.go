@@ -98,6 +98,9 @@ func NewService(
 	metrics Recorder,
 	logger *slog.Logger,
 ) *Service {
+	if metrics == nil {
+		metrics = discardRecorder{}
+	}
 	return &Service{
 		verifier: verifier,
 		fga:      fga,
@@ -109,12 +112,19 @@ func NewService(
 	}
 }
 
+type discardRecorder struct{}
+
+func (discardRecorder) IncOperation(string, error)                     {}
+func (discardRecorder) ObserveOperation(string, time.Duration)         {}
+func (discardRecorder) ObservePayloadInspection(string, time.Duration) {}
+
 // caller holds the authenticated principal and its resolved tenant scope.
 type caller struct {
-	sub        string
-	tenantID   string
-	groups     []string
-	contextual []client.ClientContextualTupleKey
+	sub           string
+	tokenTenantID string
+	tenantID      string
+	groups        []string
+	contextual    []client.ClientContextualTupleKey
 }
 
 // authenticate verifies the Bearer token and resolves the target tenant.
@@ -137,7 +147,8 @@ func (s *Service) authenticate(ctx context.Context, bearerToken, tenantParam str
 		return nil, errUnauthenticated
 	}
 
-	tenant := claims.GetTenantId()
+	tokenTenant := claims.GetTenantId()
+	tenant := tokenTenant
 	if tenantParam != "" {
 		tenant = tenantParam
 	}
@@ -149,10 +160,11 @@ func (s *Service) authenticate(ctx context.Context, bearerToken, tenantParam str
 	}
 
 	return &caller{
-		sub:        claims.GetSub(),
-		tenantID:   tenant,
-		groups:     claims.GetGroups(),
-		contextual: ctxTuples,
+		sub:           claims.GetSub(),
+		tokenTenantID: tokenTenant,
+		tenantID:      tenant,
+		groups:        claims.GetGroups(),
+		contextual:    ctxTuples,
 	}, nil
 }
 
@@ -166,7 +178,7 @@ func (c *caller) resolveTenant(tenantParam string) string {
 
 // Sentinel errors mapped to gRPC status codes by the transport layer.
 var (
-	errUnauthenticated = errors.New("unauthenticated")
+	errUnauthenticated  = errors.New("unauthenticated")
 	errPermissionDenied = errors.New("permission denied")
 	errInvalidArgument  = errors.New("invalid argument")
 	errNotFound         = errors.New("not found")
@@ -237,6 +249,26 @@ func (s *Service) requireAdmin(ctx context.Context, c *caller, tenant string) er
 	return nil
 }
 
+// requireTenantRead authorizes read access to a resolved tenant. Callers may
+// read their own token tenant; any other tenant requires can_view. Global
+// scope requires the platform role:admin assignee gate.
+func (s *Service) requireTenantRead(ctx context.Context, c *caller, tenant string) error {
+	if tenant == "" {
+		return s.requireAdmin(ctx, c, "")
+	}
+	if tenant == c.tokenTenantID {
+		return nil
+	}
+	allowed, err := s.check(ctx, c, "user:"+c.sub, "can_view", "tenant:"+tenant)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return errPermissionDenied
+	}
+	return nil
+}
+
 // requireGroupRead enforces the Phase 1 interim group read gate: the caller must
 // be a contextual member of group:{groupID} or a tenant/global admin.
 func (s *Service) requireGroupRead(ctx context.Context, c *caller, tenant, groupID string) error {
@@ -277,47 +309,58 @@ func (s *Service) requireTenantUserMembership(ctx context.Context, c *caller, te
 	return nil
 }
 
-// softDeleteRole soft-deletes a role and enqueues asynchronous cleanup of its
-// user and group assignments and direct resource permissions. Returns "" when
-// the role does not exist in the tenant.
+// softDeleteRole soft-deletes a role and inserts its cleanup work row in the
+// same transaction. Returns "" when the role does not exist in the tenant.
 func (s *Service) softDeleteRole(ctx context.Context, tenant, roleID, idem string) (string, error) {
-	userIDs, groupIDs, grants, found, err := s.mgmt.SoftDeleteRole(ctx, tenant, roleID)
+	var namespacedKey string
+	opID, found, err := s.mgmt.SoftDeleteRole(ctx, tenant, roleID, func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error) {
+		ops := make([]*messagesv1.PermissionOperation, 0, len(userIDs)+len(groupIDs)+len(grants))
+		// Membership edges disappear first so the role stops granting immediately.
+		for _, uid := range userIDs {
+			ops = append(ops, &messagesv1.PermissionOperation{
+				Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
+				Subject:  "user:" + uid,
+				Relation: "assignee",
+				Object:   "role:" + roleID,
+			})
+		}
+		for _, gid := range groupIDs {
+			ops = append(ops, &messagesv1.PermissionOperation{
+				Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
+				Subject:  "group:" + gid + "#member",
+				Relation: "assignee",
+				Object:   "role:" + roleID,
+			})
+		}
+		for _, g := range grants {
+			ops = append(ops, &messagesv1.PermissionOperation{
+				Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
+				Subject:  g.Subject,
+				Relation: g.Relation,
+				Object:   g.Object,
+			})
+		}
+		row, key, err := s.newWorkRow(tenant, ops, idem)
+		namespacedKey = key
+		return row, err
+	})
+	if errors.Is(err, repository.ErrDuplicate) {
+		return s.lookupExistingOperation(ctx, namespacedKey)
+	}
 	if err != nil {
 		return "", err
 	}
 	if !found {
-		// Role not found (already deleted or absent).
+		// A retry after a successful delete finds no active role. Return the
+		// original operation when the caller supplied the same idempotency key.
+		if idem != "" {
+			if existing, lookupErr := s.lookupExistingOperation(ctx, tenant+":"+idem); lookupErr == nil {
+				return existing, nil
+			}
+		}
 		return "", nil
 	}
-
-	ops := make([]*messagesv1.PermissionOperation, 0, len(userIDs)+len(groupIDs)+len(grants))
-	// Membership edges disappear first so the role stops granting immediately.
-	for _, uid := range userIDs {
-		ops = append(ops, &messagesv1.PermissionOperation{
-			Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
-			Subject:  "user:" + uid,
-			Relation: "assignee",
-			Object:   "role:" + roleID,
-		})
-	}
-	for _, gid := range groupIDs {
-		ops = append(ops, &messagesv1.PermissionOperation{
-			Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
-			Subject:  "group:" + gid + "#member",
-			Relation: "assignee",
-			Object:   "role:" + roleID,
-		})
-	}
-	for _, g := range grants {
-		ops = append(ops, &messagesv1.PermissionOperation{
-			Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
-			Subject:  g.Subject,
-			Relation: g.Relation,
-			Object:   g.Object,
-		})
-	}
-
-	return s.enqueue(ctx, tenant, ops, idem)
+	return opID, nil
 }
 
 // check runs a single OpenFGA check with the caller's contextual group tuples.
@@ -353,9 +396,12 @@ func (s *Service) check(ctx context.Context, c *caller, user, relation, object s
 }
 
 // inspectGrantPayload validates and authorizes a permission grant/revoke payload:
-// 1-50 assignable items, and the caller must hold can_grant and permission_type
-// on every target resource.
-func (s *Service) inspectGrantPayload(ctx context.Context, c *caller, items []permissions.PermissionItem) error {
+// 1-50 assignable items for the subject kind, and the caller must hold can_grant
+// and permission_type on every target resource.
+func (s *Service) inspectGrantPayload(ctx context.Context, c *caller, items []permissions.PermissionItem, subjectKind, operation string) error {
+	start := time.Now()
+	defer func() { s.metrics.ObservePayloadInspection(operation, time.Since(start)) }()
+
 	if len(items) == 0 || len(items) > maxBatchItems {
 		return errInvalidArgument
 	}
@@ -365,7 +411,7 @@ func (s *Service) inspectGrantPayload(ctx context.Context, c *caller, items []pe
 		if it.ResourceType == "" || it.ResourceID == "" || it.PermissionType == "" {
 			return errInvalidArgument
 		}
-		if !s.insp.IsAssignable(it.ResourceType, it.PermissionType) {
+		if !s.insp.IsAssignable(it.ResourceType, it.PermissionType, subjectKind) {
 			return errInvalidArgument
 		}
 		object := it.ResourceType + ":" + it.ResourceID
@@ -399,14 +445,13 @@ func (s *Service) inspectGrantPayload(ctx context.Context, c *caller, items []pe
 	return nil
 }
 
-// enqueue builds a PermissionUpdateEnvelope and persists it via the work queue,
-// returning the operation_id. The idempotency key is namespaced as
-// "<tenant>:<key>" and defaults to a generated UUIDv7 when omitted.
-func (s *Service) enqueue(ctx context.Context, tenant string, ops []*messagesv1.PermissionOperation, idempotencyKey string) (string, error) {
+// newWorkRow builds a durable work row for a management mutation and returns it
+// with its namespaced idempotency key. The key defaults to a generated UUIDv7.
+func (s *Service) newWorkRow(tenant string, ops []*messagesv1.PermissionOperation, idempotencyKey string) (permissions.WorkRow, string, error) {
 	if idempotencyKey == "" {
 		id, err := uuid.NewV7()
 		if err != nil {
-			return "", err
+			return permissions.WorkRow{}, "", err
 		}
 		idempotencyKey = id.String()
 	}
@@ -414,7 +459,7 @@ func (s *Service) enqueue(ctx context.Context, tenant string, ops []*messagesv1.
 
 	msgID, err := uuid.NewV7()
 	if err != nil {
-		return "", err
+		return permissions.WorkRow{}, "", err
 	}
 
 	env := &messagesv1.PermissionUpdateEnvelope{
@@ -429,10 +474,10 @@ func (s *Service) enqueue(ctx context.Context, tenant string, ops []*messagesv1.
 	}
 	payload, err := proto.Marshal(env)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal envelope: %w", err)
+		return permissions.WorkRow{}, "", fmt.Errorf("failed to marshal envelope: %w", err)
 	}
 
-	opID, err := s.work.InsertReturningID(ctx, permissions.WorkRow{
+	return permissions.WorkRow{
 		Service:        managementServiceSlug,
 		MessageID:      env.GetMessageId(),
 		IdempotencyKey: namespacedKey,
@@ -442,7 +487,41 @@ func (s *Service) enqueue(ctx context.Context, tenant string, ops []*messagesv1.
 		Payload:        payload,
 		Partition:      -1,
 		Offset:         -1,
-	})
+	}, namespacedKey, nil
+}
+
+// lookupExistingOperation resolves an idempotent replay to the original
+// operation ID.
+func (s *Service) lookupExistingOperation(ctx context.Context, namespacedKey string) (string, error) {
+	if namespacedKey == "" {
+		return "", errNotFound
+	}
+	id, err := s.work.GetIDByIdempotencyKey(ctx, managementServiceSlug, namespacedKey)
+	if err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "", errNotFound
+	}
+	return id, nil
+}
+
+// enqueue builds a PermissionUpdateEnvelope and persists it via the work queue,
+// returning the operation_id. Replays of the same idempotency key return the
+// original operation ID.
+func (s *Service) enqueue(ctx context.Context, tenant string, ops []*messagesv1.PermissionOperation, idempotencyKey string) (string, error) {
+	row, namespacedKey, err := s.newWorkRow(tenant, ops, idempotencyKey)
+	if err != nil {
+		return "", err
+	}
+	opID, err := s.work.InsertReturningID(ctx, row)
+	if errors.Is(err, repository.ErrDuplicate) {
+		existing, lookupErr := s.lookupExistingOperation(ctx, namespacedKey)
+		if lookupErr != nil {
+			return "", err
+		}
+		return existing, nil
+	}
 	if err != nil {
 		return "", err
 	}

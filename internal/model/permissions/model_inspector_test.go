@@ -130,3 +130,18 @@ func TestModelInspector_Validation(t *testing.T) {
 	_, err = insp.ExpandPermissionType("tenant", "unknown-rel", false)
 	assert.Error(t, err)
 }
+
+func TestModelInspector_SubjectKindAssignability(t *testing.T) {
+	insp := compileTestModel(t)
+
+	// can_access accepts a direct user but not role:assignee.
+	assert.True(t, insp.IsAssignable("support/feature", "can_access", "user"))
+	assert.False(t, insp.IsAssignable("support/feature", "can_access", "role"))
+
+	// Types without can_grant are not grantable and are excluded from catalog.
+	assert.False(t, insp.IsAssignable("role", "assignee", "user"))
+	catalog := insp.AssignableCatalog("")
+	assert.NotContains(t, catalog, "role")
+	assert.NotContains(t, catalog, "group")
+	assert.NotContains(t, catalog, "support/group")
+}

@@ -37,7 +37,7 @@
 ## 8. Server, Config, and CLI Wiring (`server/grpc`, `server/rest`, `config`, `cmd`)
 
 - [x] 8.1 Add `WithRebacManagementService` in `server/grpc/server.go` and register `RegisterRebacManagementServiceHandler` with `202 Accepted` status and `Location: /api/v1/operations/{operation_id}` header mapping in `server/rest/gateway.go`, verified by unit tests in `server/grpc/middleware_test.go` and `server/rest/gateway_test.go`.
-- [x] 8.2 Remove `MultitenancyEnabled` from `config/` and `cmd/worker.go`, and wire `ModelInspector`, repositories, and `RebacManagementService` in `config/helper.go`, `cmd/serve.go`, and `cmd/worker.go`, verified by `config/viper_test.go`, `cmd/serve_test.go`, and `cmd/worker_test.go`.
+- [x] 8.2 Remove `MultitenancyEnabled` from `config/` and `cmd/worker.go`, and wire `ModelInspector`, repositories, and `RebacManagementService` in `config/helper.go`, `cmd/serve.go`, and `cmd/worker.go`, verified by `config/helper_test.go` (management wiring branch) and `go test ./cmd/...`.
 
 ## 9. Documentation and Rollout (`README.md`, `LOCAL_DEVELOPMENT.md`, `authz/model/services/README.md`)
 
