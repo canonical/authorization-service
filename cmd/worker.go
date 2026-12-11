@@ -71,7 +71,6 @@ func runWorker(cmd *cobra.Command, _ []string) error {
 		applier,
 		listen.NewDecoder(),
 		cfg.Worker.MaxAttempts,
-		cfg.MultitenancyEnabled,
 		metrics.NewProcessorRecorder(reg),
 		logger,
 	)

@@ -178,14 +178,14 @@ func deleteOp(subject, relation, object string) *messagesv1.PermissionOperation 
 }
 
 func newTestProcessor(repo *fakeRepo, applier *fakeApplier, maxAttempts int, metrics Metrics) *Processor {
-	return NewProcessor(repo, applier, listenDecoder(), maxAttempts, false, metrics, testLogger())
+	return NewProcessor(repo, applier, listenDecoder(), maxAttempts, metrics, testLogger())
 }
 
-func TestProcessRow_Success_Multitenancy(t *testing.T) {
+func TestProcessRow_Success(t *testing.T) {
 	repo := &fakeRepo{}
 	applier := &fakeApplier{}
 	metrics := &fakeMetrics{}
-	p := NewProcessor(repo, applier, listenDecoder(), 5, true, metrics, testLogger())
+	p := NewProcessor(repo, applier, listenDecoder(), 5, metrics, testLogger())
 
 	row := permissions.ClaimedRow{
 		ID:      "row-1",
@@ -205,15 +205,8 @@ func TestProcessRow_Success_Multitenancy(t *testing.T) {
 	if writeTuple.User != "user:u1" || writeTuple.Relation != "viewer" || writeTuple.Object != "doc:d1" {
 		t.Fatalf("unexpected mapped tuple: %+v", writeTuple)
 	}
-	if writeTuple.Condition == nil {
-		t.Fatal("expected tuple to have a condition but got nil")
-	}
-	if writeTuple.Condition.Name != "tenant_match" {
-		t.Errorf("expected condition name 'tenant_match', got %q", writeTuple.Condition.Name)
-	}
-	ctxMap := *writeTuple.Condition.Context
-	if ctxMap["tenant"] != "payments" {
-		t.Errorf("expected condition context tenant to be 'payments', got %v", ctxMap["tenant"])
+	if writeTuple.Condition != nil {
+		t.Errorf("expected no condition on write tuple, got %+v", writeTuple.Condition)
 	}
 	assertIncProcessed(t, metrics, "payments")
 }
@@ -404,12 +397,55 @@ func TestProcessRow_InvalidOperation_IsPermanent(t *testing.T) {
 	assertIncPermanentFailure(t, metrics, permanentFailureCall{service: "payments", messageID: "", code: "invalid_operation"})
 }
 
+func TestProcessRow_CoreGroupObject_IsPermanent(t *testing.T) {
+	for _, op := range []*messagesv1.PermissionOperation{
+		writeOp("user:u1", "member", "group:g-1"),
+		deleteOp("user:u1", "member", "group:g-1"),
+	} {
+		repo := &fakeRepo{}
+		applier := &fakeApplier{}
+		metrics := &fakeMetrics{}
+		p := newTestProcessor(repo, applier, 5, metrics)
+
+		row := permissions.ClaimedRow{
+			ID:      "row-group",
+			Service: "payments",
+			Payload: encodeEnvelope(t, op),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if applier.called {
+			t.Fatal("applier must not be called for core group object")
+		}
+		if repo.failedID != "row-group" || repo.failedCode != "invalid_operation" {
+			t.Fatalf("expected permanent invalid_operation, got %+v", repo)
+		}
+	}
+
+	repo := &fakeRepo{}
+	applier := &fakeApplier{}
+	metrics := &fakeMetrics{}
+	p := newTestProcessor(repo, applier, 5, metrics)
+	row := permissions.ClaimedRow{
+		ID:      "row-scoped-group",
+		Service: "support",
+		Payload: encodeEnvelope(t, writeOp("user:u1", "member", "support/group:g-1")),
+	}
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !applier.called || len(applier.writes) != 1 || applier.writes[0].Object != "support/group:g-1" {
+		t.Fatalf("expected scoped support/group write to succeed, got %+v", applier)
+	}
+}
+
 func TestProcessRow_LogsCorrelationID_OnSuccess(t *testing.T) {
 	repo := &fakeRepo{}
 	applier := &fakeApplier{}
 	metrics := &fakeMetrics{}
 	logger, buf := debugCapturingLogger(t)
-	p := NewProcessor(repo, applier, listenDecoder(), 5, false, metrics, logger)
+	p := NewProcessor(repo, applier, listenDecoder(), 5, metrics, logger)
 
 	corrID := "corr-1"
 	row := permissions.ClaimedRow{
@@ -433,7 +469,7 @@ func TestProcessRow_LogsCorrelationID_OnPermanentFailure(t *testing.T) {
 	applier := &fakeApplier{}
 	metrics := &fakeMetrics{}
 	logger, buf := testutil.CapturingLogger(t)
-	p := NewProcessor(repo, applier, listenDecoder(), 5, false, metrics, logger)
+	p := NewProcessor(repo, applier, listenDecoder(), 5, metrics, logger)
 
 	corrID := "corr-2"
 	row := permissions.ClaimedRow{
@@ -457,7 +493,7 @@ func TestProcessRow_LogsCorrelationID_OnRetry(t *testing.T) {
 	applier := &fakeApplier{err: fgaSdk.FgaApiRateLimitExceededError{}}
 	metrics := &fakeMetrics{}
 	logger, buf := testutil.CapturingLogger(t)
-	p := NewProcessor(repo, applier, listenDecoder(), 5, false, metrics, logger)
+	p := NewProcessor(repo, applier, listenDecoder(), 5, metrics, logger)
 
 	corrID := "corr-3"
 	row := permissions.ClaimedRow{
@@ -476,3 +512,4 @@ func TestProcessRow_LogsCorrelationID_OnRetry(t *testing.T) {
 		t.Errorf("expected correlation_id %q, got %v", corrID, got)
 	}
 }
+

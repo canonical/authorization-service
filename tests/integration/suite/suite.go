@@ -249,8 +249,8 @@ func SampleEnvelope(slug, idempotencyKey string) *messagesv1.PermissionUpdateEnv
 			{
 				Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
 				Subject:  "user:u1",
-				Relation: "member",
-				Object:   "group:g1",
+				Relation: "viewer",
+				Object:   "generic-asset:a1",
 			},
 		},
 	}

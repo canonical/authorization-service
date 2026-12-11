@@ -105,6 +105,70 @@ func TestWriteModel_Integration(t *testing.T) {
 		if _, ok := expectedTypes[td.GetType()]; ok {
 			expectedTypes[td.GetType()] = true
 		}
+		switch td.GetType() {
+		case "group":
+			rels := td.GetRelations()
+			if _, ok := rels["member"]; !ok {
+				t.Error("expected group type to define 'member' relation")
+			}
+			if _, ok := rels["owner"]; ok {
+				t.Error("expected group type not to define 'owner' relation")
+			}
+			meta := td.GetMetadata()
+			relsMeta := meta.GetRelations()
+			if relsMeta == nil {
+				t.Fatal("expected group metadata relations to be present")
+			}
+			memberMeta, ok := relsMeta["member"]
+			if !ok {
+				t.Fatal("expected group.member relation metadata to be present")
+			}
+			refs := memberMeta.GetDirectlyRelatedUserTypes()
+			if len(refs) != 1 {
+				t.Fatalf("expected exactly 1 directly related user type on group.member, got %d", len(refs))
+			}
+			ref := refs[0]
+			if ref.GetType() != "user" || ref.GetRelation() != "" || ref.GetCondition() != "" || ref.HasWildcard() {
+				t.Errorf("expected group.member to allow only unconditioned user without wildcard, got type=%q rel=%q cond=%q wildcard=%t",
+					ref.GetType(), ref.GetRelation(), ref.GetCondition(), ref.HasWildcard())
+			}
+		case "role":
+			rels := td.GetRelations()
+			if _, ok := rels["assignee"]; !ok {
+				t.Error("expected role type to define 'assignee' relation")
+			}
+			if _, ok := rels["owner"]; ok {
+				t.Error("expected role type not to define 'owner' relation")
+			}
+			meta := td.GetMetadata()
+			relsMeta := meta.GetRelations()
+			if relsMeta == nil {
+				t.Fatal("expected role metadata relations to be present")
+			}
+			relMeta, ok := relsMeta["assignee"]
+			if !ok {
+				t.Fatal("expected role.assignee relation metadata to be present")
+			}
+			refs := relMeta.GetDirectlyRelatedUserTypes()
+			if len(refs) != 2 {
+				t.Fatalf("expected exactly 2 directly related user types on role.assignee, got %d", len(refs))
+			}
+			var hasUser, hasGroupMember bool
+			for _, ref := range refs {
+				switch {
+				case ref.GetType() == "user" && ref.GetRelation() == "" && ref.GetCondition() == "" && !ref.HasWildcard():
+					hasUser = true
+				case ref.GetType() == "group" && ref.GetRelation() == "member" && ref.GetCondition() == "" && !ref.HasWildcard():
+					hasGroupMember = true
+				default:
+					t.Errorf("unexpected relation reference on role.assignee: type=%q rel=%q cond=%q wildcard=%t",
+						ref.GetType(), ref.GetRelation(), ref.GetCondition(), ref.HasWildcard())
+				}
+			}
+			if !hasUser || !hasGroupMember {
+				t.Errorf("expected role.assignee to allow unconditioned user and group#member, got user=%t group#member=%t", hasUser, hasGroupMember)
+			}
+		}
 	}
 
 	for typeName, found := range expectedTypes {
@@ -113,20 +177,8 @@ func TestWriteModel_Integration(t *testing.T) {
 		}
 	}
 
-	// Check conditions
-	conditions := model.GetConditions()
-	if len(conditions) == 0 {
-		t.Error("expected conditions to be present in the compiled model")
-	} else {
-		foundTenantMatch := false
-		for condName := range conditions {
-			if condName == "tenant_match" {
-				foundTenantMatch = true
-				break
-			}
-		}
-		if !foundTenantMatch {
-			t.Error("expected condition 'tenant_match' not found in written model")
-		}
+	// The compiled model defines no conditions.
+	if conditions := model.GetConditions(); len(conditions) != 0 {
+		t.Errorf("expected no conditions in the compiled model, got %v", conditions)
 	}
 }

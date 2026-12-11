@@ -26,8 +26,8 @@ sequenceDiagram
     Envoy->>Authorization-service: gRPC CheckRequest (Headers and Cookies)
     Authorization-service->>STS: ExchangeSession(Cookie)
     STS-->>Authorization-service: Access Token (JWT)
-    Note over Authorization-service: Extract 'sub' and 'org' claims from JWT
-    Authorization-service->>FGA: BatchCheck (with contextual tenant params)
+    Note over Authorization-service: Extract 'sub', 'tenant_id', and 'groups' from TokenClaims
+    Authorization-service->>FGA: BatchCheck (with contextual group tuples)
     FGA-->>Authorization-service: BatchCheckResponse (Allowed)
     Authorization-service-->>Envoy: gRPC CheckResponse (OK, adds Authorization Bearer)
     Envoy->>Client: HTTP 200 OK (forwarded upstream)
@@ -40,7 +40,7 @@ sequenceDiagram
 ### 1. OpenFGA Container
 - A temporary, real OpenFGA docker container is spawned.
 - The compiled modular authorization model is uploaded to a temporary test store.
-- A relationship tuple (`document:1 reader context` conditioned on `tenant_match`) is persisted in OpenFGA.
+- Relationship tuples `(user:alice, assignee, role:r1)`, `(group:g-eng#member, assignee, role:r-eng)`, and `(role:r-eng#assignee, editor, generic-asset:doc-1)` are persisted in OpenFGA without conditions.
 
 ### 2. Local gRPC Server
 - Authorization-service's `ExternalAuthzService` is instantiated on the host machine.
@@ -57,19 +57,24 @@ sequenceDiagram
 
 ## Scenarios Tested
 
-The suite verifies three distinct behaviours:
+The suite verifies four distinct behaviours:
 
-### Scenario A: Multitenancy Enabled - Matching Tenant
-- **Setup:** Global tenancy is enabled. The mocked user token contains `"org": "Canonical"`.
+### Scenario A: Authenticated Allow
+- **Setup:** The mocked user token contains `"sub": "alice@example.com"` and `"tenant_id": "Canonical"`.
 - **Action:** An HTTP request with a valid cookie is sent to Envoy.
-- **Assertion:** The contextual tuple sent to OpenFGA matches the rule condition. Envoy returns `200 OK` and passes.
+- **Assertion:** The persisted `(user:alice, assignee, role:r1)` tuple satisfies the OpenFGA check, `allow`/`ok` is recorded, and Envoy returns `200 OK`.
 
-### Scenario B: Multitenancy Enabled - Mismatched Tenant
-- **Setup:** Global tenancy is enabled. The mocked user token contains `"org": "Ubuntu"`.
-- **Action:** An HTTP request with a valid cookie is sent to Envoy.
-- **Assertion:** The contextual tuple mismatch causes the OpenFGA relation evaluation to fail. Envoy returns `403 Forbidden` with a custom-rendered body message.
+### Scenario D: Contextual Groups From STS TokenClaims
+- **Setup:** Global tenancy is enabled. The mocked user token contains `"tenant_id": "Canonical"` and `"groups": ["g-eng", "g-eng", "g-other"]`. No `user -> group` tuple is persisted in OpenFGA.
+- **Action:** An HTTP request for `/ready` is sent to Envoy.
+- **Assertion:** Authorization-service deduplicates the groups, injects `(user:charlie@example.com, member, group:g-eng)` and `(user:charlie@example.com, member, group:g-other)` as contextual tuples, resolves `group:g-eng#member -> role:r-eng#assignee -> generic-asset:doc-1`, records `allow`/`ok`, and Envoy returns `200 OK`.
 
-### Scenario C: Multitenancy Disabled - Bypassed Tenant Check
-- **Setup:** Global tenancy is disabled. The mocked user token contains `"org": "Ubuntu"`.
-- **Action:** An HTTP request is sent to Envoy.
-- **Assertion:** Since the multitenancy config flag is inactive, Authorization-service bypasses the tenancy constraint evaluation, letting the request succeed even though there is a tenant mismatch. Envoy returns `200 OK`.
+### Scenario E: Omitted Groups Claim
+- **Setup:** The mocked user token omits `groups`.
+- **Action:** An HTTP request for `/ready` is sent to Envoy.
+- **Assertion:** No contextual tuples are injected, `deny`/`openfga_denied` is recorded, and Envoy returns `403 Forbidden`.
+
+### Scenario F: Malformed or Excessive Groups Claim
+- **Setup:** The mocked user token contains `"groups": ["g-eng#member"]` or 101 unique groups.
+- **Action:** An HTTP request for `/ready` is sent to Envoy.
+- **Assertion:** Authorization-service denies the request fail-closed with `403 Forbidden` (`invalid_groups_claim`) before calling OpenFGA.

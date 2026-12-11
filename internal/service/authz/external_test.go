@@ -5,6 +5,7 @@
 //go:generate mockgen -source=../rules/interfaces.go -destination=mocks/mock_rules.go -package=authz
 //go:generate mockgen -source=../../integration/openfga/interfaces.go -destination=mocks/mock_openfga_client.go -package=authz
 //go:generate mockgen -source=./external.go -destination=mocks/mock_provider.go -package=authz oidcProvider
+//go:generate mockgen -source=./metrics.go -destination=mocks/mock_metrics.go -package=authz
 
 package authz
 
@@ -19,7 +20,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 	"unsafe"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -103,9 +103,12 @@ func newTestIDToken(t *testing.T, claimsJSON []byte) *oidc.IDToken {
 type mockBatchCheckRequest struct {
 	response *openfga.BatchCheckResponse
 	err      error
+	body     *client.ClientBatchCheckRequest
 }
 
-func (m *mockBatchCheckRequest) Body(_ client.ClientBatchCheckRequest) client.SdkClientBatchCheckRequestInterface {
+func (m *mockBatchCheckRequest) Body(body client.ClientBatchCheckRequest) client.SdkClientBatchCheckRequestInterface {
+	b := body
+	m.body = &b
 	return m
 }
 func (m *mockBatchCheckRequest) Options(_ client.BatchCheckOptions) client.SdkClientBatchCheckRequestInterface {
@@ -116,7 +119,7 @@ func (m *mockBatchCheckRequest) Execute() (*openfga.BatchCheckResponse, error) {
 }
 func (m *mockBatchCheckRequest) GetContext() context.Context { return context.Background() }
 func (m *mockBatchCheckRequest) GetBody() *client.ClientBatchCheckRequest {
-	return nil
+	return m.body
 }
 func (m *mockBatchCheckRequest) GetOptions() *client.BatchCheckOptions { return nil }
 
@@ -138,63 +141,31 @@ func buildCheckRequest(headers map[string]string, method, path string) *envoyAut
 	}
 }
 
-// checkMetricsCall captures a single RecordCheck invocation.
-type checkMetricsCall struct {
-	result   string
-	reason   string
-	authType string
+// newMockCheckMetrics returns a generated MockMetrics expecting the given
+// observer call counts and exactly one terminal RecordCheck. authType is
+// matched exactly when provided.
+func newMockCheckMetrics(ctrl *gomock.Controller, stsExchanges, resourceMaps, openFGAChecks int, result, reason string, authType ...string) *authz.MockMetrics {
+	m := authz.NewMockMetrics(ctrl)
+	m.EXPECT().ObserveSTSExchange(gomock.Any(), gomock.Any()).Times(stsExchanges)
+	m.EXPECT().ObserveResourceMap(gomock.Any()).Times(resourceMaps)
+	m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(openFGAChecks)
+	wantAuthType := any(gomock.Any())
+	if len(authType) > 0 {
+		wantAuthType = authType[0]
+	}
+	m.EXPECT().RecordCheck(result, reason, wantAuthType, gomock.Any())
+	return m
 }
 
-// fakeCheckMetrics is a hand-rolled Metrics fake that records every call so
-// tests can assert both the final RecordCheck outcome and which stages were
-// actually observed.
-type fakeCheckMetrics struct {
-	recordCheckCalls  []checkMetricsCall
-	stsExchangeCalls  int
-	stsExchangeTypes  []string
-	resourceMapCalls  int
-	openFGACheckCalls int
-}
-
-func (f *fakeCheckMetrics) RecordCheck(result, reason, authType string, _ time.Duration) {
-	f.recordCheckCalls = append(f.recordCheckCalls, checkMetricsCall{result: result, reason: reason, authType: authType})
-}
-func (f *fakeCheckMetrics) ObserveSTSExchange(exchangeType string, _ time.Duration) {
-	f.stsExchangeCalls++
-	f.stsExchangeTypes = append(f.stsExchangeTypes, exchangeType)
-}
-func (f *fakeCheckMetrics) ObserveResourceMap(_ time.Duration)  { f.resourceMapCalls++ }
-func (f *fakeCheckMetrics) ObserveOpenFGACheck(_ time.Duration) { f.openFGACheckCalls++ }
-
-// assertRecordCheck asserts that RecordCheck was called exactly once with the
-// given result/reason pair and optional wantAuthType.
-func assertRecordCheck(t *testing.T, m *fakeCheckMetrics, wantResult, wantReason string, wantAuthType ...string) {
-	t.Helper()
-	if len(m.recordCheckCalls) != 1 {
-		t.Fatalf("expected exactly 1 RecordCheck call, got %d: %+v", len(m.recordCheckCalls), m.recordCheckCalls)
-	}
-	got := m.recordCheckCalls[0]
-	if got.result != wantResult || got.reason != wantReason {
-		t.Errorf("RecordCheck = (%q, %q), want (%q, %q)", got.result, got.reason, wantResult, wantReason)
-	}
-	if len(wantAuthType) > 0 && got.authType != wantAuthType[0] {
-		t.Errorf("RecordCheck authType = %q, want %q", got.authType, wantAuthType[0])
-	}
-}
-
-// assertObserveCalls asserts the exact call counts of the three duration
-// observers, verifying instrumentation placement (not just the final label).
-func assertObserveCalls(t *testing.T, m *fakeCheckMetrics, wantSTS, wantResourceMap, wantOpenFGA int) {
-	t.Helper()
-	if m.stsExchangeCalls != wantSTS {
-		t.Errorf("ObserveSTSExchange calls = %d, want %d", m.stsExchangeCalls, wantSTS)
-	}
-	if m.resourceMapCalls != wantResourceMap {
-		t.Errorf("ObserveResourceMap calls = %d, want %d", m.resourceMapCalls, wantResourceMap)
-	}
-	if m.openFGACheckCalls != wantOpenFGA {
-		t.Errorf("ObserveOpenFGACheck calls = %d, want %d", m.openFGACheckCalls, wantOpenFGA)
-	}
+// newPermissiveMockMetrics returns a generated MockMetrics that accepts any
+// calls, for tests asserting on logs rather than metrics.
+func newPermissiveMockMetrics(ctrl *gomock.Controller) *authz.MockMetrics {
+	m := authz.NewMockMetrics(ctrl)
+	m.EXPECT().RecordCheck(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	m.EXPECT().ObserveSTSExchange(gomock.Any(), gomock.Any()).AnyTimes()
+	m.EXPECT().ObserveResourceMap(gomock.Any()).AnyTimes()
+	m.EXPECT().ObserveOpenFGACheck(gomock.Any()).AnyTimes()
+	return m
 }
 
 // --- Check: early-exit paths --------------------------------------------------
@@ -228,7 +199,7 @@ func TestExternalAuthzService_Check_NoSubjectEarlyReturn(t *testing.T) {
 	mockResourceMapper.EXPECT().Map(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 	mockOpenFGA.EXPECT().BatchCheck(gomock.Any()).Times(0)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "jwt_invalid")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -248,8 +219,6 @@ func TestExternalAuthzService_Check_NoSubjectEarlyReturn(t *testing.T) {
 	if deniedResp.Status.Code != envoyType.StatusCode_Unauthorized {
 		t.Errorf("expected HTTP status %d, got %d", envoyType.StatusCode_Unauthorized, deniedResp.Status.Code)
 	}
-	assertRecordCheck(t, metrics, "deny", "jwt_invalid")
-	assertObserveCalls(t, metrics, 1, 0, 0)
 }
 
 func TestExternalAuthzService_Check_NoCookieHeader(t *testing.T) {
@@ -264,7 +233,7 @@ func TestExternalAuthzService_Check_NoCookieHeader(t *testing.T) {
 	mockSTS.EXPECT().ExchangeSession(gomock.Any(), gomock.Any()).Times(0)
 	mockVerifier.EXPECT().Verify(gomock.Any(), gomock.Any()).Times(0)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 0, 0, 0, "deny", "no_credentials", "none")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(map[string]string{}, "GET", "/api"))
@@ -284,8 +253,6 @@ func TestExternalAuthzService_Check_NoCookieHeader(t *testing.T) {
 	if deniedResp.Body != "no credentials provided" {
 		t.Errorf("expected body %q, got %q", "no credentials provided", deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "deny", "no_credentials", "none")
-	assertObserveCalls(t, metrics, 0, 0, 0)
 }
 
 func TestExternalAuthzService_Check_NoSessionCookie(t *testing.T) {
@@ -300,7 +267,7 @@ func TestExternalAuthzService_Check_NoSessionCookie(t *testing.T) {
 	mockSTS.EXPECT().ExchangeSession(gomock.Any(), gomock.Any()).Times(0)
 	mockVerifier.EXPECT().Verify(gomock.Any(), gomock.Any()).Times(0)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 0, 0, 0, "deny", "no_credentials", "none")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -319,8 +286,6 @@ func TestExternalAuthzService_Check_NoSessionCookie(t *testing.T) {
 	if deniedResp.Body != "no credentials provided" {
 		t.Errorf("expected body %q, got %q", "no credentials provided", deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "deny", "no_credentials", "none")
-	assertObserveCalls(t, metrics, 0, 0, 0)
 }
 
 func TestExternalAuthzService_Check_ExchangeSessionError(t *testing.T) {
@@ -340,7 +305,7 @@ func TestExternalAuthzService_Check_ExchangeSessionError(t *testing.T) {
 		Times(1)
 	mockVerifier.EXPECT().Verify(gomock.Any(), gomock.Any()).Times(0)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "sts_exchange_failed")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -362,8 +327,6 @@ func TestExternalAuthzService_Check_ExchangeSessionError(t *testing.T) {
 	if deniedResp.Body != expectedError.Error() {
 		t.Errorf("expected body %q, got %q", expectedError.Error(), deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "deny", "sts_exchange_failed")
-	assertObserveCalls(t, metrics, 1, 0, 0)
 }
 
 // --- Check: resource-mapper paths --------------------------------------------
@@ -396,7 +359,7 @@ func TestExternalAuthzService_Check_ResourceMapperError(t *testing.T) {
 		Times(1)
 	mockOpenFGA.EXPECT().BatchCheck(gomock.Any()).Times(0)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 0, "error", "internal_error")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -415,8 +378,6 @@ func TestExternalAuthzService_Check_ResourceMapperError(t *testing.T) {
 	if deniedResp.Body != "internal error during authorization" {
 		t.Errorf("expected body %q, got %q", "internal error during authorization", deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "error", "internal_error")
-	assertObserveCalls(t, metrics, 1, 1, 0)
 }
 
 func TestExternalAuthzService_Check_NoMatchingRules(t *testing.T) {
@@ -448,7 +409,7 @@ func TestExternalAuthzService_Check_NoMatchingRules(t *testing.T) {
 		Times(1)
 	mockOpenFGA.EXPECT().BatchCheck(gomock.Any()).Times(0)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 0, "deny", "no_rule_matched")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -468,8 +429,6 @@ func TestExternalAuthzService_Check_NoMatchingRules(t *testing.T) {
 	if deniedResp.Body != expectedBody {
 		t.Errorf("expected body %q, got %q", expectedBody, deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "deny", "no_rule_matched")
-	assertObserveCalls(t, metrics, 1, 1, 0)
 }
 
 // TestExternalAuthzService_Check_QueryStringStripped verifies that a query string
@@ -502,7 +461,7 @@ func TestExternalAuthzService_Check_QueryStringStripped(t *testing.T) {
 		Return([]client.ClientBatchCheckItem{}, nil, nil).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 0, "deny", "no_rule_matched")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	// Path contains a query string that should be stripped.
@@ -517,8 +476,6 @@ func TestExternalAuthzService_Check_QueryStringStripped(t *testing.T) {
 	if resp.GetDeniedResponse() == nil {
 		t.Error("expected a denied response")
 	}
-	assertRecordCheck(t, metrics, "deny", "no_rule_matched")
-	assertObserveCalls(t, metrics, 1, 1, 0)
 }
 
 // --- Check: OpenFGA batch-check paths ----------------------------------------
@@ -563,7 +520,7 @@ func TestExternalAuthzService_Check_FGABatchCheckError(t *testing.T) {
 		Return(batchReqMock).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "error", "openfga_error")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -582,8 +539,6 @@ func TestExternalAuthzService_Check_FGABatchCheckError(t *testing.T) {
 	if deniedResp.Body != "authorization check failed" {
 		t.Errorf("expected body %q, got %q", "authorization check failed", deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "error", "openfga_error")
-	assertObserveCalls(t, metrics, 1, 1, 1)
 }
 
 func TestExternalAuthzService_Check_FGAResultNotOK(t *testing.T) {
@@ -627,7 +582,7 @@ func TestExternalAuthzService_Check_FGAResultNotOK(t *testing.T) {
 		Return(batchReqMock).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "error", "openfga_error")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -646,8 +601,6 @@ func TestExternalAuthzService_Check_FGAResultNotOK(t *testing.T) {
 	if deniedResp.Body != "access denied" {
 		t.Errorf("expected body %q, got %q", "access denied", deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "error", "openfga_error")
-	assertObserveCalls(t, metrics, 1, 1, 1)
 }
 
 func TestExternalAuthzService_Check_FGAResultHasError(t *testing.T) {
@@ -694,7 +647,7 @@ func TestExternalAuthzService_Check_FGAResultHasError(t *testing.T) {
 		Return(batchReqMock).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "error", "openfga_error")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -714,8 +667,6 @@ func TestExternalAuthzService_Check_FGAResultHasError(t *testing.T) {
 	if deniedResp.Body != expectedBody {
 		t.Errorf("expected body %q, got %q", expectedBody, deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "error", "openfga_error")
-	assertObserveCalls(t, metrics, 1, 1, 1)
 }
 
 func TestExternalAuthzService_Check_FGAAccessDenied(t *testing.T) {
@@ -761,7 +712,7 @@ func TestExternalAuthzService_Check_FGAAccessDenied(t *testing.T) {
 		Return(batchReqMock).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "deny", "openfga_denied")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -781,8 +732,6 @@ func TestExternalAuthzService_Check_FGAAccessDenied(t *testing.T) {
 	if deniedResp.Body != expectedBody {
 		t.Errorf("expected body %q, got %q", expectedBody, deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "deny", "openfga_denied")
-	assertObserveCalls(t, metrics, 1, 1, 1)
 }
 
 // --- Check: full success path ------------------------------------------------
@@ -833,7 +782,7 @@ func TestExternalAuthzService_Check_FullSuccess(t *testing.T) {
 		Return(batchReqMock).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "allow", "ok")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -859,8 +808,6 @@ func TestExternalAuthzService_Check_FullSuccess(t *testing.T) {
 	if authHeader.Value != "Bearer "+accessToken {
 		t.Errorf("expected header value %q, got %q", "Bearer "+accessToken, authHeader.Value)
 	}
-	assertRecordCheck(t, metrics, "allow", "ok")
-	assertObserveCalls(t, metrics, 1, 1, 1)
 }
 
 // --- Check: "Authorization decision" log line --------------------------------
@@ -912,7 +859,7 @@ func TestExternalAuthzService_Check_LogsAuthorizationDecision_Allow(t *testing.T
 		Times(1)
 
 	logger, buf := testutil.CapturingLogger(t)
-	metrics := &fakeCheckMetrics{}
+	metrics := newPermissiveMockMetrics(ctrl)
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, logger, noop.NewTracerProvider().Tracer("test"))
 
 	ctx := logging.ContextWithRequestID(context.Background(), "req-allow-1")
@@ -993,7 +940,7 @@ func TestExternalAuthzService_Check_LogsAuthorizationDecision_Deny(t *testing.T)
 		Times(1)
 
 	logger, buf := testutil.CapturingLogger(t)
-	metrics := &fakeCheckMetrics{}
+	metrics := newPermissiveMockMetrics(ctrl)
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, logger, noop.NewTracerProvider().Tracer("test"))
 
 	ctx := logging.ContextWithRequestID(context.Background(), "req-deny-1")
@@ -1062,7 +1009,7 @@ func TestExternalAuthzService_Check_LogsAuthorizationDecision_Error(t *testing.T
 		Times(1)
 
 	logger, buf := testutil.CapturingLogger(t)
-	metrics := &fakeCheckMetrics{}
+	metrics := newPermissiveMockMetrics(ctrl)
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, logger, noop.NewTracerProvider().Tracer("test"))
 
 	ctx := logging.ContextWithRequestID(context.Background(), "req-error-1")
@@ -1113,7 +1060,7 @@ func TestExternalAuthzService_Check_NoDuplicateDebugLogOnExchangeSessionError(t 
 	mockVerifier.EXPECT().Verify(gomock.Any(), gomock.Any()).Times(0)
 
 	logger, buf := debugCapturingLogger(t)
-	metrics := &fakeCheckMetrics{}
+	metrics := newPermissiveMockMetrics(ctrl)
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, logger, noop.NewTracerProvider().Tracer("test"))
 
 	_, err := svc.Check(context.Background(), buildCheckRequest(
@@ -1154,7 +1101,7 @@ func TestExternalAuthzService_Check_MultipleCookies(t *testing.T) {
 		Return(nil, fmt.Errorf("token does not contain a 'sub' claim")).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "jwt_invalid")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -1173,8 +1120,6 @@ func TestExternalAuthzService_Check_MultipleCookies(t *testing.T) {
 	if deniedResp.Status.Code != envoyType.StatusCode_Unauthorized {
 		t.Errorf("expected HTTP status %d, got %d", envoyType.StatusCode_Unauthorized, deniedResp.Status.Code)
 	}
-	assertRecordCheck(t, metrics, "deny", "jwt_invalid")
-	assertObserveCalls(t, metrics, 1, 0, 0)
 }
 
 func TestExternalAuthzService_Check_CookieWithSpaces(t *testing.T) {
@@ -1197,7 +1142,7 @@ func TestExternalAuthzService_Check_CookieWithSpaces(t *testing.T) {
 		Return(nil, fmt.Errorf("token does not contain a 'sub' claim")).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "jwt_invalid")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -1209,8 +1154,6 @@ func TestExternalAuthzService_Check_CookieWithSpaces(t *testing.T) {
 	if resp.Status.Code != int32(codes.Unauthenticated) {
 		t.Errorf("expected status code %d, got %d", codes.Unauthenticated, resp.Status.Code)
 	}
-	assertRecordCheck(t, metrics, "deny", "jwt_invalid")
-	assertObserveCalls(t, metrics, 1, 0, 0)
 }
 
 // --- Register ----------------------------------------------------------------
@@ -1624,17 +1567,26 @@ func TestExternalAuthzService_Check_Multitenancy(t *testing.T) {
 	tests := []struct {
 		name                string
 		multitenancyEnabled bool
-		expectedEnabled     bool
+		claims              map[string]string
+		ruleTenant          string
 	}{
 		{
-			name:                "Multitenancy enabled",
+			name:                "token tenant_id differs from rule tenant",
 			multitenancyEnabled: true,
-			expectedEnabled:     true,
+			claims:              map[string]string{"sub": "alice@example.com", "tenant_id": "tenant-b"},
+			ruleTenant:          "tenant-a",
 		},
 		{
-			name:                "Multitenancy disabled",
+			name:                "multitenancy enabled with absent token tenant_id",
+			multitenancyEnabled: true,
+			claims:              map[string]string{"sub": "alice@example.com"},
+			ruleTenant:          "tenant-a",
+		},
+		{
+			name:                "multitenancy disabled",
 			multitenancyEnabled: false,
-			expectedEnabled:     false,
+			claims:              map[string]string{"sub": "alice@example.com", "tenant_id": "Canonical"},
+			ruleTenant:          "Canonical",
 		},
 	}
 
@@ -1649,9 +1601,8 @@ func TestExternalAuthzService_Check_Multitenancy(t *testing.T) {
 			mockVerifier := authz.NewMockoidcVerifier(ctrl)
 
 			accessToken := "test.access.token"
-			userSub := "alice@example.com"
-			orgID := "Canonical"
-			claimsJSON, _ := json.Marshal(map[string]string{"sub": userSub, "org": orgID})
+			userSub := tc.claims["sub"]
+			claimsJSON, _ := json.Marshal(tc.claims)
 			idToken := newTestIDToken(t, claimsJSON)
 
 			tuples := []client.ClientBatchCheckItem{
@@ -1666,7 +1617,7 @@ func TestExternalAuthzService_Check_Multitenancy(t *testing.T) {
 				Verify(gomock.Any(), accessToken).
 				Return(idToken, nil).
 				Times(1)
-			tenantVal := orgID
+			tenantVal := tc.ruleTenant
 			mockResourceMapper.EXPECT().
 				Map(gomock.Any(), userSub, "GET", "/api/resource").
 				Return(tuples, &rules.RuleWithTuples{Id: "rule-1", Tenant: &tenantVal}, nil).
@@ -1680,29 +1631,13 @@ func TestExternalAuthzService_Check_Multitenancy(t *testing.T) {
 				err:      nil,
 			}
 
-			// Capture and verify the contextual params in BatchCheck
+			// BatchCheck is invoked once with the mapped tuples and no Context.
 			mockOpenFGA.EXPECT().
 				BatchCheck(gomock.Any()).
-				Do(func(ctx context.Context) {
-					// We can check that the context has been set on tuples
-					if len(tuples) != 1 {
-						t.Fatalf("expected 1 tuple, got %d", len(tuples))
-					}
-					if tuples[0].Context == nil {
-						t.Fatal("expected Context on tuple but got nil")
-					}
-					ctxMap := *tuples[0].Context
-					if ctxMap["tenant_enabled"] != tc.expectedEnabled {
-						t.Errorf("expected tenant_enabled to be %t, got %v", tc.expectedEnabled, ctxMap["tenant_enabled"])
-					}
-					if ctxMap["user_tenant"] != orgID {
-						t.Errorf("expected user_tenant to be %q, got %v", orgID, ctxMap["user_tenant"])
-					}
-				}).
 				Return(batchReqMock).
 				Times(1)
 
-			metrics := &fakeCheckMetrics{}
+			metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "allow", "ok")
 			svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, tc.multitenancyEnabled, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 			resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -1714,8 +1649,13 @@ func TestExternalAuthzService_Check_Multitenancy(t *testing.T) {
 			if resp.Status.Code != int32(codes.OK) {
 				t.Errorf("expected status code %d, got %d", codes.OK, resp.Status.Code)
 			}
-			assertRecordCheck(t, metrics, "allow", "ok")
-			assertObserveCalls(t, metrics, 1, 1, 1)
+			reqBody := batchReqMock.GetBody()
+			if reqBody == nil || len(reqBody.Checks) != 1 {
+				t.Fatalf("expected captured BatchCheck body with 1 check, got %#v", reqBody)
+			}
+			if reqBody.Checks[0].Context != nil {
+				t.Errorf("expected nil Context on BatchCheck item, got %#v", reqBody.Checks[0].Context)
+			}
 		})
 	}
 }
@@ -1731,7 +1671,7 @@ func TestExternalAuthzService_Check_Multitenancy_MissingTenant(t *testing.T) {
 
 	accessToken := "test.access.token"
 	userSub := "alice@example.com"
-	claimsJSON, _ := json.Marshal(map[string]string{"sub": userSub, "org": "Canonical"})
+	claimsJSON, _ := json.Marshal(map[string]string{"sub": userSub, "tenant_id": "Canonical"})
 	idToken := newTestIDToken(t, claimsJSON)
 
 	tuples := []client.ClientBatchCheckItem{
@@ -1752,7 +1692,7 @@ func TestExternalAuthzService_Check_Multitenancy_MissingTenant(t *testing.T) {
 		Return(tuples, &rules.RuleWithTuples{Id: "rule-1", Tenant: nil}, nil).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 0, "error", "internal_error")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, true, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -1765,8 +1705,6 @@ func TestExternalAuthzService_Check_Multitenancy_MissingTenant(t *testing.T) {
 	if resp != nil {
 		t.Errorf("expected nil response, got %v", resp)
 	}
-	assertRecordCheck(t, metrics, "error", "internal_error")
-	assertObserveCalls(t, metrics, 1, 1, 0)
 }
 
 func TestExternalAuthzService_Check_MissingMatchedRule(t *testing.T) {
@@ -1780,7 +1718,7 @@ func TestExternalAuthzService_Check_MissingMatchedRule(t *testing.T) {
 
 	accessToken := "test.access.token"
 	userSub := "alice@example.com"
-	claimsJSON, _ := json.Marshal(map[string]string{"sub": userSub, "org": "Canonical"})
+	claimsJSON, _ := json.Marshal(map[string]string{"sub": userSub, "tenant_id": "Canonical"})
 	idToken := newTestIDToken(t, claimsJSON)
 
 	tuples := []client.ClientBatchCheckItem{
@@ -1801,7 +1739,7 @@ func TestExternalAuthzService_Check_MissingMatchedRule(t *testing.T) {
 		Return(tuples, nil, nil).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 0, "error", "internal_error")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -1817,8 +1755,6 @@ func TestExternalAuthzService_Check_MissingMatchedRule(t *testing.T) {
 	if resp != nil {
 		t.Errorf("expected nil response, got %v", resp)
 	}
-	assertRecordCheck(t, metrics, "error", "internal_error")
-	assertObserveCalls(t, metrics, 1, 1, 0)
 }
 
 // --- Dual Authentication & Machine Token (M2M) Tests -------------------------
@@ -1837,7 +1773,7 @@ func TestExternalAuthzService_Check_ConflictingCredentials(t *testing.T) {
 	mockSTS.EXPECT().ExchangeToken(gomock.Any(), gomock.Any()).Times(0)
 	mockVerifier.EXPECT().Verify(gomock.Any(), gomock.Any()).Times(0)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 0, 0, 0, "deny", "conflicting_credentials", "none")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -1865,8 +1801,6 @@ func TestExternalAuthzService_Check_ConflictingCredentials(t *testing.T) {
 	if deniedResp.Body != "conflicting credentials provided" {
 		t.Errorf("expected body %q, got %q", "conflicting credentials provided", deniedResp.Body)
 	}
-	assertRecordCheck(t, metrics, "deny", "conflicting_credentials", "none")
-	assertObserveCalls(t, metrics, 0, 0, 0)
 }
 
 func TestExternalAuthzService_Check_MachineBearerToken_Success(t *testing.T) {
@@ -1889,7 +1823,7 @@ func TestExternalAuthzService_Check_MachineBearerToken_Success(t *testing.T) {
 		Times(1)
 
 	// 2. Verifier parses STS JWT claims
-	claimsJSON, _ := json.Marshal(map[string]string{"sub": clientID, "org": "Canonical"})
+	claimsJSON, _ := json.Marshal(map[string]string{"sub": clientID, "tenant_id": "Canonical"})
 	mockVerifier.EXPECT().
 		Verify(gomock.Any(), stsAccessToken).
 		Return(newTestIDToken(t, claimsJSON), nil).
@@ -1915,7 +1849,11 @@ func TestExternalAuthzService_Check_MachineBearerToken_Success(t *testing.T) {
 		Return(&mockBatchCheckRequest{response: &batchCheckResult, err: nil}).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := authz.NewMockMetrics(ctrl)
+	metrics.EXPECT().ObserveSTSExchange("token", gomock.Any()).Times(1)
+	metrics.EXPECT().ObserveResourceMap(gomock.Any()).Times(1)
+	metrics.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+	metrics.EXPECT().RecordCheck("allow", "ok", "client_credentials", gomock.Any()).Times(1)
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -1947,11 +1885,6 @@ func TestExternalAuthzService_Check_MachineBearerToken_Success(t *testing.T) {
 		t.Errorf("expected header value %q, got %q", expectedAuthHeader, okResp.Headers[0].Header.Value)
 	}
 
-	assertRecordCheck(t, metrics, "allow", "ok", "client_credentials")
-	assertObserveCalls(t, metrics, 1, 1, 1)
-	if len(metrics.stsExchangeTypes) != 1 || metrics.stsExchangeTypes[0] != "token" {
-		t.Errorf("expected STS exchange type ['token'], got %v", metrics.stsExchangeTypes)
-	}
 }
 
 func TestExternalAuthzService_Check_MachineBearerToken_STSExchangeFailed(t *testing.T) {
@@ -1970,7 +1903,9 @@ func TestExternalAuthzService_Check_MachineBearerToken_STSExchangeFailed(t *test
 		Return(nil, errors.New("sts unavailable")).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := authz.NewMockMetrics(ctrl)
+	metrics.EXPECT().ObserveSTSExchange("token", gomock.Any()).Times(1)
+	metrics.EXPECT().RecordCheck("deny", "sts_exchange_failed", "client_credentials", gomock.Any()).Times(1)
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -1991,11 +1926,6 @@ func TestExternalAuthzService_Check_MachineBearerToken_STSExchangeFailed(t *test
 	}
 	if deniedResp.Body != "sts unavailable" {
 		t.Errorf("expected body %q, got %q", "sts unavailable", deniedResp.Body)
-	}
-	assertRecordCheck(t, metrics, "deny", "sts_exchange_failed", "client_credentials")
-	assertObserveCalls(t, metrics, 1, 0, 0)
-	if len(metrics.stsExchangeTypes) != 1 || metrics.stsExchangeTypes[0] != "token" {
-		t.Errorf("expected STS exchange type ['token'], got %v", metrics.stsExchangeTypes)
 	}
 }
 
@@ -2022,7 +1952,7 @@ func TestExternalAuthzService_Check_MachineBearerToken_InvalidSTSJWT(t *testing.
 		Return(newTestIDToken(t, []byte(`{}`)), nil).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "jwt_invalid", "client_credentials")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -2037,8 +1967,6 @@ func TestExternalAuthzService_Check_MachineBearerToken_InvalidSTSJWT(t *testing.
 	if resp.Status.Code != int32(codes.Unauthenticated) {
 		t.Errorf("expected status code %d, got %d", codes.Unauthenticated, resp.Status.Code)
 	}
-	assertRecordCheck(t, metrics, "deny", "jwt_invalid", "client_credentials")
-	assertObserveCalls(t, metrics, 1, 0, 0)
 }
 
 func TestExternalAuthzService_Check_MachineBearerToken_OpenFGADenied(t *testing.T) {
@@ -2083,7 +2011,7 @@ func TestExternalAuthzService_Check_MachineBearerToken_OpenFGADenied(t *testing.
 		Return(&mockBatchCheckRequest{response: &batchCheckResult, err: nil}).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "deny", "openfga_denied", "client_credentials")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	resp, err := svc.Check(context.Background(), buildCheckRequest(
@@ -2102,8 +2030,6 @@ func TestExternalAuthzService_Check_MachineBearerToken_OpenFGADenied(t *testing.
 	if deniedResp.Status.Code != envoyType.StatusCode_Forbidden {
 		t.Errorf("expected HTTP status %d, got %d", envoyType.StatusCode_Forbidden, deniedResp.Status.Code)
 	}
-	assertRecordCheck(t, metrics, "deny", "openfga_denied", "client_credentials")
-	assertObserveCalls(t, metrics, 1, 1, 1)
 }
 
 func TestExternalAuthzService_Check_MachineBearerToken_CaseInsensitiveAuthorizationHeader(t *testing.T) {
@@ -2147,7 +2073,7 @@ func TestExternalAuthzService_Check_MachineBearerToken_CaseInsensitiveAuthorizat
 		Return(&mockBatchCheckRequest{response: &batchCheckResult, err: nil}).
 		Times(1)
 
-	metrics := &fakeCheckMetrics{}
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "allow", "ok", "client_credentials")
 	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
 	// Note uppercase "AUTHORIZATION" and lowercase "bearer "
@@ -2163,7 +2089,6 @@ func TestExternalAuthzService_Check_MachineBearerToken_CaseInsensitiveAuthorizat
 	if resp.Status.Code != int32(codes.OK) {
 		t.Errorf("expected status code %d, got %d", codes.OK, resp.Status.Code)
 	}
-	assertRecordCheck(t, metrics, "allow", "ok", "client_credentials")
 }
 
 func TestExternalAuthzService_Check_LogsAuthorizationDecision_ClientCredentials(t *testing.T) {
@@ -2184,7 +2109,7 @@ func TestExternalAuthzService_Check_LogsAuthorizationDecision_ClientCredentials(
 		Return(&stsv1.ExchangeResponse{AccessToken: stsAccessToken}, nil).
 		Times(1)
 
-	claimsJSON, _ := json.Marshal(map[string]string{"sub": clientID, "org": "my-tenant"})
+	claimsJSON, _ := json.Marshal(map[string]string{"sub": clientID, "tenant_id": "my-tenant"})
 	mockVerifier.EXPECT().
 		Verify(gomock.Any(), stsAccessToken).
 		Return(newTestIDToken(t, claimsJSON), nil).
@@ -2232,5 +2157,700 @@ func TestExternalAuthzService_Check_LogsAuthorizationDecision_ClientCredentials(
 	}
 	if entry["result"] != "allow" {
 		t.Errorf("log result = %v, want %q", entry["result"], "allow")
+	}
+}
+
+// --- Contextual Groups (sts.v1.TokenClaims) Tests -----------------------------
+
+func TestExternalAuthzService_Check_ContextualGroups(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	accessToken := "sts.jwt.groups"
+	userSub := "u-alice-123"
+	claimsJSON, _ := json.Marshal(map[string]any{
+		"sub":          userSub,
+		"tenant_id":    "canonical",
+		"groups":       []string{"g-eng", "", "g-ops", "g-eng"},
+		"future_claim": "ignored",
+	})
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-1"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: accessToken}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), accessToken).
+		Return(newTestIDToken(t, claimsJSON), nil).
+		Times(1)
+
+	tuples := []client.ClientBatchCheckItem{
+		{User: "user:" + userSub, Relation: "can_view", Object: "generic-asset:1", CorrelationId: "0"},
+		{User: "user:" + userSub, Relation: "can_edit", Object: "generic-asset:2", CorrelationId: "1"},
+	}
+	tenant := "canonical"
+	mockResourceMapper.EXPECT().
+		Map(gomock.Any(), userSub, "GET", "/api/assets").
+		Return(tuples, &rules.RuleWithTuples{Id: "rule-assets", Tenant: &tenant}, nil).
+		Times(1)
+
+	resultMap := map[string]openfga.BatchCheckSingleResult{
+		"0": {Allowed: boolPtr(true)},
+		"1": {Allowed: boolPtr(true)},
+	}
+	batchReqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+	mockOpenFGA.EXPECT().
+		BatchCheck(gomock.Any()).
+		Return(batchReqMock).
+		Times(1)
+
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "allow", "ok", "cookie")
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, true, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-1"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.OK) {
+		t.Errorf("expected status OK, got %d", resp.Status.Code)
+	}
+	reqBody := batchReqMock.GetBody()
+	if reqBody == nil || len(reqBody.Checks) != len(tuples) {
+		t.Fatalf("expected captured BatchCheck body with %d checks, got %#v", len(tuples), reqBody)
+	}
+	wantContextual := []client.ClientContextualTupleKey{
+		{User: "user:" + userSub, Relation: "member", Object: "group:g-eng"},
+		{User: "user:" + userSub, Relation: "member", Object: "group:g-ops"},
+	}
+	for i, chk := range reqBody.Checks {
+		if chk.Context != nil {
+			t.Errorf("Checks[%d].Context = %#v, want nil", i, chk.Context)
+		}
+		if !reflect.DeepEqual(chk.ContextualTuples, wantContextual) {
+			t.Errorf("Checks[%d].ContextualTuples = %#v, want %#v", i, chk.ContextualTuples, wantContextual)
+		}
+	}
+}
+
+func TestExternalAuthzService_Check_NoGroupsOmitsContextualTuples(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	accessToken := "sts.jwt.no-groups"
+	userSub := "u-bob-456"
+	claimsJSON, _ := json.Marshal(map[string]any{
+		"sub":    userSub,
+		"groups": []string{},
+	})
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-2"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: accessToken}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), accessToken).
+		Return(newTestIDToken(t, claimsJSON), nil).
+		Times(1)
+
+	tuples := []client.ClientBatchCheckItem{
+		{User: "user:" + userSub, Relation: "can_view", Object: "generic-asset:1", CorrelationId: "0"},
+	}
+	mockResourceMapper.EXPECT().
+		Map(gomock.Any(), userSub, "GET", "/api/assets").
+		Return(tuples, &rules.RuleWithTuples{Id: "rule-assets"}, nil).
+		Times(1)
+
+	resultMap := map[string]openfga.BatchCheckSingleResult{"0": {Allowed: boolPtr(true)}}
+	batchReqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+	mockOpenFGA.EXPECT().
+		BatchCheck(gomock.Any()).
+		Return(batchReqMock).
+		Times(1)
+
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, nil, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-2"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.OK) {
+		t.Errorf("expected status OK, got %d", resp.Status.Code)
+	}
+	reqBody := batchReqMock.GetBody()
+	if reqBody == nil || len(reqBody.Checks) != 1 {
+		t.Fatalf("expected captured BatchCheck body with 1 check, got %#v", reqBody)
+	}
+	if reqBody.Checks[0].Context != nil {
+		t.Errorf("expected nil Context, got %#v", reqBody.Checks[0].Context)
+	}
+	if reqBody.Checks[0].ContextualTuples != nil {
+		t.Errorf("expected nil ContextualTuples, got %#v", reqBody.Checks[0].ContextualTuples)
+	}
+}
+
+func TestExternalAuthzService_Check_InvalidGroupsDeniedBeforeOpenFGA(t *testing.T) {
+	excessGroups := make([]string, 101)
+	for i := range excessGroups {
+		excessGroups[i] = fmt.Sprintf("g-%03d", i)
+	}
+
+	tests := []struct {
+		name   string
+		groups []string
+	}{
+		{name: "contains hash", groups: []string{"g-eng#member"}},
+		{name: "contains colon", groups: []string{"g:eng"}},
+		{name: "wildcard star", groups: []string{"*"}},
+		{name: "contains space", groups: []string{"g eng"}},
+		{name: "contains control char", groups: []string{"g\x00eng"}},
+		{name: "whitespace only", groups: []string{"   "}},
+		{name: "exceeds 250 bytes", groups: []string{strings.Repeat("a", 251)}},
+		{name: "exceeds 100 unique groups", groups: excessGroups},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+			mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+			mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+			mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+			claimsJSON, _ := json.Marshal(map[string]any{
+				"sub":    "u-alice",
+				"groups": tc.groups,
+			})
+
+			mockSTS.EXPECT().
+				ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-bad"}).
+				Return(&stsv1.ExchangeResponse{AccessToken: "jwt-bad"}, nil).
+				Times(1)
+			mockVerifier.EXPECT().
+				Verify(gomock.Any(), "jwt-bad").
+				Return(newTestIDToken(t, claimsJSON), nil).
+				Times(1)
+			mockResourceMapper.EXPECT().Map(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			mockOpenFGA.EXPECT().BatchCheck(gomock.Any()).Times(0)
+
+			metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "invalid_groups_claim", "cookie")
+			svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+
+			resp, err := svc.Check(context.Background(), buildCheckRequest(
+				map[string]string{"cookie": "session_id=sess-bad"}, "GET", "/api/assets",
+			))
+			if err != nil {
+				t.Fatalf("Check returned error: %v", err)
+			}
+			if resp.Status.Code != int32(codes.PermissionDenied) {
+				t.Errorf("expected PermissionDenied, got %d", resp.Status.Code)
+			}
+			if denied := resp.GetDeniedResponse(); denied == nil || denied.GetStatus().GetCode() != envoyType.StatusCode_Forbidden {
+				t.Errorf("expected HTTP 403 Forbidden, got %#v", denied)
+			}
+		})
+	}
+}
+
+func TestExternalAuthzService_Check_Exactly100GroupsAllowed(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	groups := make([]string, 100)
+	for i := range groups {
+		groups[i] = fmt.Sprintf("g-%03d", i)
+	}
+	// Append a duplicate to confirm deduplication happens before the 100-item cap.
+	groups = append(groups, "g-000")
+
+	claimsJSON, _ := json.Marshal(map[string]any{
+		"sub":    "u-alice",
+		"groups": groups,
+	})
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-100"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-100"}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), "jwt-100").
+		Return(newTestIDToken(t, claimsJSON), nil).
+		Times(1)
+
+	tuples := []client.ClientBatchCheckItem{
+		{User: "user:u-alice", Relation: "can_view", Object: "generic-asset:1", CorrelationId: "0"},
+	}
+	mockResourceMapper.EXPECT().
+		Map(gomock.Any(), "u-alice", "GET", "/api/assets").
+		Return(tuples, &rules.RuleWithTuples{Id: "rule-assets"}, nil).
+		Times(1)
+
+	resultMap := map[string]openfga.BatchCheckSingleResult{"0": {Allowed: boolPtr(true)}}
+	batchReqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+	mockOpenFGA.EXPECT().
+		BatchCheck(gomock.Any()).
+		Return(batchReqMock).
+		Times(1)
+
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, nil, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-100"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.OK) {
+		t.Errorf("expected OK, got %d", resp.Status.Code)
+	}
+	reqBody := batchReqMock.GetBody()
+	if reqBody == nil || len(reqBody.Checks) != 1 {
+		t.Fatalf("expected captured BatchCheck body with 1 check, got %#v", reqBody)
+	}
+	if reqBody.Checks[0].Context != nil {
+		t.Errorf("expected nil Context, got %#v", reqBody.Checks[0].Context)
+	}
+	if len(reqBody.Checks[0].ContextualTuples) != 100 {
+		t.Errorf("expected 100 deduplicated ContextualTuples, got %d", len(reqBody.Checks[0].ContextualTuples))
+	}
+}
+
+func TestExternalAuthzService_Check_AllEmptyGroupsOmitsContextualTuples(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	claimsJSON, _ := json.Marshal(map[string]any{
+		"sub":    "u-empty",
+		"groups": []string{"", ""},
+	})
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-empty"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-empty"}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), "jwt-empty").
+		Return(newTestIDToken(t, claimsJSON), nil).
+		Times(1)
+
+	tuples := []client.ClientBatchCheckItem{
+		{User: "user:u-empty", Relation: "can_view", Object: "generic-asset:1", CorrelationId: "0"},
+	}
+	mockResourceMapper.EXPECT().
+		Map(gomock.Any(), "u-empty", "GET", "/api/assets").
+		Return(tuples, &rules.RuleWithTuples{Id: "rule-assets"}, nil).
+		Times(1)
+
+	resultMap := map[string]openfga.BatchCheckSingleResult{"0": {Allowed: boolPtr(true)}}
+	batchReqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+	mockOpenFGA.EXPECT().
+		BatchCheck(gomock.Any()).
+		Return(batchReqMock).
+		Times(1)
+
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, nil, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-empty"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.OK) {
+		t.Errorf("expected OK, got %d", resp.Status.Code)
+	}
+	reqBody := batchReqMock.GetBody()
+	if reqBody == nil || len(reqBody.Checks) != 1 {
+		t.Fatalf("expected captured BatchCheck body with 1 check, got %#v", reqBody)
+	}
+	if reqBody.Checks[0].Context != nil {
+		t.Errorf("expected nil Context, got %#v", reqBody.Checks[0].Context)
+	}
+	if reqBody.Checks[0].ContextualTuples != nil {
+		t.Errorf("expected nil ContextualTuples, got %#v", reqBody.Checks[0].ContextualTuples)
+	}
+}
+
+func TestExternalAuthzService_Check_RFC7519ArrayAudAndFractionalIat(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	claimsJSON := []byte(`{
+		"sub": "u-rfc",
+		"aud": ["internal-services", "secondary"],
+		"iat": 1700000000.5,
+		"exp": 1700003600.25,
+		"tenant_id": "canonical",
+		"groups": ["g-eng"]
+	}`)
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-rfc"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-rfc"}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), "jwt-rfc").
+		Return(newTestIDToken(t, claimsJSON), nil).
+		Times(1)
+
+	tuples := []client.ClientBatchCheckItem{
+		{User: "user:u-rfc", Relation: "can_view", Object: "generic-asset:1", CorrelationId: "0"},
+	}
+	tenant := "canonical"
+	mockResourceMapper.EXPECT().
+		Map(gomock.Any(), "u-rfc", "GET", "/api/assets").
+		Return(tuples, &rules.RuleWithTuples{Id: "rule-assets", Tenant: &tenant}, nil).
+		Times(1)
+
+	resultMap := map[string]openfga.BatchCheckSingleResult{"0": {Allowed: boolPtr(true)}}
+	batchReqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+	mockOpenFGA.EXPECT().
+		BatchCheck(gomock.Any()).
+		Return(batchReqMock).
+		Times(1)
+
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, true, nil, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-rfc"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.OK) {
+		t.Errorf("expected OK, got %d", resp.Status.Code)
+	}
+	reqBody := batchReqMock.GetBody()
+	if reqBody == nil || len(reqBody.Checks) != 1 {
+		t.Fatalf("expected captured BatchCheck body with 1 check, got %#v", reqBody)
+	}
+	if reqBody.Checks[0].Context != nil {
+		t.Errorf("expected nil Context, got %#v", reqBody.Checks[0].Context)
+	}
+	want := []client.ClientContextualTupleKey{
+		{User: "user:u-rfc", Relation: "member", Object: "group:g-eng"},
+	}
+	if !reflect.DeepEqual(reqBody.Checks[0].ContextualTuples, want) {
+		t.Errorf("ContextualTuples = %#v, want %#v", reqBody.Checks[0].ContextualTuples, want)
+	}
+}
+
+func TestExternalAuthzService_Check_InvalidGroupsJSONTypeDenied(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-badtype"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-badtype"}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), "jwt-badtype").
+		Return(newTestIDToken(t, []byte(`{"sub":"u-1","groups":"not-an-array"}`)), nil).
+		Times(1)
+	mockResourceMapper.EXPECT().Map(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockOpenFGA.EXPECT().BatchCheck(gomock.Any()).Times(0)
+
+	logger, buf := debugCapturingLogger(t)
+	metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "jwt_invalid", "cookie")
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, logger, noop.NewTracerProvider().Tracer("test"))
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-badtype"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.Unauthenticated) {
+		t.Errorf("expected Unauthenticated, got %d", resp.Status.Code)
+	}
+	if strings.Contains(buf.String(), "not-an-array") {
+		t.Errorf("expected raw claim value not to be logged, got %s", buf.String())
+	}
+}
+
+func TestExternalAuthzService_Check_MachineBearerToken_WithGroups(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	clientID := "svc-worker"
+	claimsJSON, _ := json.Marshal(map[string]any{
+		"sub":       clientID,
+		"client_id": clientID,
+		"groups":    []string{"g-service"},
+	})
+
+	mockSTS.EXPECT().
+		ExchangeToken(gomock.Any(), &stsv1.ExchangeTokenRequest{Token: "raw-m2m"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: "sts-m2m"}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), "sts-m2m").
+		Return(newTestIDToken(t, claimsJSON), nil).
+		Times(1)
+
+	tuples := []client.ClientBatchCheckItem{
+		{User: "user:" + clientID, Relation: "can_view", Object: "generic-asset:1", CorrelationId: "0"},
+	}
+	mockResourceMapper.EXPECT().
+		Map(gomock.Any(), clientID, "GET", "/api/assets").
+		Return(tuples, &rules.RuleWithTuples{Id: "rule-assets"}, nil).
+		Times(1)
+
+	resultMap := map[string]openfga.BatchCheckSingleResult{"0": {Allowed: boolPtr(true)}}
+	batchReqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+	mockOpenFGA.EXPECT().
+		BatchCheck(gomock.Any()).
+		Return(batchReqMock).
+		Times(1)
+
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, nil, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"authorization": "Bearer raw-m2m"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.OK) {
+		t.Errorf("expected OK, got %d", resp.Status.Code)
+	}
+	reqBody := batchReqMock.GetBody()
+	if reqBody == nil || len(reqBody.Checks) != 1 {
+		t.Fatalf("expected captured BatchCheck body with 1 check, got %#v", reqBody)
+	}
+	if reqBody.Checks[0].Context != nil {
+		t.Errorf("expected nil Context, got %#v", reqBody.Checks[0].Context)
+	}
+	want := []client.ClientContextualTupleKey{
+		{User: "user:" + clientID, Relation: "member", Object: "group:g-service"},
+	}
+	if !reflect.DeepEqual(reqBody.Checks[0].ContextualTuples, want) {
+		t.Errorf("ContextualTuples = %#v, want %#v", reqBody.Checks[0].ContextualTuples, want)
+	}
+}
+
+func TestExternalAuthzService_Check_GroupIDMaxBoundaryAccepted(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	maxID := strings.Repeat("a", 250)
+	claimsJSON, _ := json.Marshal(map[string]any{
+		"sub":    "u-boundary",
+		"groups": []string{maxID},
+	})
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-250"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-250"}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), "jwt-250").
+		Return(newTestIDToken(t, claimsJSON), nil).
+		Times(1)
+
+	tuples := []client.ClientBatchCheckItem{
+		{User: "user:u-boundary", Relation: "can_view", Object: "generic-asset:1", CorrelationId: "0"},
+	}
+	mockResourceMapper.EXPECT().
+		Map(gomock.Any(), "u-boundary", "GET", "/api/assets").
+		Return(tuples, &rules.RuleWithTuples{Id: "rule-assets"}, nil).
+		Times(1)
+
+	resultMap := map[string]openfga.BatchCheckSingleResult{"0": {Allowed: boolPtr(true)}}
+	batchReqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+	mockOpenFGA.EXPECT().
+		BatchCheck(gomock.Any()).
+		Return(batchReqMock).
+		Times(1)
+
+	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "allow", "ok", "cookie")
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-250"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.OK) {
+		t.Errorf("expected OK, got %d", resp.Status.Code)
+	}
+	reqBody := batchReqMock.GetBody()
+	if reqBody == nil || len(reqBody.Checks) != 1 {
+		t.Fatalf("expected captured BatchCheck body with 1 check, got %#v", reqBody)
+	}
+	if reqBody.Checks[0].Context != nil {
+		t.Errorf("expected nil Context, got %#v", reqBody.Checks[0].Context)
+	}
+	want := []client.ClientContextualTupleKey{
+		{User: "user:u-boundary", Relation: "member", Object: "group:" + maxID},
+	}
+	if !reflect.DeepEqual(reqBody.Checks[0].ContextualTuples, want) {
+		t.Errorf("ContextualTuples = %#v, want %#v", reqBody.Checks[0].ContextualTuples, want)
+	}
+}
+
+func TestExternalAuthzService_Check_InvalidGroupsLogsWarnWithSubjectAndRedactsGroup(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	claimsJSON, _ := json.Marshal(map[string]any{
+		"sub":       "u-alice",
+		"tenant_id": "canonical",
+		"groups":    []string{"Cloud Admins"},
+	})
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-warn"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-warn"}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), "jwt-warn").
+		Return(newTestIDToken(t, claimsJSON), nil).
+		Times(1)
+	mockResourceMapper.EXPECT().Map(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockOpenFGA.EXPECT().BatchCheck(gomock.Any()).Times(0)
+
+	logger, buf := testutil.CapturingLogger(t)
+	metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "invalid_groups_claim", "cookie")
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, true, metrics, logger, noop.NewTracerProvider().Tracer("test"))
+
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-warn"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.PermissionDenied) {
+		t.Errorf("expected PermissionDenied, got %d", resp.Status.Code)
+	}
+	if strings.Contains(buf.String(), "Cloud Admins") {
+		t.Errorf("expected raw group name to be redacted from logs, got %s", buf.String())
+	}
+	entries := decodeLogLines(t, buf)
+	var sawWarn, sawDecision bool
+	for _, e := range entries {
+		if e["msg"] == "Invalid groups claim in STS JWT" && e["level"] == "WARN" {
+			sawWarn = true
+			if e["subject"] != "u-alice" || e["tenant"] != "canonical" {
+				t.Errorf("unexpected warn attributes: %+v", e)
+			}
+		}
+		if e["msg"] == "Authorization decision" && e["reason"] == "invalid_groups_claim" && e["subject"] == "u-alice" && e["tenant"] == "canonical" {
+			sawDecision = true
+		}
+	}
+	if !sawWarn || !sawDecision {
+		t.Errorf("expected both WARN log and Authorization decision log with subject/tenant, got %+v", entries)
+	}
+}
+
+func TestExternalAuthzService_Check_DuplicateJSONKeyRejectedWithRFC7519Claims(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	rawDup := []byte(`{"sub":"u-1","aud":["internal"],"groups":["g-safe"],"groups":["g-other"]}`)
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-dup"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-dup"}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), "jwt-dup").
+		Return(newTestIDToken(t, rawDup), nil).
+		Times(1)
+	mockResourceMapper.EXPECT().Map(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockOpenFGA.EXPECT().BatchCheck(gomock.Any()).Times(0)
+
+	metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "jwt_invalid", "cookie")
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-dup"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.Unauthenticated) {
+		t.Errorf("expected Unauthenticated on duplicate key, got %d", resp.Status.Code)
+	}
+}
+
+func TestExternalAuthzService_Check_EmptySubClaimDenied(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
+	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
+	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
+	mockVerifier := authz.NewMockoidcVerifier(ctrl)
+
+	mockSTS.EXPECT().
+		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-nosub"}).
+		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-nosub"}, nil).
+		Times(1)
+	mockVerifier.EXPECT().
+		Verify(gomock.Any(), "jwt-nosub").
+		Return(newTestIDToken(t, []byte(`{"sub":"","tenant_id":"canonical"}`)), nil).
+		Times(1)
+	mockResourceMapper.EXPECT().Map(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	mockOpenFGA.EXPECT().BatchCheck(gomock.Any()).Times(0)
+
+	metrics := newMockCheckMetrics(ctrl, 1, 0, 0, "deny", "jwt_invalid", "cookie")
+	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, false, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+	resp, err := svc.Check(context.Background(), buildCheckRequest(
+		map[string]string{"cookie": "session_id=sess-nosub"}, "GET", "/api/assets",
+	))
+	if err != nil {
+		t.Fatalf("Check failed: %v", err)
+	}
+	if resp.Status.Code != int32(codes.Unauthenticated) {
+		t.Errorf("expected Unauthenticated on empty sub, got %d", resp.Status.Code)
 	}
 }

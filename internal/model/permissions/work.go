@@ -4,6 +4,7 @@
 package permissions
 
 import (
+	"fmt"
 	"strings"
 	"time"
 )
@@ -90,4 +91,14 @@ func FormatSubject(baseSubject string, userSetRelation *string) string {
 		return baseSubject + "#" + *userSetRelation
 	}
 	return baseSubject
+}
+
+// ValidatePersistedObject rejects persisted tuple operations whose target object
+// uses the core "group" type (core group memberships are ephemeral contextual
+// tuples derived from STS TokenClaims.groups).
+func ValidatePersistedObject(object string) error {
+	if typ, _, ok := strings.Cut(object, ":"); ok && typ == "group" {
+		return fmt.Errorf("persisted tuples targeting core type %q are forbidden; group memberships are contextual-only", typ)
+	}
+	return nil
 }

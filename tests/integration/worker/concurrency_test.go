@@ -29,11 +29,11 @@ func TestWorker_ParallelConcurrency(t *testing.T) {
 	for i := 0; i < totalRows; i++ {
 		idem := fmt.Sprintf("worker-conc-%d-%s", i, suffix)
 		subject := fmt.Sprintf("user:u-%d-%s", i, suffix)
-		insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "member", "group:g1"))
+		insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "viewer", "generic-asset:a1"))
 	}
 
 	applier := &fakeApplier{}
-	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 10, false, nil, suite.TestLogger)
+	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 10, nil, suite.TestLogger)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -96,7 +96,7 @@ func TestWorker_ParallelConcurrency(t *testing.T) {
 	subjPattern := fmt.Sprintf("user:u-%%-%s", suffix)
 	var tupleCount int
 	err := pool.QueryRow(context.Background(),
-		`SELECT count(*) FROM authorization_tuples WHERE relation = 'member' AND object = 'group:g1' AND subject LIKE $1`,
+		`SELECT count(*) FROM authorization_tuples WHERE relation = 'viewer' AND object = 'generic-asset:a1' AND subject LIKE $1`,
 		subjPattern,
 	).Scan(&tupleCount)
 	if err != nil {
