@@ -133,6 +133,13 @@ func runSeedCmd(cmd *cobra.Command, args []string) error {
 
 	logger.Info("Database seeding run completed", "total_files", len(seedFiles), "succeeded", succeeded, "skipped", skipped, "failed", failed)
 
+	mgmtRepo := repository.NewPostgresManagementRepository(pgClient, nil)
+	if err := mgmtRepo.EnsureSystemRoles(cmd.Context(), ""); err != nil {
+		logger.Error("Failed to ensure global system roles", "error", err)
+		return fmt.Errorf("ensuring global system roles failed: %w", err)
+	}
+	logger.Info("Ensured global system roles")
+
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
 	defer shutdownCancel()
 

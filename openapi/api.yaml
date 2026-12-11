@@ -140,6 +140,11 @@ components:
                 role:
                     $ref: '#/components/schemas/v1Role'
             type: object
+        v1GetRoleTypeResponse:
+            properties:
+                roleType:
+                    $ref: '#/components/schemas/v1RoleType'
+            type: object
         v1IngestPermissionUpdateResponse:
             description: |-
                 IngestPermissionUpdateResponse is returned when a permission-update envelope
@@ -168,6 +173,13 @@ components:
                 permissions:
                     items:
                         $ref: '#/components/schemas/v1GetPermissionsResponse'
+                    type: array
+            type: object
+        v1ListRoleTypesResponse:
+            properties:
+                roleTypes:
+                    items:
+                        $ref: '#/components/schemas/v1RoleType'
                     type: array
             type: object
         v1ListRolesResponse:
@@ -257,6 +269,24 @@ components:
                     format: date-time
                     type: string
             type: object
+        v1ResourceEventOp:
+            default: RESOURCE_EVENT_OP_UNSPECIFIED
+            description: ResourceEventOp identifies the lifecycle operation for a resource event.
+            enum:
+                - RESOURCE_EVENT_OP_UNSPECIFIED
+                - RESOURCE_EVENT_OP_CREATED
+                - RESOURCE_EVENT_OP_DELETED
+            type: string
+        v1ResourceLifecycleEvent:
+            description: |-
+                ResourceLifecycleEvent represents a resource creation or deletion event
+                used to backfill or clean up role-type permissions.
+            properties:
+                object:
+                    type: string
+                op:
+                    $ref: '#/components/schemas/v1ResourceEventOp'
+            type: object
         v1Role:
             description: Role describes a named authorization grouping in a tenant.
             properties:
@@ -265,15 +295,47 @@ components:
                     type: string
                 description:
                     type: string
+                isSystem:
+                    type: boolean
                 name:
                     type: string
                 roleId:
                     type: string
+                roleTypes:
+                    items:
+                        type: string
+                    type: array
                 tenant:
                     type: string
                 updatedAt:
                     format: date-time
                     type: string
+            type: object
+        v1RoleType:
+            properties:
+                description:
+                    type: string
+                id:
+                    type: string
+                isBuiltin:
+                    type: boolean
+                rules:
+                    items:
+                        $ref: '#/components/schemas/v1RoleTypeRule'
+                    type: array
+                service:
+                    type: string
+                slug:
+                    type: string
+            type: object
+        v1RoleTypeRule:
+            properties:
+                objectResourceType:
+                    type: string
+                relations:
+                    items:
+                        type: string
+                    type: array
             type: object
         v1UpsertRoleResponse:
             properties:
@@ -488,6 +550,47 @@ paths:
             summary: |-
                 ListAvailablePermissions returns the assignable permission catalog from
                 the active authorization model, excluding computed-only relations.
+            tags:
+                - RebacManagementService
+    /api/v1/role-types:
+        get:
+            operationId: ListRoleTypes
+            parameters:
+                - in: query
+                  name: service
+                  schema:
+                    type: string
+                - in: query
+                  name: resourceType
+                  schema:
+                    type: string
+            responses:
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: ListRoleTypes returns role types, optionally filtered by service and/or resource type.
+            tags:
+                - RebacManagementService
+    /api/v1/role-types/{slug}:
+        get:
+            operationId: GetRoleType
+            parameters:
+                - in: path
+                  name: slug
+                  required: true
+                  schema:
+                    type: string
+            responses:
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: GetRoleType returns a single role type by slug.
             tags:
                 - RebacManagementService
     /api/v1/roles:

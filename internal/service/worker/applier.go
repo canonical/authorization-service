@@ -5,11 +5,16 @@ package worker
 
 import (
 	"context"
+	"time"
 
 	"github.com/openfga/go-sdk/client"
 
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 )
+
+// maxTuplesPerWrite is OpenFGA's maximum combined write+delete batch size per
+// Write request.
+const maxTuplesPerWrite = 100
 
 // openFGAApplier is the production TupleApplier: it issues transactional Writes
 // to OpenFGA carrying the batch of writes and deletes for one work row. Batches
@@ -20,16 +25,24 @@ import (
 // the same logical event (on retry or stale-row reclaim) never produces an
 // inconsistent tuple state. The authorization model ID is specified explicitly,
 // as recommended for consistency and performance.
-const maxTuplesPerWrite = 100
-
 type openFGAApplier struct {
 	fga     openfga.OpenFGAClientInterface
 	modelID string
+	metrics ApplierMetrics
 }
 
-// NewOpenFGAApplier constructs the production TupleApplier.
+// NewOpenFGAApplier constructs the production TupleApplier with no-op metrics.
 func NewOpenFGAApplier(fga openfga.OpenFGAClientInterface, modelID string) TupleApplier {
-	return &openFGAApplier{fga: fga, modelID: modelID}
+	return NewOpenFGAApplierWithMetrics(fga, modelID, nil)
+}
+
+// NewOpenFGAApplierWithMetrics constructs the production TupleApplier with
+// chunk write instrumentation. If metrics is nil a no-op is used.
+func NewOpenFGAApplierWithMetrics(fga openfga.OpenFGAClientInterface, modelID string, metrics ApplierMetrics) TupleApplier {
+	if metrics == nil {
+		metrics = NoopMetrics{}
+	}
+	return &openFGAApplier{fga: fga, modelID: modelID, metrics: metrics}
 }
 
 // ApplyTuples applies the batch to OpenFGA in bounded chunks. An empty batch is
@@ -58,6 +71,9 @@ func (a *openFGAApplier) writeBatch(ctx context.Context, writes []client.ClientT
 				OnMissingDeletes:  client.CLIENT_WRITE_REQUEST_ON_MISSING_DELETES_IGNORE,
 			},
 		})
+
+	start := time.Now()
 	_, err := a.fga.WriteExecute(req)
+	a.metrics.ObserveChunkWrite(len(writes)+len(deletes), err, time.Since(start))
 	return err
 }

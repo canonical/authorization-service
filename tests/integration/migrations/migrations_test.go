@@ -52,6 +52,10 @@ func TestMigrations_Lifecycle(t *testing.T) {
 		"roles",
 		"user_roles",
 		"group_roles",
+		"role_types",
+		"role_role_types",
+		"role_type_mappings",
+		"authorization_resources",
 	}
 
 	for _, tbl := range expectedTables {
@@ -76,6 +80,26 @@ func TestMigrations_Lifecycle(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, exists, "enum type %s should exist after goose Up", enumName)
 	}
+
+	var builtinSlugs []string
+	rows, err := db.QueryContext(ctx, `SELECT slug FROM role_types WHERE is_builtin = true ORDER BY slug`)
+	require.NoError(t, err)
+	for rows.Next() {
+		var slug string
+		require.NoError(t, rows.Scan(&slug))
+		builtinSlugs = append(builtinSlugs, slug)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	assert.Equal(t, []string{"admin", "editor", "viewer"}, builtinSlugs)
+
+	var isSystemExists bool
+	err = db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'roles' AND column_name = 'is_system'
+	)`).Scan(&isSystemExists)
+	require.NoError(t, err)
+	assert.True(t, isSystemExists, "roles.is_system column should exist after goose Up")
 
 	// --- Phase 2: Migrate DOWN to 0 (revert all migrations) ---
 	t.Log("Phase 2: Running goose DownToContext to version 0...")
@@ -114,4 +138,9 @@ func TestMigrations_Lifecycle(t *testing.T) {
 		VALUES ('00000000-0000-0000-0000-000000000001', 'test-service', 'Test Description', 'Canonical')
 	`)
 	require.NoError(t, err, "insert into federated_service failed after Re-Up")
+
+	var reUpRoleTypeCount int
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM role_types WHERE is_builtin = true`).Scan(&reUpRoleTypeCount)
+	require.NoError(t, err)
+	assert.Equal(t, 3, reUpRoleTypeCount, "built-in role_types should be seeded after Re-Up")
 }

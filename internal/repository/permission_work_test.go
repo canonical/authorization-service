@@ -327,3 +327,174 @@ func TestPermissionWork_RecordProcessed_PayloadReadFailure(t *testing.T) {
 		t.Fatal("expected payload read failure to abort bookkeeping")
 	}
 }
+func TestPermissionWork_ServiceOwnsBackfillType(t *testing.T) {
+	mockDB, pool := setupWorkMocks(t)
+	metrics := &fakeQueryMetrics{}
+	repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
+
+	mockDB.EXPECT().
+		QueryRow(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) interface{} {
+			pool.ExpectQuery("FROM role_type_mappings rtm").
+				WithArgs("svc-x", "svc-x/contract").
+				WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(true))
+			return pool.QueryRow(ctx, query, args...)
+		})
+
+	owns, err := repo.ServiceOwnsBackfillType(context.Background(), "svc-x", "svc-x/contract")
+	if err != nil || !owns {
+		t.Fatalf("ServiceOwnsBackfillType() = (%v, %v), want (true, nil)", owns, err)
+	}
+	assertObserveQuery(t, metrics, "service_owns_backfill_type", false)
+}
+
+func TestPermissionWork_ServiceOwnsResource(t *testing.T) {
+	mockDB, pool := setupWorkMocks(t)
+	metrics := &fakeQueryMetrics{}
+	repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
+
+	mockDB.EXPECT().
+		QueryRow(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) interface{} {
+			pool.ExpectQuery("FROM authorization_resources").
+				WithArgs("300", "svc-x", "svc-x/contract", "1").
+				WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(true))
+			return pool.QueryRow(ctx, query, args...)
+		})
+
+	owns, err := repo.ServiceOwnsResource(context.Background(), "300", "svc-x", "svc-x/contract", "1")
+	if err != nil || !owns {
+		t.Fatalf("ServiceOwnsResource() = (%v, %v), want (true, nil)", owns, err)
+	}
+	assertObserveQuery(t, metrics, "service_owns_resource", false)
+}
+
+func TestPermissionWork_ListBackfillGrants(t *testing.T) {
+	mockDB, pool := setupWorkMocks(t)
+	metrics := &fakeQueryMetrics{}
+	repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
+
+	rows := pgxmock.NewRows([]string{"id", "relation"}).
+		AddRow("role-1", "can_delete").
+		AddRow("role-2", "can_edit")
+
+	mockDB.EXPECT().
+		Query(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+			pool.ExpectQuery("FROM roles r").
+				WithArgs("svc-x", "svc-x/contract", "300").
+				WillReturnRows(rows)
+			return pool.Query(ctx, query, args...)
+		})
+
+	grants, err := repo.ListBackfillGrants(context.Background(), "svc-x", "svc-x/contract", "300")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(grants) != 2 || grants[0].RoleID != "role-1" || grants[0].Relation != "can_delete" {
+		t.Fatalf("unexpected grants: %+v", grants)
+	}
+	assertObserveQuery(t, metrics, "list_backfill_grants", false)
+}
+
+func TestPermissionWork_RecordResourceProcessed(t *testing.T) {
+	mockDB, pool := setupWorkMocks(t)
+	metrics := &fakeQueryMetrics{}
+	repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
+
+	mockDB.EXPECT().
+		Begin(gomock.Any()).
+		DoAndReturn(func(ctx context.Context) (interface{}, error) {
+			pool.ExpectBegin()
+			pool.ExpectQuery("SELECT payload FROM permission_update_work").
+				WithArgs("row-1").
+				WillReturnRows(pgxmock.NewRows([]string{"payload"}).AddRow([]byte(nil)))
+			pool.ExpectExec("INSERT INTO authorization_tuples").
+				WithArgs(pgxmock.AnyArg(), "svc-x", "role:r1", pgxmock.AnyArg(), "can_edit", "svc-x/contract:1", "").
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			pool.ExpectExec("DELETE FROM authorization_tuples").
+				WithArgs("svc-x/contract:2", "can_view", "user:u1").
+				WillReturnResult(pgxmock.NewResult("DELETE", 1))
+			pool.ExpectExec("INSERT INTO authorization_resources").
+				WithArgs("300", "svc-x", "svc-x/contract", "1").
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			pool.ExpectExec("DELETE FROM authorization_resources").
+				WithArgs("300", "svc-x", "svc-x/contract", "2").
+				WillReturnResult(pgxmock.NewResult("DELETE", 1))
+			pool.ExpectExec("UPDATE permission_update_work").
+				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+			pool.ExpectCommit()
+			return pool.Begin(ctx)
+		})
+
+	err := repo.RecordResourceProcessed(
+		context.Background(),
+		"row-1",
+		"svc-x",
+		[]permissions.Tuple{{Subject: "role:r1#assignee", Relation: "can_edit", Object: "svc-x/contract:1"}},
+		[]permissions.Tuple{{Subject: "user:u1", Relation: "can_view", Object: "svc-x/contract:2"}},
+		[]permissions.ResourceRecord{{Tenant: "300", Service: "svc-x", ObjectType: "svc-x/contract", ObjectID: "1"}},
+		[]permissions.ResourceRecord{{Tenant: "300", Service: "svc-x", ObjectType: "svc-x/contract", ObjectID: "2"}},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertObserveQuery(t, metrics, "record_resource_processed", false)
+}
+
+func TestPermissionWork_ListResourcesForBackfill(t *testing.T) {
+	t.Run("all tenants keyset pagination", func(t *testing.T) {
+		mockDB, pool := setupWorkMocks(t)
+		metrics := &fakeQueryMetrics{}
+		repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
+
+		rows := pgxmock.NewRows([]string{"seq_id", "tenant", "service", "object_type", "object_id"}).
+			AddRow(int64(1), "300", "svc-x", "svc-x/contract", "c1").
+			AddRow(int64(2), "301", "svc-x", "svc-x/contract", "c2").
+			AddRow(int64(3), "302", "svc-x", "svc-x/contract", "c3")
+
+		mockDB.EXPECT().
+			Query(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+				pool.ExpectQuery("FROM authorization_resources").
+					WithArgs("svc-x", int64(0), 3).
+					WillReturnRows(rows)
+				return pool.Query(ctx, query, args...)
+			})
+
+		recs, next, err := repo.ListResourcesForBackfill(context.Background(), "svc-x", "", 0, 2)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(recs) != 2 || next != 2 {
+			t.Fatalf("got (%d recs, next=%d), want (2, 2)", len(recs), next)
+		}
+		assertObserveQuery(t, metrics, "list_resources_for_backfill", false)
+	})
+
+	t.Run("tenant filtered", func(t *testing.T) {
+		mockDB, pool := setupWorkMocks(t)
+		repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+
+		rows := pgxmock.NewRows([]string{"seq_id", "tenant", "service", "object_type", "object_id"}).
+			AddRow(int64(5), "300", "svc-x", "svc-x/contract", "c5")
+
+		mockDB.EXPECT().
+			Query(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+				pool.ExpectQuery("FROM authorization_resources").
+					WithArgs("svc-x", "300", int64(0), 26).
+					WillReturnRows(rows)
+				return pool.Query(ctx, query, args...)
+			})
+
+		recs, next, err := repo.ListResourcesForBackfill(context.Background(), "svc-x", "300", 0, 25)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(recs) != 1 || next != 0 || recs[0].ObjectID != "c5" {
+			t.Fatalf("unexpected result: (%+v, next=%d)", recs, next)
+		}
+	})
+}

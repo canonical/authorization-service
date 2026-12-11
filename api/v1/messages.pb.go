@@ -75,6 +75,56 @@ func (PermissionOp) EnumDescriptor() ([]byte, []int) {
 	return file_v1_messages_proto_rawDescGZIP(), []int{0}
 }
 
+// ResourceEventOp identifies the lifecycle operation for a resource event.
+type ResourceEventOp int32
+
+const (
+	ResourceEventOp_RESOURCE_EVENT_OP_UNSPECIFIED ResourceEventOp = 0
+	ResourceEventOp_RESOURCE_EVENT_OP_CREATED     ResourceEventOp = 1
+	ResourceEventOp_RESOURCE_EVENT_OP_DELETED     ResourceEventOp = 2
+)
+
+// Enum value maps for ResourceEventOp.
+var (
+	ResourceEventOp_name = map[int32]string{
+		0: "RESOURCE_EVENT_OP_UNSPECIFIED",
+		1: "RESOURCE_EVENT_OP_CREATED",
+		2: "RESOURCE_EVENT_OP_DELETED",
+	}
+	ResourceEventOp_value = map[string]int32{
+		"RESOURCE_EVENT_OP_UNSPECIFIED": 0,
+		"RESOURCE_EVENT_OP_CREATED":     1,
+		"RESOURCE_EVENT_OP_DELETED":     2,
+	}
+)
+
+func (x ResourceEventOp) Enum() *ResourceEventOp {
+	p := new(ResourceEventOp)
+	*p = x
+	return p
+}
+
+func (x ResourceEventOp) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ResourceEventOp) Descriptor() protoreflect.EnumDescriptor {
+	return file_v1_messages_proto_enumTypes[1].Descriptor()
+}
+
+func (ResourceEventOp) Type() protoreflect.EnumType {
+	return &file_v1_messages_proto_enumTypes[1]
+}
+
+func (x ResourceEventOp) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ResourceEventOp.Descriptor instead.
+func (ResourceEventOp) EnumDescriptor() ([]byte, []int) {
+	return file_v1_messages_proto_rawDescGZIP(), []int{1}
+}
+
 // IngestPermissionUpdateResponse is returned when a permission-update envelope
 // has been durably persisted or recognized as a duplicate.
 type IngestPermissionUpdateResponse struct {
@@ -115,16 +165,17 @@ func (*IngestPermissionUpdateResponse) Descriptor() ([]byte, []int) {
 
 // Permission update event published by federated services to permissions.<service>
 type PermissionUpdateEnvelope struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Version        string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`                      // payload schema version
-	Service        string                 `protobuf:"bytes,2,opt,name=service,proto3" json:"service,omitempty"`                      // service slug/name
-	MessageId      string                 `protobuf:"bytes,3,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"` // reference to this message to be used in case of errors
-	IdempotencyKey string                 `protobuf:"bytes,4,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	EventTime      *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=event_time,json=eventTime,proto3" json:"event_time,omitempty"`                   // business time of the event (producer)
-	IngestionTime  *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=ingestion_time,json=ingestionTime,proto3" json:"ingestion_time,omitempty"`       // populated by Authorization-service listener at ingestion
-	CorrelationId  *string                `protobuf:"bytes,7,opt,name=correlation_id,json=correlationId,proto3,oneof" json:"correlation_id,omitempty"` // optional trace/correlation id
-	Operations     []*PermissionOperation `protobuf:"bytes,8,rep,name=operations,proto3" json:"operations,omitempty"`                                  // list of atomic operations to apply
-	Tenant         *string                `protobuf:"bytes,9,opt,name=tenant,proto3,oneof" json:"tenant,omitempty"`                                    // optional target tenant scope (defaults to "" global)
+	state          protoimpl.MessageState    `protogen:"open.v1"`
+	Version        string                    `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`                      // payload schema version
+	Service        string                    `protobuf:"bytes,2,opt,name=service,proto3" json:"service,omitempty"`                      // service slug/name
+	MessageId      string                    `protobuf:"bytes,3,opt,name=message_id,json=messageId,proto3" json:"message_id,omitempty"` // reference to this message to be used in case of errors
+	IdempotencyKey string                    `protobuf:"bytes,4,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	EventTime      *timestamppb.Timestamp    `protobuf:"bytes,5,opt,name=event_time,json=eventTime,proto3" json:"event_time,omitempty"`                   // business time of the event (producer)
+	IngestionTime  *timestamppb.Timestamp    `protobuf:"bytes,6,opt,name=ingestion_time,json=ingestionTime,proto3" json:"ingestion_time,omitempty"`       // populated by Authorization-service listener at ingestion
+	CorrelationId  *string                   `protobuf:"bytes,7,opt,name=correlation_id,json=correlationId,proto3,oneof" json:"correlation_id,omitempty"` // optional trace/correlation id
+	Operations     []*PermissionOperation    `protobuf:"bytes,8,rep,name=operations,proto3" json:"operations,omitempty"`                                  // list of atomic operations to apply
+	Tenant         *string                   `protobuf:"bytes,9,opt,name=tenant,proto3,oneof" json:"tenant,omitempty"`                                    // optional target tenant scope (defaults to "" global)
+	ResourceEvents []*ResourceLifecycleEvent `protobuf:"bytes,10,rep,name=resource_events,json=resourceEvents,proto3" json:"resource_events,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -222,6 +273,13 @@ func (x *PermissionUpdateEnvelope) GetTenant() string {
 	return ""
 }
 
+func (x *PermissionUpdateEnvelope) GetResourceEvents() []*ResourceLifecycleEvent {
+	if x != nil {
+		return x.ResourceEvents
+	}
+	return nil
+}
+
 // Single operation that maps to one or more OpenFGA tuple writes/deletes
 type PermissionOperation struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -291,12 +349,66 @@ func (x *PermissionOperation) GetObject() string {
 	return ""
 }
 
+// ResourceLifecycleEvent represents a resource creation or deletion event
+// used to backfill or clean up role-type permissions.
+type ResourceLifecycleEvent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Op            ResourceEventOp        `protobuf:"varint,1,opt,name=op,proto3,enum=authorization.service.api.v1.ResourceEventOp" json:"op,omitempty"`
+	Object        string                 `protobuf:"bytes,2,opt,name=object,proto3" json:"object,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResourceLifecycleEvent) Reset() {
+	*x = ResourceLifecycleEvent{}
+	mi := &file_v1_messages_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResourceLifecycleEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResourceLifecycleEvent) ProtoMessage() {}
+
+func (x *ResourceLifecycleEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_messages_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResourceLifecycleEvent.ProtoReflect.Descriptor instead.
+func (*ResourceLifecycleEvent) Descriptor() ([]byte, []int) {
+	return file_v1_messages_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ResourceLifecycleEvent) GetOp() ResourceEventOp {
+	if x != nil {
+		return x.Op
+	}
+	return ResourceEventOp_RESOURCE_EVENT_OP_UNSPECIFIED
+}
+
+func (x *ResourceLifecycleEvent) GetObject() string {
+	if x != nil {
+		return x.Object
+	}
+	return ""
+}
+
 var File_v1_messages_proto protoreflect.FileDescriptor
 
 const file_v1_messages_proto_rawDesc = "" +
 	"\n" +
 	"\x11v1/messages.proto\x12\x1cauthorization.service.api.v1\x1a\x1fgoogle/protobuf/timestamp.proto\" \n" +
-	"\x1eIngestPermissionUpdateResponse\"\xce\x03\n" +
+	"\x1eIngestPermissionUpdateResponse\"\xad\x04\n" +
 	"\x18PermissionUpdateEnvelope\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x18\n" +
 	"\aservice\x18\x02 \x01(\tR\aservice\x12\x1d\n" +
@@ -310,18 +422,27 @@ const file_v1_messages_proto_rawDesc = "" +
 	"\n" +
 	"operations\x18\b \x03(\v21.authorization.service.api.v1.PermissionOperationR\n" +
 	"operations\x12\x1b\n" +
-	"\x06tenant\x18\t \x01(\tH\x01R\x06tenant\x88\x01\x01B\x11\n" +
+	"\x06tenant\x18\t \x01(\tH\x01R\x06tenant\x88\x01\x01\x12]\n" +
+	"\x0fresource_events\x18\n" +
+	" \x03(\v24.authorization.service.api.v1.ResourceLifecycleEventR\x0eresourceEventsB\x11\n" +
 	"\x0f_correlation_idB\t\n" +
 	"\a_tenant\"\x9f\x01\n" +
 	"\x13PermissionOperation\x12:\n" +
 	"\x02op\x18\x01 \x01(\x0e2*.authorization.service.api.v1.PermissionOpR\x02op\x12\x18\n" +
 	"\asubject\x18\x02 \x01(\tR\asubject\x12\x1a\n" +
 	"\brelation\x18\x03 \x01(\tR\brelation\x12\x16\n" +
-	"\x06object\x18\x04 \x01(\tR\x06object*`\n" +
+	"\x06object\x18\x04 \x01(\tR\x06object\"o\n" +
+	"\x16ResourceLifecycleEvent\x12=\n" +
+	"\x02op\x18\x01 \x01(\x0e2-.authorization.service.api.v1.ResourceEventOpR\x02op\x12\x16\n" +
+	"\x06object\x18\x02 \x01(\tR\x06object*`\n" +
 	"\fPermissionOp\x12\x1d\n" +
 	"\x19PERMISSION_OP_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13PERMISSION_OP_WRITE\x10\x01\x12\x18\n" +
-	"\x14PERMISSION_OP_DELETE\x10\x022\xad\x01\n" +
+	"\x14PERMISSION_OP_DELETE\x10\x02*r\n" +
+	"\x0fResourceEventOp\x12!\n" +
+	"\x1dRESOURCE_EVENT_OP_UNSPECIFIED\x10\x00\x12\x1d\n" +
+	"\x19RESOURCE_EVENT_OP_CREATED\x10\x01\x12\x1d\n" +
+	"\x19RESOURCE_EVENT_OP_DELETED\x10\x022\xad\x01\n" +
 	"\x1aPermissionIngestionService\x12\x8e\x01\n" +
 	"\x16IngestPermissionUpdate\x126.authorization.service.api.v1.PermissionUpdateEnvelope\x1a<.authorization.service.api.v1.IngestPermissionUpdateResponseB\xfd\x01\n" +
 	" com.authorization.service.api.v1B\rMessagesProtoP\x01Z7github.com/canonical/authorization-service/api/proto/v1\xa2\x02\x03ASA\xaa\x02\x1cAuthorization.Service.Api.V1\xca\x02\x1cAuthorization\\Service\\Api\\V1\xe2\x02(Authorization\\Service\\Api\\V1\\GPBMetadata\xea\x02\x1fAuthorization::Service::Api::V1b\x06proto3"
@@ -338,27 +459,31 @@ func file_v1_messages_proto_rawDescGZIP() []byte {
 	return file_v1_messages_proto_rawDescData
 }
 
-var file_v1_messages_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_v1_messages_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_v1_messages_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_v1_messages_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_v1_messages_proto_goTypes = []any{
 	(PermissionOp)(0),                      // 0: authorization.service.api.v1.PermissionOp
-	(*IngestPermissionUpdateResponse)(nil), // 1: authorization.service.api.v1.IngestPermissionUpdateResponse
-	(*PermissionUpdateEnvelope)(nil),       // 2: authorization.service.api.v1.PermissionUpdateEnvelope
-	(*PermissionOperation)(nil),            // 3: authorization.service.api.v1.PermissionOperation
-	(*timestamppb.Timestamp)(nil),          // 4: google.protobuf.Timestamp
+	(ResourceEventOp)(0),                   // 1: authorization.service.api.v1.ResourceEventOp
+	(*IngestPermissionUpdateResponse)(nil), // 2: authorization.service.api.v1.IngestPermissionUpdateResponse
+	(*PermissionUpdateEnvelope)(nil),       // 3: authorization.service.api.v1.PermissionUpdateEnvelope
+	(*PermissionOperation)(nil),            // 4: authorization.service.api.v1.PermissionOperation
+	(*ResourceLifecycleEvent)(nil),         // 5: authorization.service.api.v1.ResourceLifecycleEvent
+	(*timestamppb.Timestamp)(nil),          // 6: google.protobuf.Timestamp
 }
 var file_v1_messages_proto_depIdxs = []int32{
-	4, // 0: authorization.service.api.v1.PermissionUpdateEnvelope.event_time:type_name -> google.protobuf.Timestamp
-	4, // 1: authorization.service.api.v1.PermissionUpdateEnvelope.ingestion_time:type_name -> google.protobuf.Timestamp
-	3, // 2: authorization.service.api.v1.PermissionUpdateEnvelope.operations:type_name -> authorization.service.api.v1.PermissionOperation
-	0, // 3: authorization.service.api.v1.PermissionOperation.op:type_name -> authorization.service.api.v1.PermissionOp
-	2, // 4: authorization.service.api.v1.PermissionIngestionService.IngestPermissionUpdate:input_type -> authorization.service.api.v1.PermissionUpdateEnvelope
-	1, // 5: authorization.service.api.v1.PermissionIngestionService.IngestPermissionUpdate:output_type -> authorization.service.api.v1.IngestPermissionUpdateResponse
-	5, // [5:6] is the sub-list for method output_type
-	4, // [4:5] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	6, // 0: authorization.service.api.v1.PermissionUpdateEnvelope.event_time:type_name -> google.protobuf.Timestamp
+	6, // 1: authorization.service.api.v1.PermissionUpdateEnvelope.ingestion_time:type_name -> google.protobuf.Timestamp
+	4, // 2: authorization.service.api.v1.PermissionUpdateEnvelope.operations:type_name -> authorization.service.api.v1.PermissionOperation
+	5, // 3: authorization.service.api.v1.PermissionUpdateEnvelope.resource_events:type_name -> authorization.service.api.v1.ResourceLifecycleEvent
+	0, // 4: authorization.service.api.v1.PermissionOperation.op:type_name -> authorization.service.api.v1.PermissionOp
+	1, // 5: authorization.service.api.v1.ResourceLifecycleEvent.op:type_name -> authorization.service.api.v1.ResourceEventOp
+	3, // 6: authorization.service.api.v1.PermissionIngestionService.IngestPermissionUpdate:input_type -> authorization.service.api.v1.PermissionUpdateEnvelope
+	2, // 7: authorization.service.api.v1.PermissionIngestionService.IngestPermissionUpdate:output_type -> authorization.service.api.v1.IngestPermissionUpdateResponse
+	7, // [7:8] is the sub-list for method output_type
+	6, // [6:7] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_v1_messages_proto_init() }
@@ -372,8 +497,8 @@ func file_v1_messages_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_v1_messages_proto_rawDesc), len(file_v1_messages_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   3,
+			NumEnums:      2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

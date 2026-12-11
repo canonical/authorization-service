@@ -30,6 +30,7 @@ message PermissionUpdateEnvelope {
   optional string correlation_id = 7; // optional trace/correlation id
   repeated PermissionOperation operations = 8; // list of atomic operations to apply
   optional string tenant = 9; // optional target tenant scope (defaults to "" global)
+  repeated ResourceLifecycleEvent resource_events = 10;
 }
 
 // Single operation that maps to one or more OpenFGA tuple writes/deletes
@@ -45,4 +46,18 @@ enum PermissionOp {
   PERMISSION_OP_UNSPECIFIED = 0; // Zero value to notice when an operation wasn't explicitly set
   PERMISSION_OP_WRITE = 1;
   PERMISSION_OP_DELETE = 2;
+}
+
+// ResourceEventOp identifies the lifecycle operation for a resource event.
+enum ResourceEventOp {
+  RESOURCE_EVENT_OP_UNSPECIFIED = 0;
+  RESOURCE_EVENT_OP_CREATED = 1;
+  RESOURCE_EVENT_OP_DELETED = 2;
+}
+
+// ResourceLifecycleEvent represents a resource creation or deletion event
+// used to backfill or clean up role-type permissions.
+message ResourceLifecycleEvent {
+  ResourceEventOp op = 1;
+  string object = 2;
 }

@@ -15,10 +15,11 @@ import (
 // the fixed set of registered federated services and code is a fixed set of
 // permanent-failure codes; the message ID is deliberately never used as a label.
 type IngestRecorder struct {
-	ingestedTotal  *prometheus.CounterVec
-	duplicateTotal *prometheus.CounterVec
-	failuresTotal  *prometheus.CounterVec
-	ingestDuration *prometheus.HistogramVec
+	ingestedTotal       *prometheus.CounterVec
+	duplicateTotal      *prometheus.CounterVec
+	failuresTotal       *prometheus.CounterVec
+	ingestDuration      *prometheus.HistogramVec
+	resourceEventsTotal *prometheus.CounterVec
 }
 
 // NewIngestRecorder registers the ingestion collectors on reg.
@@ -41,8 +42,12 @@ func NewIngestRecorder(reg *prometheus.Registry) *IngestRecorder {
 			Help:    "Duration of handling a single Kafka message, from decode through persistence.",
 			Buckets: prometheus.DefBuckets,
 		}, []string{"service"}),
+		resourceEventsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "authz_listen_resource_events_total",
+			Help: "Total number of resource lifecycle events ingested, by service and op.",
+		}, []string{"service", "op"}),
 	}
-	reg.MustRegister(m.ingestedTotal, m.duplicateTotal, m.failuresTotal, m.ingestDuration)
+	reg.MustRegister(m.ingestedTotal, m.duplicateTotal, m.failuresTotal, m.ingestDuration, m.resourceEventsTotal)
 	return m
 }
 
@@ -65,6 +70,12 @@ func (m *IngestRecorder) IncPermanentFailure(service, _, code string) {
 // ObserveIngestDuration implements listen.Metrics.
 func (m *IngestRecorder) ObserveIngestDuration(service string, duration time.Duration) {
 	m.ingestDuration.WithLabelValues(service).Observe(duration.Seconds())
+}
+
+// IncResourceEvent records an ingested resource lifecycle event (op is
+// "created" or "deleted").
+func (m *IngestRecorder) IncResourceEvent(service, op string) {
+	m.resourceEventsTotal.WithLabelValues(service, op).Inc()
 }
 
 // KafkaStatsRecorder exposes the Kafka consumer-group reader's internal

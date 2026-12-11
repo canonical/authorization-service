@@ -41,6 +41,8 @@ const (
 	RebacManagementService_AssignGroupRole_FullMethodName          = "/authorization.service.api.v1.RebacManagementService/AssignGroupRole"
 	RebacManagementService_RemoveGroupRole_FullMethodName          = "/authorization.service.api.v1.RebacManagementService/RemoveGroupRole"
 	RebacManagementService_GetOperation_FullMethodName             = "/authorization.service.api.v1.RebacManagementService/GetOperation"
+	RebacManagementService_ListRoleTypes_FullMethodName            = "/authorization.service.api.v1.RebacManagementService/ListRoleTypes"
+	RebacManagementService_GetRoleType_FullMethodName              = "/authorization.service.api.v1.RebacManagementService/GetRoleType"
 )
 
 // RebacManagementServiceClient is the client API for RebacManagementService service.
@@ -95,6 +97,10 @@ type RebacManagementServiceClient interface {
 	// GetOperation returns the status of a queued management mutation visible to
 	// the caller's target tenant.
 	GetOperation(ctx context.Context, in *GetOperationRequest, opts ...grpc.CallOption) (*GetOperationResponse, error)
+	// ListRoleTypes returns role types, optionally filtered by service and/or resource type.
+	ListRoleTypes(ctx context.Context, in *ListRoleTypesRequest, opts ...grpc.CallOption) (*ListRoleTypesResponse, error)
+	// GetRoleType returns a single role type by slug.
+	GetRoleType(ctx context.Context, in *GetRoleTypeRequest, opts ...grpc.CallOption) (*GetRoleTypeResponse, error)
 }
 
 type rebacManagementServiceClient struct {
@@ -295,6 +301,26 @@ func (c *rebacManagementServiceClient) GetOperation(ctx context.Context, in *Get
 	return out, nil
 }
 
+func (c *rebacManagementServiceClient) ListRoleTypes(ctx context.Context, in *ListRoleTypesRequest, opts ...grpc.CallOption) (*ListRoleTypesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListRoleTypesResponse)
+	err := c.cc.Invoke(ctx, RebacManagementService_ListRoleTypes_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *rebacManagementServiceClient) GetRoleType(ctx context.Context, in *GetRoleTypeRequest, opts ...grpc.CallOption) (*GetRoleTypeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetRoleTypeResponse)
+	err := c.cc.Invoke(ctx, RebacManagementService_GetRoleType_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RebacManagementServiceServer is the server API for RebacManagementService service.
 // All implementations must embed UnimplementedRebacManagementServiceServer
 // for forward compatibility.
@@ -347,6 +373,10 @@ type RebacManagementServiceServer interface {
 	// GetOperation returns the status of a queued management mutation visible to
 	// the caller's target tenant.
 	GetOperation(context.Context, *GetOperationRequest) (*GetOperationResponse, error)
+	// ListRoleTypes returns role types, optionally filtered by service and/or resource type.
+	ListRoleTypes(context.Context, *ListRoleTypesRequest) (*ListRoleTypesResponse, error)
+	// GetRoleType returns a single role type by slug.
+	GetRoleType(context.Context, *GetRoleTypeRequest) (*GetRoleTypeResponse, error)
 	mustEmbedUnimplementedRebacManagementServiceServer()
 }
 
@@ -413,6 +443,12 @@ func (UnimplementedRebacManagementServiceServer) RemoveGroupRole(context.Context
 }
 func (UnimplementedRebacManagementServiceServer) GetOperation(context.Context, *GetOperationRequest) (*GetOperationResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetOperation not implemented")
+}
+func (UnimplementedRebacManagementServiceServer) ListRoleTypes(context.Context, *ListRoleTypesRequest) (*ListRoleTypesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListRoleTypes not implemented")
+}
+func (UnimplementedRebacManagementServiceServer) GetRoleType(context.Context, *GetRoleTypeRequest) (*GetRoleTypeResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetRoleType not implemented")
 }
 func (UnimplementedRebacManagementServiceServer) mustEmbedUnimplementedRebacManagementServiceServer() {
 }
@@ -778,6 +814,42 @@ func _RebacManagementService_GetOperation_Handler(srv interface{}, ctx context.C
 	return interceptor(ctx, in, info, handler)
 }
 
+func _RebacManagementService_ListRoleTypes_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListRoleTypesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RebacManagementServiceServer).ListRoleTypes(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RebacManagementService_ListRoleTypes_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RebacManagementServiceServer).ListRoleTypes(ctx, req.(*ListRoleTypesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RebacManagementService_GetRoleType_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetRoleTypeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RebacManagementServiceServer).GetRoleType(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RebacManagementService_GetRoleType_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RebacManagementServiceServer).GetRoleType(ctx, req.(*GetRoleTypeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // RebacManagementService_ServiceDesc is the grpc.ServiceDesc for RebacManagementService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -860,6 +932,14 @@ var RebacManagementService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetOperation",
 			Handler:    _RebacManagementService_GetOperation_Handler,
+		},
+		{
+			MethodName: "ListRoleTypes",
+			Handler:    _RebacManagementService_ListRoleTypes_Handler,
+		},
+		{
+			MethodName: "GetRoleType",
+			Handler:    _RebacManagementService_GetRoleType_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

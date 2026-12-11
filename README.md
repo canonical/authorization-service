@@ -178,12 +178,11 @@ Provides subcommands for managing and inspecting Kafka permission-update topics:
   Prints the resolved `permissions.<slug>` Kafka topic names derived from the federated service registry (according to the `FEDERATED_SERVICES_STRATEGY`) to standard output.
 
 ### `seed` - Seeding & Validation of Route Rules
-Handles loading, verifying, and seeding versioned `rules.yaml` routing rules:
+Handles loading, verifying, and seeding versioned `rules.yaml` routing rules and `backfill` role-type mappings:
 ```bash
 ./bin/app seed
 ```
-Seeds embedded rules into the PostgreSQL database. Compares and replaces revisions atomically.
-
+Seeds embedded rules and `role_type_mappings` into the PostgreSQL database (comparing and replacing revisions atomically) and idempotently ensures global built-in system roles (`admin`, `editor`, `viewer` for `tenant = ""`).
 - **`validate` Subcommand**:
   Validates route rules syntax and structure without requiring an active database or environment variables:
   ```bash
@@ -200,6 +199,13 @@ Seeds embedded rules into the PostgreSQL database. Compares and replaces revisio
   ./bin/app seed --dry-run
   ```
 
+
+### `backfill` - Replay Role-Type Mappings for Tracked Resources
+Replays current `role_type_mappings` for live resources recorded in `authorization_resources` by enqueueing chunked `CREATED` `ResourceLifecycleEvent` envelopes into `permission_update_work`:
+```bash
+./bin/app backfill --service <service-slug> [--tenant <tenant>] [--batch-size 25]
+```
+Run this after seeding updated `backfill` mappings in `rules.yaml` so existing tracked resources receive newly added role permissions asynchronously via `worker`.
 ### `authz` - Authorization Model Management
 Provides utilities for checking permissions and writing models to OpenFGA directly:
 
@@ -376,47 +382,32 @@ View the results by opening `coverage.html` in your browser.
 ## API Endpoints
 
 ### gRPC Service Endpoints (Port `9091`)
+- **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService` (`/api/v1/*`)
 - **Permissions Management Service**: `authorization.service.api.v1.PermissionsService`
-  - `RegisterPermissions`
-  - `GetPermissions`
-  - `ListPermissions`
-  - `DeletePermissions`
-- **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService`
-  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`
-  - Permission catalog: `ListAvailablePermissions`
-  - Direct permissions: `ListRolePermissions`, `GrantRolePermissions`, `RevokeRolePermissions`, `ListUserPermissions`, `GrantUserPermissions`, `RevokeUserPermissions`, `ListGroupPermissions` (read-only)
-  - Role assignments: `ListUserRoles`, `AssignUserRole`, `RemoveUserRole`, `ListGroupRoles`, `AssignGroupRole`, `RemoveGroupRole`
-  - Operation status: `GetOperation`
+  - `RegisterPermissions`, `GetPermissions`, `ListPermissions`, `DeletePermissions`
 - **Envoy External Authorization**: `envoy.service.auth.v3.Authorization`
   - `Check`
 
-### ReBAC Management REST API (`/api/v1/*`, Port `8070`)
+### HTTP REST Gateway & Health Endpoints (Default Port `8070`)
+- `GET /healthz` - Unauthenticated liveness/readiness health check exposed across `serve`, `listen`, and `worker` via `internal/health` (returning `200 OK` with `Content-Type: application/json` and body `{"status":"SERVING"}`).
+- **ReBAC Management REST API (`/api/v1/*`)** (exposed on `serve`, transcoded to `RebacManagementService`; see `openapi/api.yaml` for exact request/response schemas):
+  - **Authentication & Tenancy**: Every `/api/v1/*` endpoint verifies an STS `Bearer` JWT (`Authorization: Bearer <token>`), extracts `sts.v1.TokenClaims` (`sub`, `tenant_id`, `groups`), validates/deduplicates `groups` fail-closed (injecting ephemeral `(user:<sub>, member, group:<gid>)` contextual tuples on management `BatchCheck` calls), and resolves target `tenant` from the optional request parameter defaulting to `tenant_id` (or `""` global).
+  - **Async Mutations (`202 Accepted`)**: All permission and role-assignment writes enqueue atomic envelopes into `permission_update_work` (supporting the `Idempotency-Key` header, namespaced per tenant) and return `202 Accepted` with `Location: /api/v1/operations/{operation_id}`, `operationId`, and `status`. Poll `GET /api/v1/operations/{operation_id}` for completion or terminal `error`.
+  - **Roles**: `GET /api/v1/roles`, `GET /api/v1/roles/{roleId}`, `PUT /api/v1/roles/{roleId}`, `DELETE /api/v1/roles/{roleId}` (returns `isSystem` and `roleTypes`; standard tenant system roles `admin`, `editor`, `viewer` are provisioned lazily and protected against rename or deletion).
+  - **Role Types Catalog (Read-Only)**: `GET /api/v1/role-types` (optional `service`, `resourceType` query filters) and `GET /api/v1/role-types/{slug}`.
+  - **Assignable Permissions Catalog**: `GET /api/v1/permissions` (optional `resourceType` filter; returns directly assignable relations, excluding computed-only relations such as `can_grant`).
+  - **Direct Permissions (Cursor-Paginated)**:
+    - `GET /api/v1/roles/{roleId}/permissions`, `POST /api/v1/roles/{roleId}/permissions`, `DELETE /api/v1/roles/{roleId}/permissions`
+    - `GET /api/v1/users/{userId}/permissions`, `POST /api/v1/users/{userId}/permissions`, `DELETE /api/v1/users/{userId}/permissions`
+    - `GET /api/v1/groups/{groupId}/permissions` *(read-only; groups receive managed access through roles; interim read gate requires contextual `member` or tenant/global admin until #153)*
+    - Listing endpoints return **direct stored resource grants only** (no `user_roles`/`group_roles` expansion; `role` `assignee` rows are excluded from user/group permission lists) ordered by `seq_id` (`after`, `pageSize`, `nextCursor`), with `resourceType`, `resourceId`, `permissionType` (expanding `can_grant` and concentric implied relations unless `exact=true`), and `exact` filters.
+  - **Role Assignments**: `GET / POST /api/v1/users/{userId}/roles`, `DELETE /api/v1/users/{userId}/roles/{roleId}`, `GET / POST /api/v1/groups/{groupId}/roles`, `DELETE /api/v1/groups/{groupId}/roles/{roleId}`.
+  - **Async Operation Status**: `GET /api/v1/operations/{operationId}` (tenant-scoped; returns `404` for unknown or cross-tenant IDs).
 
-The `RebacManagementService` is exposed over REST through the gRPC gateway. All
-endpoints authenticate an STS `Bearer` token (decoding `sts.v1.TokenClaims`:
-`sub`, `tenant_id`, `groups`), resolve an optional `tenant` scope (defaulting to
-the token's `tenant_id`), and inject ephemeral contextual `group#member` tuples
-into OpenFGA checks. Mutations return `202 Accepted` with
-`Location: /api/v1/operations/{operation_id}` for asynchronous processing through
-`permission_update_work`.
-
-- Roles: `GET /api/v1/roles`, `GET|PUT|DELETE /api/v1/roles/{role_id}`
-- Permission catalog: `GET /api/v1/permissions`
-- Direct permissions (keyset-paginated, `resource_type`/`resource_id`/`permission_type`/`exact` filters):
-  - `GET|POST|DELETE /api/v1/roles/{role_id}/permissions`
-  - `GET|POST|DELETE /api/v1/users/{user_id}/permissions`
-  - `GET /api/v1/groups/{group_id}/permissions` (read-only)
-- Role assignments: `GET|POST|DELETE /api/v1/users/{user_id}/roles[/{role_id}]`, `GET|POST|DELETE /api/v1/groups/{group_id}/roles[/{role_id}]`
-- Operation status: `GET /api/v1/operations/{operation_id}`
-
-Permission listings are **direct-only** (stored `authorization_tuples`, no
-server-side role/group expansion); clients compose effective views from the
-`/roles` links plus the direct permission endpoints. The generated OpenAPI v2/v3
-specs live in `openapi/` (`api.swagger.json`, `api.yaml`).
-
-### HTTP & Health Check Endpoints (Default Port `8070`)
-- `GET /healthz` - Liveness/readiness health check exposed across `serve`, `listen`, and `worker` via `internal/health` (returning `200 OK` with `Content-Type: application/json` and body `{"status":"SERVING"}`).
-*Note: The `/v1/permissions` routes are defined in proto definitions but are currently comment-disabled in `gateway.go` and require direct gRPC client calls.*
+### Event Ingestion (`PermissionUpdateEnvelope`)
+Federated services publish `authorization.service.api.v1.PermissionUpdateEnvelope` messages (via Kafka `permissions.<slug>` or gRPC `PermissionIngestionService`) carrying:
+- `operations`: atomic `PermissionOperation` tuple writes/deletes (`tenant` optional on envelope, defaulting to `""` global).
+- `resource_events`: `ResourceLifecycleEvent` entries (`RESOURCE_EVENT_OP_CREATED` / `RESOURCE_EVENT_OP_DELETED`, `object` as `"<type>:<id>"`) for roles-only permission backfill on creation, full object tuple cleanup (including manually granted permissions) on deletion, and live catalog tracking in `authorization_resources`.
 
 ---
 

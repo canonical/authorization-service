@@ -212,3 +212,228 @@ func TestValidateModelAndRulesFS_PreservesOrphanErrorOnInvalidYAML(t *testing.T)
 	assert.ErrorContains(t, err, `orphan .fga module file "services/orphan/orphan.fga" is not listed in fga.mod`)
 	assert.ErrorContains(t, err, "failed to parse YAML")
 }
+
+func TestValidateModelAndRulesFS_BackfillCrossCheck(t *testing.T) {
+	baseBackfillFS := func() fstest.MapFS {
+		return fstest.MapFS{
+			"fga.mod": &fstest.MapFile{
+				Data: []byte("schema: \"1.2\"\ncontents:\n  - core/core.fga\n  - services/support/support.fga\n"),
+			},
+			"core/core.fga": &fstest.MapFile{
+				Data: []byte("module core\n\ntype user\n\ntype role\n  relations\n    define assignee: [user]\n"),
+			},
+			"services/support/support.fga": &fstest.MapFile{
+				Data: []byte(`module support
+
+type support/ticket
+  relations
+    define can_delete: [user, role#assignee]
+    define can_edit: [user, role#assignee] or can_delete
+    define can_view: [user] or can_edit
+    define can_grant: can_delete
+    define bare_role: [role]
+`),
+			},
+			"services/support/rules.yaml": &fstest.MapFile{
+				Data: []byte(`version: "1"
+service: support
+revision: "2026.12.01.1"
+rules:
+  - method: GET
+    match: /support/tickets/{id}
+    tuples:
+      - user_resource_type: user
+        permission: can_view
+        object_resource_type: support/ticket
+        object_resource_id: "{id}"
+backfill:
+  - object_resource_type: support/ticket
+    role_types:
+      admin:
+        - can_delete
+      editor:
+        - can_edit
+`),
+			},
+		}
+	}
+
+	t.Run("valid backfill with role#assignee relations passes", func(t *testing.T) {
+		assert.NoError(t, ValidateModelAndRulesFS(baseBackfillFS(), nil))
+	})
+
+	t.Run("missing backfill objectResourceType fails", func(t *testing.T) {
+		fsys := baseBackfillFS()
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte(`version: "1"
+service: support
+revision: "2026.12.01.1"
+rules:
+  - method: GET
+    match: /support/tickets/{id}
+    tuples:
+      - user_resource_type: user
+        permission: can_view
+        object_resource_type: support/ticket
+        object_resource_id: "{id}"
+backfill:
+  - object_resource_type: support/missing
+    role_types:
+      admin:
+        - can_delete
+`),
+		}
+		err := ValidateModelAndRulesFS(fsys, nil)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `objectResourceType "support/missing" is not defined in the OpenFGA model`)
+	})
+
+	t.Run("nonexistent relation in backfill fails", func(t *testing.T) {
+		fsys := baseBackfillFS()
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte(`version: "1"
+service: support
+revision: "2026.12.01.1"
+rules:
+  - method: GET
+    match: /support/tickets/{id}
+    tuples:
+      - user_resource_type: user
+        permission: can_view
+        object_resource_type: support/ticket
+        object_resource_id: "{id}"
+backfill:
+  - object_resource_type: support/ticket
+    role_types:
+      admin:
+        - can_fly
+`),
+		}
+		err := ValidateModelAndRulesFS(fsys, nil)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `relation "can_fly" is not defined on type "support/ticket"`)
+	})
+
+	t.Run("relation without role#assignee fails (user-only, computed-only, bare role)", func(t *testing.T) {
+		for _, rel := range []string{"can_view", "can_grant", "bare_role"} {
+			fsys := baseBackfillFS()
+			fsys["services/support/rules.yaml"] = &fstest.MapFile{
+				Data: []byte(`version: "1"
+service: support
+revision: "2026.12.01.1"
+rules:
+  - method: GET
+    match: /support/tickets/{id}
+    tuples:
+      - user_resource_type: user
+        permission: can_view
+        object_resource_type: support/ticket
+        object_resource_id: "{id}"
+backfill:
+  - object_resource_type: support/ticket
+    role_types:
+      viewer:
+        - ` + rel + `
+`),
+			}
+			err := ValidateModelAndRulesFS(fsys, nil)
+			require.Error(t, err, "expected relation %q to fail role#assignee check", rel)
+			assert.ErrorContains(t, err, `does not accept role#assignee`)
+		}
+	})
+
+	t.Run("3-segment multitenant backfill objectResourceType resolves via service/type fallback", func(t *testing.T) {
+		fsys := baseBackfillFS()
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte(`version: "1"
+service: support
+revision: "2026.12.01.1"
+rules:
+  - method: GET
+    match: /support/tickets/{id}
+    tuples:
+      - user_resource_type: user
+        permission: can_view
+        object_resource_type: support/ticket
+        object_resource_id: "{id}"
+backfill:
+  - object_resource_type: tenantX/support/ticket
+    role_types:
+      admin:
+        - can_delete
+`),
+		}
+		assert.NoError(t, ValidateModelAndRulesFS(fsys, nil))
+	})
+
+	t.Run("duplicate backfill ownership across two services fails", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"fga.mod": &fstest.MapFile{
+				Data: []byte("schema: \"1.2\"\ncontents:\n  - core/core.fga\n  - services/tenant-service/tenant-service.fga\n  - services/support/support.fga\n"),
+			},
+			"core/core.fga": &fstest.MapFile{
+				Data: []byte("module core\n\ntype user\n\ntype role\n  relations\n    define assignee: [user]\n"),
+			},
+			"services/tenant-service/tenant-service.fga": &fstest.MapFile{
+				Data: []byte(`module tenant-service
+
+type tenant
+  relations
+    define can_delete: [user, role#assignee]
+    define can_view: [user, role#assignee] or can_delete
+`),
+			},
+			"services/support/support.fga": &fstest.MapFile{
+				Data: []byte(`module support
+
+type support/ticket
+  relations
+    define can_view: [user, role#assignee]
+`),
+			},
+			"services/tenant-service/rules.yaml": &fstest.MapFile{
+				Data: []byte(`version: "1"
+service: tenant-service
+revision: "1.0"
+rules:
+  - method: GET
+    match: /tenants/{id}
+    tuples:
+      - user_resource_type: user
+        permission: can_view
+        object_resource_type: tenant
+        object_resource_id: "{id}"
+backfill:
+  - object_resource_type: tenant
+    role_types:
+      viewer:
+        - can_view
+`),
+			},
+			"services/support/rules.yaml": &fstest.MapFile{
+				Data: []byte(`version: "1"
+service: support
+revision: "1.0"
+rules:
+  - method: GET
+    match: /support/tickets/{id}
+    tuples:
+      - user_resource_type: user
+        permission: can_view
+        object_resource_type: support/ticket
+        object_resource_id: "{id}"
+backfill:
+  - object_resource_type: tenant
+    role_types:
+      admin:
+        - can_delete
+`),
+			},
+		}
+		err := ValidateModelAndRulesFS(fsys, nil)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `"tenant"`)
+		assert.ErrorContains(t, err, `"support"`)
+		assert.ErrorContains(t, err, `"tenant-service"`)
+	})
+}

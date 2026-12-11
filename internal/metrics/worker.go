@@ -13,9 +13,10 @@ import (
 // a fixed set of permanent-failure codes; the message ID is deliberately never
 // used as a label.
 type ProcessorRecorder struct {
-	processedTotal *prometheus.CounterVec
-	retriedTotal   *prometheus.CounterVec
-	failuresTotal  *prometheus.CounterVec
+	processedTotal      *prometheus.CounterVec
+	retriedTotal        *prometheus.CounterVec
+	failuresTotal       *prometheus.CounterVec
+	resourceEventsTotal *prometheus.CounterVec
 }
 
 // NewProcessorRecorder registers the row-processing collectors on reg.
@@ -33,8 +34,12 @@ func NewProcessorRecorder(reg *prometheus.Registry) *ProcessorRecorder {
 			Name: "authz_worker_permanent_failures_total",
 			Help: "Total number of rows moved to 'failed', by service and error code.",
 		}, []string{"service", "code"}),
+		resourceEventsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "authz_worker_resource_events_total",
+			Help: "Total number of resource lifecycle events processed by the worker, by service and op.",
+		}, []string{"service", "op"}),
 	}
-	reg.MustRegister(m.processedTotal, m.retriedTotal, m.failuresTotal)
+	reg.MustRegister(m.processedTotal, m.retriedTotal, m.failuresTotal, m.resourceEventsTotal)
 	return m
 }
 
@@ -52,6 +57,12 @@ func (m *ProcessorRecorder) IncRetry(service string) {
 // dropped from the label set to avoid unbounded cardinality.
 func (m *ProcessorRecorder) IncPermanentFailure(service, _, code string) {
 	m.failuresTotal.WithLabelValues(service, code).Inc()
+}
+
+// IncResourceEvent records a resource lifecycle event processed by the worker
+// (op is "created" or "deleted").
+func (m *ProcessorRecorder) IncResourceEvent(service, op string) {
+	m.resourceEventsTotal.WithLabelValues(service, op).Inc()
 }
 
 // WorkerLoopRecorder implements worker.WorkerMetrics.
@@ -125,4 +136,45 @@ func (m *ReaperRecorder) ObserveReclaim(count int64, duration time.Duration) {
 // SetLastRunTimestamp implements worker.ReaperMetrics.
 func (m *ReaperRecorder) SetLastRunTimestamp() {
 	m.lastRunSeconds.Set(float64(time.Now().Unix()))
+}
+
+// ApplierRecorder records OpenFGA chunk write observations for the worker
+// tuple applier.
+type ApplierRecorder struct {
+	chunksTotal   *prometheus.CounterVec
+	chunkSize     prometheus.Histogram
+	chunkDuration *prometheus.HistogramVec
+}
+
+// NewApplierRecorder registers the OpenFGA applier collectors on reg.
+func NewApplierRecorder(reg *prometheus.Registry) *ApplierRecorder {
+	m := &ApplierRecorder{
+		chunksTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "authz_worker_openfga_chunks_total",
+			Help: "Total number of OpenFGA tuple write chunks executed, by result.",
+		}, []string{"result"}),
+		chunkSize: prometheus.NewHistogram(prometheus.HistogramOpts{
+			Name:    "authz_worker_openfga_chunk_size",
+			Help:    "Number of tuples (writes + deletes) sent in each OpenFGA Write chunk.",
+			Buckets: []float64{1, 5, 10, 25, 50, 100},
+		}),
+		chunkDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "authz_worker_openfga_chunk_duration_seconds",
+			Help:    "Duration of a single OpenFGA Write chunk call in seconds, by result.",
+			Buckets: prometheus.DefBuckets,
+		}, []string{"result"}),
+	}
+	reg.MustRegister(m.chunksTotal, m.chunkSize, m.chunkDuration)
+	return m
+}
+
+// ObserveChunkWrite records a single OpenFGA Write chunk execution.
+func (m *ApplierRecorder) ObserveChunkWrite(size int, err error, duration time.Duration) {
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	m.chunksTotal.WithLabelValues(result).Inc()
+	m.chunkSize.Observe(float64(size))
+	m.chunkDuration.WithLabelValues(result).Observe(duration.Seconds())
 }

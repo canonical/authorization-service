@@ -777,6 +777,62 @@
         ]
       }
     },
+    "/api/v1/role-types": {
+      "get": {
+        "summary": "ListRoleTypes returns role types, optionally filtered by service and/or resource type.",
+        "operationId": "ListRoleTypes",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "service",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "resourceType",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/role-types/{slug}": {
+      "get": {
+        "summary": "GetRoleType returns a single role type by slug.",
+        "operationId": "GetRoleType",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "slug",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
     "/v1/permissions": {
       "get": {
         "summary": "ListPermissions lists all registered permissions",
@@ -1098,6 +1154,14 @@
         }
       }
     },
+    "v1GetRoleTypeResponse": {
+      "type": "object",
+      "properties": {
+        "roleType": {
+          "$ref": "#/definitions/v1RoleType"
+        }
+      }
+    },
     "v1IngestPermissionUpdateResponse": {
       "type": "object",
       "description": "IngestPermissionUpdateResponse is returned when a permission-update envelope\nhas been durably persisted or recognized as a duplicate."
@@ -1141,6 +1205,18 @@
         },
         "nextPageToken": {
           "type": "string"
+        }
+      }
+    },
+    "v1ListRoleTypesResponse": {
+      "type": "object",
+      "properties": {
+        "roleTypes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1RoleType"
+          }
         }
       }
     },
@@ -1272,6 +1348,28 @@
         }
       }
     },
+    "v1ResourceEventOp": {
+      "type": "string",
+      "enum": [
+        "RESOURCE_EVENT_OP_UNSPECIFIED",
+        "RESOURCE_EVENT_OP_CREATED",
+        "RESOURCE_EVENT_OP_DELETED"
+      ],
+      "default": "RESOURCE_EVENT_OP_UNSPECIFIED",
+      "description": "ResourceEventOp identifies the lifecycle operation for a resource event."
+    },
+    "v1ResourceLifecycleEvent": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "$ref": "#/definitions/v1ResourceEventOp"
+        },
+        "object": {
+          "type": "string"
+        }
+      },
+      "description": "ResourceLifecycleEvent represents a resource creation or deletion event\nused to backfill or clean up role-type permissions."
+    },
     "v1Role": {
       "type": "object",
       "properties": {
@@ -1294,9 +1392,59 @@
         "updatedAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "isSystem": {
+          "type": "boolean"
+        },
+        "roleTypes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "description": "Role describes a named authorization grouping in a tenant."
+    },
+    "v1RoleType": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "slug": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "isBuiltin": {
+          "type": "boolean"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1RoleTypeRule"
+          }
+        }
+      }
+    },
+    "v1RoleTypeRule": {
+      "type": "object",
+      "properties": {
+        "objectResourceType": {
+          "type": "string"
+        },
+        "relations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "v1UpsertRoleResponse": {
       "type": "object",
