@@ -159,7 +159,7 @@ func TestWorker_HappyPath(t *testing.T) {
 	suffix := suite.UniqueSuffix()
 	idem := "worker-happy-" + suffix
 	subject := "user:u-" + suffix
-	insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "member", "group:g1"))
+	insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "viewer", "generic-asset:a1"))
 
 	applier := &fakeApplier{}
 	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, nil, suite.TestLogger)
@@ -171,7 +171,7 @@ func TestWorker_HappyPath(t *testing.T) {
 
 	waitForStatus(t, pool, "payments", idem, "processed")
 
-	if n := countTuples(t, pool, subject, "member", "group:g1"); n != 1 {
+	if n := countTuples(t, pool, subject, "viewer", "generic-asset:a1"); n != 1 {
 		t.Fatalf("expected tuple mirrored into authorization_tuples, got %d", n)
 	}
 
@@ -190,7 +190,7 @@ func TestWorker_UsersetSubject(t *testing.T) {
 	suffix := suite.UniqueSuffix()
 	idem := "worker-userset-" + suffix
 	subject := "role:admin#assignee-" + suffix
-	insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "member", "group:g1"))
+	insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "viewer", "generic-asset:a1"))
 
 	applier := &fakeApplier{}
 	proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, nil, suite.TestLogger)
@@ -202,7 +202,7 @@ func TestWorker_UsersetSubject(t *testing.T) {
 
 	waitForStatus(t, pool, "payments", idem, "processed")
 
-	if n := countTuples(t, pool, subject, "member", "group:g1"); n != 1 {
+	if n := countTuples(t, pool, subject, "viewer", "generic-asset:a1"); n != 1 {
 		t.Fatalf("expected userset tuple mirrored into authorization_tuples, got %d", n)
 	}
 
@@ -258,7 +258,7 @@ func TestReaper_Integration(t *testing.T) {
 	subject := "user:u-" + suffix
 
 	// 1. Insert a row in 'received' status
-	insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "member", "group:g1"))
+	insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "viewer", "generic-asset:a1"))
 
 	// 2. Claim it to move it to 'processing'
 	rows, err := repo.ClaimBatch(context.Background(), 1, time.Minute)
@@ -346,7 +346,7 @@ func TestWorker_HealthzEndpoint(t *testing.T) {
 			suffix := suite.UniqueSuffix()
 			idem := "worker-healthz-" + tc.name + "-" + suffix
 			subject := "user:u-" + suffix
-			insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "member", "group:g1"))
+			insertReceivedRow(t, repo, "payments", idem, writeOperation(subject, "viewer", "generic-asset:a1"))
 
 			applier := &fakeApplier{}
 			proc := worker.NewProcessor(repo, applier, listen.NewDecoder(), 5, nil, suite.TestLogger)

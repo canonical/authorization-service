@@ -57,6 +57,11 @@ func TestValidator_Rejects(t *testing.T) {
 		"bad object empty id":                func(e *messagesv1.PermissionUpdateEnvelope) { e.Operations[0].Object = "invoice:" },
 		"bad subject empty typ":              func(e *messagesv1.PermissionUpdateEnvelope) { e.Operations[0].Subject = ":u1" },
 		"bad subject empty userset relation": func(e *messagesv1.PermissionUpdateEnvelope) { e.Operations[0].Subject = "role:admin#" },
+		"core group write":                   func(e *messagesv1.PermissionUpdateEnvelope) { e.Operations[0].Object = "group:g-1" },
+		"core group delete": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations[0].Op = messagesv1.PermissionOp_PERMISSION_OP_DELETE
+			e.Operations[0].Object = "group:g-1"
+		},
 	}
 
 	for name, mutate := range cases {
@@ -76,5 +81,16 @@ func TestValidator_SubjectUserset(t *testing.T) {
 	env.Operations[0].Subject = "role:admin#assignee"
 	if err := v.Validate(env, "payments"); err != nil {
 		t.Fatalf("expected valid userset subject, got %v", err)
+	}
+}
+
+func TestValidator_ScopedGroupObjectAllowed(t *testing.T) {
+	v := NewValidator()
+	env := validEnvelope()
+	env.Service = "support"
+	env.Operations[0].Relation = "member"
+	env.Operations[0].Object = "support/group:g-1"
+	if err := v.Validate(env, "support"); err != nil {
+		t.Fatalf("expected scoped service group object to be allowed, got %v", err)
 	}
 }

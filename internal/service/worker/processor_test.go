@@ -397,6 +397,49 @@ func TestProcessRow_InvalidOperation_IsPermanent(t *testing.T) {
 	assertIncPermanentFailure(t, metrics, permanentFailureCall{service: "payments", messageID: "", code: "invalid_operation"})
 }
 
+func TestProcessRow_CoreGroupObject_IsPermanent(t *testing.T) {
+	for _, op := range []*messagesv1.PermissionOperation{
+		writeOp("user:u1", "member", "group:g-1"),
+		deleteOp("user:u1", "member", "group:g-1"),
+	} {
+		repo := &fakeRepo{}
+		applier := &fakeApplier{}
+		metrics := &fakeMetrics{}
+		p := newTestProcessor(repo, applier, 5, metrics)
+
+		row := permissions.ClaimedRow{
+			ID:      "row-group",
+			Service: "payments",
+			Payload: encodeEnvelope(t, op),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if applier.called {
+			t.Fatal("applier must not be called for core group object")
+		}
+		if repo.failedID != "row-group" || repo.failedCode != "invalid_operation" {
+			t.Fatalf("expected permanent invalid_operation, got %+v", repo)
+		}
+	}
+
+	repo := &fakeRepo{}
+	applier := &fakeApplier{}
+	metrics := &fakeMetrics{}
+	p := newTestProcessor(repo, applier, 5, metrics)
+	row := permissions.ClaimedRow{
+		ID:      "row-scoped-group",
+		Service: "support",
+		Payload: encodeEnvelope(t, writeOp("user:u1", "member", "support/group:g-1")),
+	}
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !applier.called || len(applier.writes) != 1 || applier.writes[0].Object != "support/group:g-1" {
+		t.Fatalf("expected scoped support/group write to succeed, got %+v", applier)
+	}
+}
+
 func TestProcessRow_LogsCorrelationID_OnSuccess(t *testing.T) {
 	repo := &fakeRepo{}
 	applier := &fakeApplier{}

@@ -124,6 +124,10 @@ func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupl
 	)
 
 	for _, op := range env.GetOperations() {
+		if err := permissions.ValidatePersistedObject(op.GetObject()); err != nil {
+			return nil, nil, permanent("invalid_operation",
+				fmt.Errorf("message %s: %w", env.GetMessageId(), err))
+		}
 		switch op.GetOp() {
 		case messagesv1.PermissionOp_PERMISSION_OP_WRITE:
 			writes = append(writes, client.ClientTupleKey{
