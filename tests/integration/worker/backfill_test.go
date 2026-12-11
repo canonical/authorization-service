@@ -278,11 +278,12 @@ func TestWorker_ResourceBackfill_EndToEnd(t *testing.T) {
 
 		for i := range 105 {
 			rid := uuid.NewString()
-			require.NoError(t, mgmtRepo.UpsertRole(ctx, &permissions.Role{
+			_, err = mgmtRepo.UpsertRole(ctx, &permissions.Role{
 				ID:     rid,
 				Tenant: chunkTenant,
 				Name:   fmt.Sprintf("bulk-admin-%d-%s", i, suffix),
-			}))
+			})
+			require.NoError(t, err)
 			_, err := pool.Exec(ctx, `INSERT INTO role_role_types (role_id, role_type_id) VALUES ($1, $2)`, rid, adminRoleTypeID)
 			require.NoError(t, err)
 		}
