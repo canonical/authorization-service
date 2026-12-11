@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.3.0](https://github.com/canonical/authorization-service/compare/v2.2.0...v2.3.0) (2026-12-11)
+
+
+### Features
+
+* **authz:** add offline authz validate, write-model --dry-run, and model/rules cross-validation ([a1bc429](https://github.com/canonical/authorization-service/commit/a1bc429bb39b76ddd8b925d728748e60113ba144))
+* **authz:** add offline authz validate, write-model --dry-run, and model/rules cross-validation ([#133](https://github.com/canonical/authorization-service/issues/133)) ([c4cc41b](https://github.com/canonical/authorization-service/commit/c4cc41b9ec68480d32c8893e8a8db125988e3468))
+* **authz:** allow group#member on role.assignee and drop owner ([8b3fbbe](https://github.com/canonical/authorization-service/commit/8b3fbbe547999f9efee9b9fead4fe48ca716f590))
+* **authz:** inject STS TokenClaims groups as contextual tuples ([85d89e8](https://github.com/canonical/authorization-service/commit/85d89e85350d7b88f293f4613ba398c3beac9a70))
+* **client:** vendor sts.v1.TokenClaims proto and Go bindings ([8775798](https://github.com/canonical/authorization-service/commit/87757989953f4d65414fd0ec5684f13e6796edc8))
+* **federate:** allow portal users to access tenant-service /me/tenants ([#132](https://github.com/canonical/authorization-service/issues/132)) ([f491161](https://github.com/canonical/authorization-service/commit/f4911610da29ed5db901026168738ae742aa80d9))
+* **listen,worker:** reject persisted writes targeting core group type ([6cc45aa](https://github.com/canonical/authorization-service/commit/6cc45aac14e36d564258e8bdde0b711c126371a3))
+* **worker:** attach tenant_match per OpenFGA model type restriction ([043c4c5](https://github.com/canonical/authorization-service/commit/043c4c5bc9a6069eb65ed9392370244704620199))
+
+
+### Bug Fixes
+
+* **authz:** address PR [#133](https://github.com/canonical/authorization-service/issues/133) review feedback ([526e3c5](https://github.com/canonical/authorization-service/commit/526e3c5d7856293db72edb9bf85c765797ba2a18))
+* **deps:** remediate Go stdlib and x/net CVEs across CI, rock, and Docker ([832437b](https://github.com/canonical/authorization-service/commit/832437b3acba38ad4b74cc39d2a40fa7535fc5d6))
+* **federate:** match support routes on the /gateway/support prefix ([122e9c9](https://github.com/canonical/authorization-service/commit/122e9c95fc368d7877e5c179a176905a7b9fcf8e))
+* **federate:** match support routes on the /gateway/support prefix ([#144](https://github.com/canonical/authorization-service/issues/144)) ([8c93ebe](https://github.com/canonical/authorization-service/commit/8c93ebeab9fdc4b3e5a6c52dbedb337598839be5))
+
 ## [2.2.0](https://github.com/canonical/authorization-service/compare/v2.1.0...v2.2.0) (2026-11-25)
 
 
