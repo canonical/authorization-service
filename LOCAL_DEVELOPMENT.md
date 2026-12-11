@@ -335,6 +335,21 @@ curl -i http://localhost:8071/healthz
 curl -i http://localhost:8072/healthz
 ```
 
+### ReBAC Management API
+
+When `serve` runs with OpenFGA, Postgres, and a configured
+`OPENFGA_AUTHORIZATION_MODEL_ID`, the ReBAC management API is mounted on the REST
+gateway under `/api/v1/*` (roles, user/group role assignments, direct permission
+listings with `permission_type`/`can_grant` filtering, and `GET
+/api/v1/operations/{operation_id}`). Mutations return `202 Accepted` with a
+`Location` header for asynchronous processing. List the assignable permission
+catalog with:
+
+```bash
+curl -s http://localhost:8070/api/v1/permissions \
+  -H "Authorization: Bearer <sts-token>"
+```
+
 ---
 
 ## 6. Testing & Code Quality

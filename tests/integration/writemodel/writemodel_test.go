@@ -181,4 +181,28 @@ func TestWriteModel_Integration(t *testing.T) {
 	if conditions := model.GetConditions(); len(conditions) != 0 {
 		t.Errorf("expected no conditions in the compiled model, got %v", conditions)
 	}
+
+	// Verify computed can_grant aliases.
+	foundCanGrant := map[string]bool{
+		"generic-asset":   false,
+		"tenant":          false,
+		"support/feature": false,
+	}
+
+	for _, td := range model.GetTypeDefinitions() {
+		typeName := td.GetType()
+		relations := td.GetRelations()
+
+		if _, ok := foundCanGrant[typeName]; ok {
+			if _, exists := relations["can_grant"]; exists {
+				foundCanGrant[typeName] = true
+			}
+		}
+	}
+
+	for typeName, found := range foundCanGrant {
+		if !found {
+			t.Errorf("expected computed relation 'can_grant' not found on type %q", typeName)
+		}
+	}
 }

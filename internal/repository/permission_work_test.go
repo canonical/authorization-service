@@ -13,6 +13,9 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pashagolub/pgxmock/v5"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
+
+	messagesv1 "github.com/canonical/authorization-service/api/v1"
 
 	"github.com/canonical/authorization-service/internal/model/permissions"
 	repomocks "github.com/canonical/authorization-service/internal/repository/mocks"
@@ -170,31 +173,43 @@ func TestPermissionWork_ClaimBatch_Empty(t *testing.T) {
 
 func TestPermissionWork_RecordProcessed_Success(t *testing.T) {
 	mockDB, pool := setupWorkMocks(t)
+	payload, err := proto.Marshal(&messagesv1.PermissionUpdateEnvelope{
+		Version: "1",
+		Service: "payments",
+		Tenant:  new("300"),
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
 
 	mockDB.EXPECT().
 		Begin(gomock.Any()).
 		DoAndReturn(func(ctx context.Context) (interface{}, error) {
 			pool.ExpectBegin()
-			// Direct subject write (6 args including id)
+			// Tenant payload lookup for bookkeeping scoping.
+			pool.ExpectQuery("SELECT payload FROM permission_update_work").
+				WithArgs("row-1").
+				WillReturnRows(pgxmock.NewRows([]string{"payload"}).AddRow(payload))
+			// Direct subject write (7 args including id and tenant "300")
 			pool.ExpectExec("INSERT INTO authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs(pgxmock.AnyArg(), "payments", "user:u1", (*string)(nil), "viewer", "doc:d1", "300").
 				WillReturnResult(pgxmock.NewResult("INSERT", 1))
-			// Userset subject write (6 args including id)
+			// Userset subject write (7 args including id and tenant "300")
 			pool.ExpectExec("INSERT INTO authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs(pgxmock.AnyArg(), "payments", "role:admin", new("assignee"), "reader", "doc:d3", "300").
 				WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
-			// Direct subject delete (3 args, because IS NULL does not use a placeholder)
+			// Direct subject delete (tenant is no longer part of the predicate).
 			pool.ExpectExec("DELETE FROM authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs("doc:d2", "editor", "user:u2").
 				WillReturnResult(pgxmock.NewResult("DELETE", 1))
-			// Userset subject delete (4 args)
+			// Userset subject delete.
 			pool.ExpectExec("DELETE FROM authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs("doc:d4", "editor", "role:member", "assignee").
 				WillReturnResult(pgxmock.NewResult("DELETE", 1))
 
 			pool.ExpectExec("UPDATE permission_update_work").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs(pgxmock.AnyArg(), "row-1").
 				WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 			pool.ExpectCommit()
 			return pool.Begin(ctx)
@@ -202,7 +217,7 @@ func TestPermissionWork_RecordProcessed_Success(t *testing.T) {
 
 	metrics := &fakeQueryMetrics{}
 	repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
-	err := repo.RecordProcessed(context.Background(), "row-1", "payments",
+	err = repo.RecordProcessed(context.Background(), "row-1", "payments",
 		[]permissions.Tuple{
 			{Subject: "user:u1", Relation: "viewer", Object: "doc:d1"},
 			{Subject: "role:admin#assignee", Relation: "reader", Object: "doc:d3"},
@@ -290,4 +305,25 @@ func TestPermissionWork_ReclaimStale(t *testing.T) {
 		t.Fatalf("expected 3 reclaimed rows, got %d", n)
 	}
 	assertObserveQuery(t, metrics, "reclaim_stale", false)
+}
+
+func TestPermissionWork_RecordProcessed_PayloadReadFailure(t *testing.T) {
+	mockDB, pool := setupWorkMocks(t)
+
+	mockDB.EXPECT().
+		Begin(gomock.Any()).
+		DoAndReturn(func(ctx context.Context) (interface{}, error) {
+			pool.ExpectBegin()
+			pool.ExpectQuery("SELECT payload FROM permission_update_work").
+				WithArgs("row-1").
+				WillReturnError(errors.New("db down"))
+			pool.ExpectRollback()
+			return pool.Begin(ctx)
+		})
+
+	repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+	err := repo.RecordProcessed(context.Background(), "row-1", "payments", nil, nil)
+	if err == nil {
+		t.Fatal("expected payload read failure to abort bookkeeping")
+	}
 }

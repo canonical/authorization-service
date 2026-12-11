@@ -86,6 +86,14 @@ func (p *Processor) ProcessRow(ctx context.Context, row permissions.ClaimedRow) 
 		return p.fail(ctx, row, err)
 	}
 
+	// A role may have been soft-deleted after this work was queued. Drop writes
+	// that would recreate its assignments or grants; deletes still run so the
+	// cleanup converges.
+	writes, err = p.dropWritesForDeletedRoles(ctx, writes)
+	if err != nil {
+		return p.retryOrFail(ctx, row, "role_lookup_failed", err)
+	}
+
 	if err := p.applier.ApplyTuples(ctx, writes, deletes); err != nil {
 		return p.classifyAndRecord(ctx, row, err)
 	}
@@ -107,6 +115,49 @@ func (p *Processor) ProcessRow(ctx context.Context, row permissions.ClaimedRow) 
 		"correlation_id", strOrEmpty(row.CorrelationID), "writes", len(writes), "deletes", len(deletes))
 	p.metrics.IncProcessed(row.Service)
 	return nil
+}
+
+// dropWritesForDeletedRoles removes assignee/grant writes whose role has been
+// soft-deleted. Role IDs are checked once per batch.
+func (p *Processor) dropWritesForDeletedRoles(ctx context.Context, writes []client.ClientTupleKey) ([]client.ClientTupleKey, error) {
+	deleted := make(map[string]bool)
+	out := make([]client.ClientTupleKey, 0, len(writes))
+	for _, w := range writes {
+		roleID, ok := managedRoleID(w)
+		if !ok {
+			out = append(out, w)
+			continue
+		}
+		isDeleted, checked := deleted[roleID]
+		if !checked {
+			var err error
+			isDeleted, err = p.repo.IsRoleDeleted(ctx, roleID)
+			if err != nil {
+				return nil, err
+			}
+			deleted[roleID] = isDeleted
+		}
+		if isDeleted {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out, nil
+}
+
+// managedRoleID returns the canonical role UUID when a write targets a tenant
+// role assignment or a role's resource grant.
+func managedRoleID(t client.ClientTupleKey) (string, bool) {
+	if t.Relation == "assignee" {
+		if id, ok := permissions.ParseRoleUUID(t.Object); ok {
+			return id, true
+		}
+	}
+	base, rel := permissions.ParseSubject(t.User)
+	if rel != nil && *rel == "assignee" {
+		return permissions.ParseRoleUUID(base)
+	}
+	return "", false
 }
 
 // buildTuples decodes the stored envelope and splits its operations into OpenFGA

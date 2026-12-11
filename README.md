@@ -381,8 +381,38 @@ View the results by opening `coverage.html` in your browser.
   - `GetPermissions`
   - `ListPermissions`
   - `DeletePermissions`
+- **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService`
+  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`
+  - Permission catalog: `ListAvailablePermissions`
+  - Direct permissions: `ListRolePermissions`, `GrantRolePermissions`, `RevokeRolePermissions`, `ListUserPermissions`, `GrantUserPermissions`, `RevokeUserPermissions`, `ListGroupPermissions` (read-only)
+  - Role assignments: `ListUserRoles`, `AssignUserRole`, `RemoveUserRole`, `ListGroupRoles`, `AssignGroupRole`, `RemoveGroupRole`
+  - Operation status: `GetOperation`
 - **Envoy External Authorization**: `envoy.service.auth.v3.Authorization`
   - `Check`
+
+### ReBAC Management REST API (`/api/v1/*`, Port `8070`)
+
+The `RebacManagementService` is exposed over REST through the gRPC gateway. All
+endpoints authenticate an STS `Bearer` token (decoding `sts.v1.TokenClaims`:
+`sub`, `tenant_id`, `groups`), resolve an optional `tenant` scope (defaulting to
+the token's `tenant_id`), and inject ephemeral contextual `group#member` tuples
+into OpenFGA checks. Mutations return `202 Accepted` with
+`Location: /api/v1/operations/{operation_id}` for asynchronous processing through
+`permission_update_work`.
+
+- Roles: `GET /api/v1/roles`, `GET|PUT|DELETE /api/v1/roles/{role_id}`
+- Permission catalog: `GET /api/v1/permissions`
+- Direct permissions (keyset-paginated, `resource_type`/`resource_id`/`permission_type`/`exact` filters):
+  - `GET|POST|DELETE /api/v1/roles/{role_id}/permissions`
+  - `GET|POST|DELETE /api/v1/users/{user_id}/permissions`
+  - `GET /api/v1/groups/{group_id}/permissions` (read-only)
+- Role assignments: `GET|POST|DELETE /api/v1/users/{user_id}/roles[/{role_id}]`, `GET|POST|DELETE /api/v1/groups/{group_id}/roles[/{role_id}]`
+- Operation status: `GET /api/v1/operations/{operation_id}`
+
+Permission listings are **direct-only** (stored `authorization_tuples`, no
+server-side role/group expansion); clients compose effective views from the
+`/roles` links plus the direct permission endpoints. The generated OpenAPI v2/v3
+specs live in `openapi/` (`api.swagger.json`, `api.yaml`).
 
 ### HTTP & Health Check Endpoints (Default Port `8070`)
 - `GET /healthz` - Liveness/readiness health check exposed across `serve`, `listen`, and `worker` via `internal/health` (returning `200 OK` with `Content-Type: application/json` and body `{"status":"SERVING"}`).

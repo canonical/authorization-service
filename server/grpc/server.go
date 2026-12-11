@@ -18,16 +18,18 @@ import (
 	"github.com/canonical/authorization-service/internal/metrics"
 	"github.com/canonical/authorization-service/internal/service/authz"
 	"github.com/canonical/authorization-service/internal/service/listen"
+	"github.com/canonical/authorization-service/internal/service/management"
 	"github.com/canonical/authorization-service/internal/service/permissions"
 )
 
 // Server represents the gRPC server
 type Server struct {
-	grpcServer         *grpc.Server
-	listener           net.Listener
-	permissionsService *permissions.Service
-	externalAuthz      *authz.ExternalAuthzService
+	grpcServer          *grpc.Server
+	listener            net.Listener
+	permissionsService  *permissions.Service
+	externalAuthz       *authz.ExternalAuthzService
 	permissionIngestion *listen.GRPCIngestionServer
+	rebacManagement     *management.GRPCServer
 
 	logger *slog.Logger
 }
@@ -56,6 +58,13 @@ func WithPermissionIngestionService(svc *listen.GRPCIngestionServer) ServerOptio
 	}
 }
 
+// WithRebacManagementService sets the ReBAC management service
+func WithRebacManagementService(svc *management.GRPCServer) ServerOption {
+	return func(s *Server) {
+		s.rebacManagement = svc
+	}
+}
+
 // NewServer creates a new gRPC server. reg registers the request-count and
 // latency collectors; pass a fresh internal/metrics.NewRegistry() per process.
 func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Registry, opts ...ServerOption) (*Server, error) {
@@ -65,24 +74,26 @@ func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Re
 	}
 
 	grpcMetrics := metrics.NewGRPCMetrics(reg)
-	grpcServer := grpc.NewServer(
-		grpc.ChainUnaryInterceptor(
-			requestIDInterceptor(),
-			loggingInterceptor(logger),
-			recoveryInterceptor(logger),
-			grpcMetrics.UnaryServerInterceptor(),
-		),
-	)
-
 	server := &Server{
-		grpcServer: grpcServer,
-		listener:   listener,
-		logger:     logger,
+		listener: listener,
+		logger:   logger,
 	}
 
 	for _, opt := range opts {
 		opt(server)
 	}
+
+	interceptors := []grpc.UnaryServerInterceptor{
+		requestIDInterceptor(),
+		loggingInterceptor(logger),
+		recoveryInterceptor(logger),
+		grpcMetrics.UnaryServerInterceptor(),
+	}
+	if server.rebacManagement != nil {
+		interceptors = append(interceptors, server.rebacManagement.UnaryInterceptor())
+	}
+	server.grpcServer = grpc.NewServer(grpc.ChainUnaryInterceptor(interceptors...))
+	grpcServer := server.grpcServer
 
 	// Health check service
 	healthServer := health.NewServer()
@@ -101,6 +112,11 @@ func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Re
 	if server.permissionIngestion != nil {
 		server.permissionIngestion.Register(grpcServer)
 		logger.Info("Registered Permission Ingestion service")
+	}
+
+	if server.rebacManagement != nil {
+		server.rebacManagement.Register(grpcServer)
+		logger.Info("Registered ReBAC Management service")
 	}
 
 	return server, nil

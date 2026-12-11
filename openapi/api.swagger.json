@@ -15,6 +15,9 @@
   },
   "tags": [
     {
+      "name": "RebacManagementService"
+    },
+    {
       "name": "PermissionIngestionService"
     },
     {
@@ -31,6 +34,749 @@
     "application/json"
   ],
   "paths": {
+    "/api/v1/roles": {
+      "get": {
+        "summary": "ListRoles returns active roles in the target tenant.",
+        "operationId": "ListRoles",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "after",
+            "description": "cursor from the last returned seq_id",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/roles/{roleId}": {
+      "get": {
+        "summary": "GetRole returns one active role by ID in the target tenant.",
+        "operationId": "GetRole",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "roleId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      },
+      "delete": {
+        "summary": "DeleteRole soft-deletes a role and enqueues cleanup of its user and group\nassignments and resource permissions.",
+        "operationId": "DeleteRole",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "roleId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      },
+      "put": {
+        "summary": "UpsertRole creates or updates a role in the target tenant.",
+        "operationId": "UpsertRole",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "roleId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/RebacManagementServiceUpsertRoleBody"
+            }
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/permissions": {
+      "get": {
+        "summary": "ListAvailablePermissions returns the assignable permission catalog from\nthe active authorization model, excluding computed-only relations.",
+        "operationId": "ListAvailablePermissions",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "resourceType",
+            "description": "optional filter",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/roles/{roleId}/permissions": {
+      "get": {
+        "summary": "ListRolePermissions returns direct resource permissions granted to a role.",
+        "operationId": "ListRolePermissions",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "roleId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "resourceType",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "resourceId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "permissionType",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "exact",
+            "in": "query",
+            "required": false,
+            "type": "boolean"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      },
+      "delete": {
+        "summary": "RevokeRolePermissions enqueues resource permission revocations for a role.",
+        "operationId": "RevokeRolePermissions",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "roleId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/RebacManagementServiceRevokeRolePermissionsBody"
+            }
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      },
+      "post": {
+        "summary": "GrantRolePermissions enqueues resource permission grants for a role.",
+        "operationId": "GrantRolePermissions",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "roleId",
+            "description": "role_id from the request path",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/RebacManagementServiceGrantRolePermissionsBody"
+            }
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/users/{userId}/permissions": {
+      "get": {
+        "summary": "ListUserPermissions returns direct resource permissions granted to a user.",
+        "operationId": "ListUserPermissions",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "resourceType",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "resourceId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "permissionType",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "exact",
+            "in": "query",
+            "required": false,
+            "type": "boolean"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      },
+      "delete": {
+        "summary": "RevokeUserPermissions enqueues resource permission revocations for a user.",
+        "operationId": "RevokeUserPermissions",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/RebacManagementServiceRevokeUserPermissionsBody"
+            }
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      },
+      "post": {
+        "summary": "GrantUserPermissions enqueues resource permission grants for a user.",
+        "operationId": "GrantUserPermissions",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "userId",
+            "description": "user_id from the request path",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/RebacManagementServiceGrantUserPermissionsBody"
+            }
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/groups/{groupId}/permissions": {
+      "get": {
+        "summary": "ListGroupPermissions returns direct resource permissions granted to a\ngroup (read-only; groups receive managed access through roles).",
+        "operationId": "ListGroupPermissions",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "groupId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "resourceType",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "resourceId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "permissionType",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "exact",
+            "in": "query",
+            "required": false,
+            "type": "boolean"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/users/{userId}/roles": {
+      "get": {
+        "summary": "ListUserRoles returns active roles assigned to a user in the target tenant.",
+        "operationId": "ListUserRoles",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      },
+      "post": {
+        "summary": "AssignUserRole enqueues a user-to-role assignment in the target tenant.",
+        "operationId": "AssignUserRole",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "userId",
+            "description": "user_id from the request path",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/RebacManagementServiceAssignUserRoleBody"
+            }
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/users/{userId}/roles/{roleId}": {
+      "delete": {
+        "summary": "RemoveUserRole enqueues removal of a user-to-role assignment.",
+        "operationId": "RemoveUserRole",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "roleId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/groups/{groupId}/roles": {
+      "get": {
+        "summary": "ListGroupRoles returns active roles assigned to a group in the target\ntenant.",
+        "operationId": "ListGroupRoles",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "groupId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "format": "int32"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      },
+      "post": {
+        "summary": "AssignGroupRole enqueues a group-to-role assignment in the target tenant.",
+        "operationId": "AssignGroupRole",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "groupId",
+            "description": "group_id from the request path",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/RebacManagementServiceAssignGroupRoleBody"
+            }
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/groups/{groupId}/roles/{roleId}": {
+      "delete": {
+        "summary": "RemoveGroupRole enqueues removal of a group-to-role assignment.",
+        "operationId": "RemoveGroupRole",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "groupId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "roleId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/operations/{operationId}": {
+      "get": {
+        "summary": "GetOperation returns the status of a queued management mutation visible to\nthe caller's target tenant.",
+        "operationId": "GetOperation",
+        "responses": {
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "operationId",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "tenant",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          }
+        ],
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
     "/v1/permissions": {
       "get": {
         "summary": "ListPermissions lists all registered permissions",
@@ -144,6 +890,102 @@
     }
   },
   "definitions": {
+    "RebacManagementServiceAssignGroupRoleBody": {
+      "type": "object",
+      "properties": {
+        "tenant": {
+          "type": "string"
+        },
+        "roleId": {
+          "type": "string"
+        }
+      }
+    },
+    "RebacManagementServiceAssignUserRoleBody": {
+      "type": "object",
+      "properties": {
+        "tenant": {
+          "type": "string"
+        },
+        "roleId": {
+          "type": "string"
+        }
+      }
+    },
+    "RebacManagementServiceGrantRolePermissionsBody": {
+      "type": "object",
+      "properties": {
+        "tenant": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1PermissionItem"
+          }
+        }
+      }
+    },
+    "RebacManagementServiceGrantUserPermissionsBody": {
+      "type": "object",
+      "properties": {
+        "tenant": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1PermissionItem"
+          }
+        }
+      }
+    },
+    "RebacManagementServiceRevokeRolePermissionsBody": {
+      "type": "object",
+      "properties": {
+        "tenant": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1PermissionItem"
+          }
+        }
+      }
+    },
+    "RebacManagementServiceRevokeUserPermissionsBody": {
+      "type": "object",
+      "properties": {
+        "tenant": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1PermissionItem"
+          }
+        }
+      }
+    },
+    "RebacManagementServiceUpsertRoleBody": {
+      "type": "object",
+      "properties": {
+        "tenant": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
     "protobufAny": {
       "type": "object",
       "properties": {
@@ -180,11 +1022,50 @@
         }
       }
     },
+    "v1AssignablePermissions": {
+      "type": "object",
+      "properties": {
+        "resourceType": {
+          "type": "string"
+        },
+        "permissionTypes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "description": "AssignablePermissions describes assignable permissions for a resource type."
+    },
     "v1DeletePermissionsResponse": {
       "type": "object",
       "properties": {
         "success": {
           "type": "boolean"
+        }
+      }
+    },
+    "v1GetOperationResponse": {
+      "type": "object",
+      "properties": {
+        "operationId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "title": "received, processing, completed, failed"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "error": {
+          "type": "string",
+          "title": "populated when status is failed"
         }
       }
     },
@@ -209,9 +1090,44 @@
         }
       }
     },
+    "v1GetRoleResponse": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "$ref": "#/definitions/v1Role"
+        }
+      }
+    },
     "v1IngestPermissionUpdateResponse": {
       "type": "object",
       "description": "IngestPermissionUpdateResponse is returned when a permission-update envelope\nhas been durably persisted or recognized as a duplicate."
+    },
+    "v1ListAvailablePermissionsResponse": {
+      "type": "object",
+      "properties": {
+        "resourceTypes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1AssignablePermissions"
+          }
+        }
+      }
+    },
+    "v1ListManagementPermissionsResponse": {
+      "type": "object",
+      "properties": {
+        "permissions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1PermissionGrant"
+          }
+        },
+        "nextCursor": {
+          "type": "string"
+        }
+      }
     },
     "v1ListPermissionsResponse": {
       "type": "object",
@@ -227,6 +1143,72 @@
           "type": "string"
         }
       }
+    },
+    "v1ListRolesResponse": {
+      "type": "object",
+      "properties": {
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1Role"
+          }
+        },
+        "nextCursor": {
+          "type": "string"
+        }
+      }
+    },
+    "v1MutationAccepted": {
+      "type": "object",
+      "properties": {
+        "operationId": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "description": "MutationAccepted is returned by asynchronous mutation endpoints (HTTP 202)."
+    },
+    "v1PermissionGrant": {
+      "type": "object",
+      "properties": {
+        "resourceType": {
+          "type": "string"
+        },
+        "resourceId": {
+          "type": "string"
+        },
+        "permissionType": {
+          "type": "string"
+        },
+        "subjectType": {
+          "type": "string",
+          "title": "user, role, or group"
+        },
+        "subjectId": {
+          "type": "string"
+        }
+      },
+      "description": "PermissionGrant is a stored direct permission returned by list endpoints."
+    },
+    "v1PermissionItem": {
+      "type": "object",
+      "properties": {
+        "resourceType": {
+          "type": "string",
+          "title": "OpenFGA object type such as svc-x/contract"
+        },
+        "resourceId": {
+          "type": "string"
+        },
+        "permissionType": {
+          "type": "string",
+          "title": "assignable relation such as can_edit"
+        }
+      },
+      "description": "PermissionItem is a natural-key permission operation on a resource."
     },
     "v1PermissionOp": {
       "type": "string",
@@ -287,6 +1269,40 @@
         "registeredAt": {
           "type": "string",
           "format": "date-time"
+        }
+      }
+    },
+    "v1Role": {
+      "type": "object",
+      "properties": {
+        "roleId": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "description": "Role describes a named authorization grouping in a tenant."
+    },
+    "v1UpsertRoleResponse": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "$ref": "#/definitions/v1Role"
         }
       }
     }

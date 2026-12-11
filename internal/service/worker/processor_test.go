@@ -44,12 +44,28 @@ type fakeRepo struct {
 	retryIncAttempt bool
 
 	recordProcessedErr error
+	deletedRoles       map[string]bool
 
 	calls []string
 }
 
 func (f *fakeRepo) Insert(context.Context, permissions.WorkRow) error { return nil }
 
+func (f *fakeRepo) InsertReturningID(context.Context, permissions.WorkRow) (string, error) {
+	return "", nil
+}
+
+func (f *fakeRepo) GetIDByIdempotencyKey(context.Context, string, string) (string, error) {
+	return "", nil
+}
+
+func (f *fakeRepo) GetByID(context.Context, string) (*permissions.OperationRecord, error) {
+	return nil, nil
+}
+
+func (f *fakeRepo) IsRoleDeleted(_ context.Context, roleID string) (bool, error) {
+	return f.deletedRoles[roleID], nil
+}
 func (f *fakeRepo) ClaimBatch(context.Context, int, time.Duration) ([]permissions.ClaimedRow, error) {
 	return nil, nil
 }
@@ -513,3 +529,33 @@ func TestProcessRow_LogsCorrelationID_OnRetry(t *testing.T) {
 	}
 }
 
+func TestProcessRow_DropsWritesForSoftDeletedRole(t *testing.T) {
+	const roleID = "00000000-0000-7000-8000-0000000000a1"
+	repo := &fakeRepo{deletedRoles: map[string]bool{roleID: true}}
+	applier := &fakeApplier{}
+	p := newTestProcessor(repo, applier, 5, &fakeMetrics{})
+
+	row := permissions.ClaimedRow{
+		ID:      "row-1",
+		Service: "authorization-service",
+		Payload: encodeEnvelope(t,
+			writeOp("user:u1", "assignee", "role:"+roleID),
+			writeOp("role:"+roleID+"#assignee", "can_edit", "generic-asset:doc-1"),
+			writeOp("user:u2", "viewer", "doc:d2"),
+			deleteOp("user:u3", "assignee", "role:"+roleID),
+		),
+	}
+	if err := p.ProcessRow(context.Background(), row); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(applier.writes) != 1 || applier.writes[0].User != "user:u2" {
+		t.Fatalf("expected only the non-role write to survive, got %+v", applier.writes)
+	}
+	if len(applier.deletes) != 1 {
+		t.Fatalf("expected cleanup deletes to still run, got %+v", applier.deletes)
+	}
+	if len(repo.processedWrites) != 1 || repo.processedWrites[0].Subject != "user:u2" {
+		t.Fatalf("bookkeeping must mirror the filtered writes, got %+v", repo.processedWrites)
+	}
+}

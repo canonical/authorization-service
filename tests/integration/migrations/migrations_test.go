@@ -13,8 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/canonical/authorization-service/migrations"
 	"github.com/canonical/authorization-service/internal/testutil"
+	"github.com/canonical/authorization-service/migrations"
 	"github.com/canonical/authorization-service/tests/integration/suite"
 )
 
@@ -49,6 +49,9 @@ func TestMigrations_Lifecycle(t *testing.T) {
 		"authorization_rule_tuple",
 		"permission_update_work",
 		"authorization_tuples",
+		"roles",
+		"user_roles",
+		"group_roles",
 	}
 
 	for _, tbl := range expectedTables {
