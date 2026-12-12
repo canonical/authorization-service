@@ -134,6 +134,9 @@ func ValidateSeedFile(f rules.SeedFile) error {
 				errs = append(errs, fmt.Errorf("rule match %q at rule %d is invalid: whitespace is not allowed in file %s", r.Match, idx, f.FilePath))
 			}
 		}
+		if r.Priority < -32768 || r.Priority > 32767 {
+			errs = append(errs, fmt.Errorf("priority %d at rule %d must be between -32768 and 32767 in file %s", r.Priority, idx, f.FilePath))
+		}
 		if len(r.Tuples) == 0 {
 			errs = append(errs, fmt.Errorf("rule %d (%s %s) in file %s must contain at least one tuple", idx, r.Method, r.Match, f.FilePath))
 		}
