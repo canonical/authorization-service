@@ -1536,6 +1536,10 @@
     {
       "description": "RebacManagementService exposes domain-level ReBAC management over gRPC and\nthe REST gateway (/api/v1/*). All endpoints authenticate an STS Bearer JWT,\nresolve an optional tenant scope, and authorize payloads before queueing\nasynchronous permission-update work.",
       "name": "RebacManagementService"
+    },
+    {
+      "description": "RuleIngestionService provides internal programmatic gRPC endpoints for\nvalidating, applying, and inspecting federated service endpoint route rules.\nThe deployment network is the access-control boundary. Callers do not\npresent application credentials.",
+      "name": "RuleIngestionService"
     }
   ]
 }

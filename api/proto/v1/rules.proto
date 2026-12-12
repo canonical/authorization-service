@@ -1,0 +1,73 @@
+// Copyright 2026 Canonical Ltd.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+syntax = "proto3";
+package authorization.service.api.v1;
+
+option go_package = "github.com/canonical/authorization-service/api/proto/v1";
+
+// RuleIngestionService provides internal programmatic gRPC endpoints for
+// validating, applying, and inspecting federated service endpoint route rules.
+// The deployment network is the access-control boundary. Callers do not
+// present application credentials.
+service RuleIngestionService {
+  // IngestServiceRules validates a service's route rule set against syntax,
+  // namespace scoping, and the live OpenFGA authorization model, and unless
+  // dry_run is true, atomically applies it. Rollforward revisioning is the
+  // default; force bypasses only the revision check.
+  rpc IngestServiceRules(IngestServiceRulesRequest) returns (IngestServiceRulesResponse);
+
+  // GetServiceRules returns the active revision, description, and route rules
+  // for a federated service slug.
+  rpc GetServiceRules(GetServiceRulesRequest) returns (GetServiceRulesResponse);
+}
+
+message IngestServiceRulesRequest {
+  string version = 1;
+  string service = 2;
+  string revision = 3;
+  string description = 4;
+  repeated RouteRule rules = 5;
+  bool dry_run = 6;
+  bool force = 7;
+}
+
+enum IngestStatus {
+  INGEST_STATUS_UNSPECIFIED = 0;
+  INGEST_STATUS_VALIDATED = 1;
+  INGEST_STATUS_APPLIED = 2;
+  INGEST_STATUS_SKIPPED = 3;
+  INGEST_STATUS_REJECTED_SAME_REVISION = 4;
+}
+
+message IngestServiceRulesResponse {
+  IngestStatus status = 1;
+  string active_revision = 2;
+  repeated string warnings = 3;
+}
+
+message GetServiceRulesRequest {
+  string service = 1;
+}
+
+message GetServiceRulesResponse {
+  string version = 1;
+  string service = 2;
+  string revision = 3;
+  string description = 4;
+  repeated RouteRule rules = 5;
+}
+
+message RouteRule {
+  string method = 1;
+  string match = 2;
+  int32 priority = 3;
+  repeated RuleTuple tuples = 4;
+}
+
+message RuleTuple {
+  string user_resource_type = 1;
+  string permission = 2;
+  string object_resource_type = 3;
+  string object_resource_id = 4;
+}
