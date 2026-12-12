@@ -5,7 +5,9 @@ package rules
 
 import (
 	"context"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/openfga/go-sdk/client"
 
 	"github.com/canonical/authorization-service/internal/model/rules"
@@ -21,4 +23,20 @@ type TupleResolverInterface interface {
 
 type ResourceMapperInterface interface {
 	Map(ctx context.Context, userID, method, path string) ([]client.ClientBatchCheckItem, *rules.RuleWithTuples, error)
+}
+
+// RuleIngestMetrics records Prometheus metrics for dynamic rule ingestion.
+type RuleIngestMetrics interface {
+	RecordRuleIngest(result string, duration time.Duration)
+}
+
+// RuleIngestRepository defines the persistence operations required by RuleIngestionServer.
+type RuleIngestRepository interface {
+	UpsertFederatedService(ctx context.Context, tx pgx.Tx, slug, description string) (string, error)
+	LockFederatedService(ctx context.Context, tx pgx.Tx, serviceID string) error
+	GetCurrentRevision(ctx context.Context, tx pgx.Tx, serviceID string) (string, bool, error)
+	GetCurrentRules(ctx context.Context, tx pgx.Tx, serviceID string) (*rules.StoredServiceRules, error)
+	ReplaceServiceRules(ctx context.Context, tx pgx.Tx, serviceID, revision string, compiledRules []rules.CompiledRuleWithTuples) error
+	GetServiceRulesBySlug(ctx context.Context, slug string) (*rules.StoredServiceRules, error)
+	GetActiveRuleMetadata(ctx context.Context, excludeServiceSlug string) ([]rules.RuleMetadata, error)
 }
