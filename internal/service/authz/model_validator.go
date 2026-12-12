@@ -13,7 +13,6 @@ import (
 	"path"
 	"sort"
 	"strings"
-	"unicode"
 
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	openfga "github.com/openfga/go-sdk"
@@ -118,18 +117,21 @@ func FindOrphanFGAFiles(fsys fs.FS, modFile *transformer.ModFile) ([]string, err
 }
 
 // CrossValidateRulesWithModel verifies that every tuple in seedFiles references types and relations
-// defined in authModel. For 3-segment multitenant types (<tenant>/<serviceSlug>/<type>), it checks
-// an exact match first and falls back to <serviceSlug>/<type>.
+// defined in authModel. It delegates to the same implementation used by gRPC
+// ingestion so offline and live validation cannot drift.
 func CrossValidateRulesWithModel(authModel *openfgav1.AuthorizationModel, seedFiles []modelrules.SeedFile) error {
 	if authModel == nil {
 		return fmt.Errorf("compiled authorization model cannot be nil")
 	}
 
-	typeRelations := make(map[string]map[string]bool, len(authModel.GetTypeDefinitions()))
+	typeRelations := make(map[string]map[string]struct{}, len(authModel.GetTypeDefinitions()))
+	roleAssigneeRelations := make(map[string]map[string]bool, len(authModel.GetTypeDefinitions()))
 	for _, td := range authModel.GetTypeDefinitions() {
-		rels := make(map[string]bool, len(td.GetRelations()))
+		rels := make(map[string]struct{}, len(td.GetRelations()))
+		roleAssignee := make(map[string]bool, len(td.GetRelations()))
 		meta := td.GetMetadata().GetRelations()
 		for relName := range td.GetRelations() {
+			rels[relName] = struct{}{}
 			acceptsRoleAssignee := false
 			if rm, ok := meta[relName]; ok {
 				for _, drut := range rm.GetDirectlyRelatedUserTypes() {
@@ -139,55 +141,20 @@ func CrossValidateRulesWithModel(authModel *openfgav1.AuthorizationModel, seedFi
 					}
 				}
 			}
-			rels[relName] = acceptsRoleAssignee
+			roleAssignee[relName] = acceptsRoleAssignee
 		}
 		typeRelations[td.GetType()] = rels
-	}
-
-	resolveType := func(resourceType string) (string, bool) {
-		if _, ok := typeRelations[resourceType]; ok {
-			return resourceType, true
-		}
-		if parts := strings.Split(resourceType, "/"); len(parts) == 3 &&
-			parts[0] != "" && parts[1] != "" && parts[2] != "" &&
-			!strings.ContainsFunc(parts[0], func(r rune) bool { return unicode.IsSpace(r) || r == ':' || r == '#' }) {
-			fallback := parts[1] + "/" + parts[2]
-			if _, ok := typeRelations[fallback]; ok {
-				return fallback, true
-			}
-		}
-		return "", false
+		roleAssigneeRelations[td.GetType()] = roleAssignee
 	}
 
 	var errs []error
 	for _, sf := range seedFiles {
-		for idx, r := range sf.Rules {
-			for tIdx, t := range r.Tuples {
-				if t.UserResourceType != "" {
-					if _, ok := resolveType(t.UserResourceType); !ok {
-						errs = append(errs, fmt.Errorf(
-							"cross-check failed in %s (service %q, rule %d %s %s, tuple %d): userResourceType %q is not defined in the OpenFGA model",
-							sf.FilePath, sf.Service, idx, r.Method, r.Match, tIdx, t.UserResourceType,
-						))
-					}
-				}
-
-				if t.ObjectResourceType != "" {
-					resolvedObjType, ok := resolveType(t.ObjectResourceType)
-					if !ok {
-						errs = append(errs, fmt.Errorf(
-							"cross-check failed in %s (service %q, rule %d %s %s, tuple %d): objectResourceType %q is not defined in the OpenFGA model",
-							sf.FilePath, sf.Service, idx, r.Method, r.Match, tIdx, t.ObjectResourceType,
-						))
-					} else if t.Permission != "" {
-						if _, relOK := typeRelations[resolvedObjType][t.Permission]; !relOK {
-							errs = append(errs, fmt.Errorf(
-								"cross-check failed in %s (service %q, rule %d %s %s, tuple %d): permission %q is not defined on type %q in the OpenFGA model",
-								sf.FilePath, sf.Service, idx, r.Method, r.Match, tIdx, t.Permission, resolvedObjType,
-							))
-						}
-					}
-				}
+		if err := rules.CrossValidateRulesWithTypeRelations(typeRelations, []modelrules.SeedFile{sf}); err != nil {
+			var ve *rules.ValidationErrors
+			if errors.As(err, &ve) {
+				errs = append(errs, ve.Errors...)
+			} else {
+				errs = append(errs, err)
 			}
 		}
 
@@ -217,7 +184,7 @@ func CrossValidateRulesWithModel(authModel *openfgav1.AuthorizationModel, seedFi
 					if rel == "" {
 						continue
 					}
-					acceptsRoleAssignee, relOK := typeRelations[resolvedObjType][rel]
+					acceptsRoleAssignee, relOK := roleAssigneeRelations[resolvedObjType][rel]
 					if !relOK {
 						errs = append(errs, fmt.Errorf(
 							"cross-check failed in %s (service %q, backfill[%d], role_type %q): relation %q is not defined on type %q in the OpenFGA model",
