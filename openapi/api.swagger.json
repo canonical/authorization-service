@@ -257,6 +257,20 @@
       },
       "type": "object"
     },
+    "v1ListRoleUsersResponse": {
+      "properties": {
+        "nextCursor": {
+          "type": "string"
+        },
+        "userIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "v1ListRolesResponse": {
       "properties": {
         "nextCursor": {
@@ -1075,6 +1089,56 @@
           }
         },
         "summary": "GrantRolePermissions enqueues resource permission grants for a role.",
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/roles/{roleId}/users": {
+      "get": {
+        "operationId": "ListRoleUsers",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "roleId",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "in": "query",
+            "name": "tenant",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "format": "int32",
+            "in": "query",
+            "name": "pageSize",
+            "required": false,
+            "type": "integer"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListRoleUsersResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "summary": "ListRoleUsers returns users directly assigned to an active role in the\ntarget tenant.",
         "tags": [
           "RebacManagementService"
         ]

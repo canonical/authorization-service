@@ -28,6 +28,14 @@ service RebacManagementService {
     };
   }
 
+  // ListRoleUsers returns users directly assigned to an active role in the
+  // target tenant.
+  rpc ListRoleUsers(ListRoleUsersRequest) returns (ListRoleUsersResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/roles/{role_id}/users"
+    };
+  }
+
   // UpsertRole creates or updates a role in the target tenant.
   rpc UpsertRole(UpsertRoleRequest) returns (UpsertRoleResponse) {
     option (google.api.http) = {
@@ -323,6 +331,17 @@ message ListAvailablePermissionsResponse {
   repeated AssignablePermissions resource_types = 1;
 }
 
+message ListRoleUsersRequest {
+  optional string tenant = 1;
+  string role_id = 2;
+  string after = 3;
+  int32 page_size = 4;
+}
+
+message ListRoleUsersResponse {
+  repeated string user_ids = 1;
+  string next_cursor = 2;
+}
 message ListRolePermissionsRequest {
   optional string tenant = 1;
   string role_id = 2;

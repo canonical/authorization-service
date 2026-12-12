@@ -83,6 +83,15 @@ func TestGeneratedOpenAPIContract(t *testing.T) {
 	}
 
 	paths, _ := doc["paths"].(map[string]any)
+	roleUsers, ok := paths["/api/v1/roles/{roleId}/users"].(map[string]any)
+	if !ok {
+		t.Fatal("api.swagger.json missing /api/v1/roles/{roleId}/users")
+	}
+	getUsers := roleUsers["get"].(map[string]any)
+	if _, ok := getUsers["responses"].(map[string]any)["200"]; !ok {
+		t.Error("ListRoleUsers missing 200 response")
+	}
+
 	for path, rawItem := range paths {
 		if !strings.HasPrefix(path, "/api/v1/") {
 			continue
@@ -131,7 +140,7 @@ func TestGeneratedOpenAPIContract(t *testing.T) {
 		t.Fatalf("read api.yaml: %v", err)
 	}
 	yamlStr := string(rawYAML)
-	for _, needle := range []string{"Bearer:", "Idempotency-Key", "Location:"} {
+	for _, needle := range []string{"/api/v1/roles/{roleId}/users:", "Bearer:", "Idempotency-Key", "Location:"} {
 		if !strings.Contains(yamlStr, needle) {
 			t.Errorf("api.yaml missing expected contract entry %q", needle)
 		}

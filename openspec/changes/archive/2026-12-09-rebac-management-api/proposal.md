@@ -6,7 +6,7 @@ Portal applications need domain APIs to manage roles, user-role links, group-rol
 
 ## What Changes
 
-- Expose gRPC and REST APIs on `serve` for roles, user-role assignments, group-role assignments (`/api/v1/groups/{group_id}/roles`), direct role/user/group permission listings, role/user grants and revocations, permission catalog discovery, and operation status.
+- Expose gRPC and REST APIs on `serve` for roles, role assignees (`GET /api/v1/roles/{role_id}/users`), user-role assignments, group-role assignments (`/api/v1/groups/{group_id}/roles`), direct role/user/group permission listings, role/user grants and revocations, permission catalog discovery, and operation status.
 - Build on PR #149 (`sts.v1.TokenClaims` with `sub`, `tenant_id`, ephemeral contextual `groups`, and `owner`-free, `tenant_match`-free `core.fga`), add computed `can_grant` aliases, and drop global `multitenancy_enabled` and per-rule `tenant_match` (resolving #154).
 - Serve `GET /api/v1/{users,roles,groups}/{id}/permissions` as direct-link `authorization_tuples` projections with `seq_id` keyset pagination (max `page_size` 100) and `permission_type` filtering (`can_grant`, concentric expansion, optional `exact=true`).
 - Persist soft links in `roles`, `user_roles`, and `group_roles` while keeping `user -> group` membership ephemeral in STS tokens.
@@ -24,7 +24,7 @@ Portal applications need domain APIs to manage roles, user-role links, group-rol
 ## Capabilities
 
 ### New Capabilities
-- `rebac-management-api`: Domain gRPC and REST APIs on `serve` for roles, user-role and group-role links, direct permission listing with filtering, role/user grants and offboarded revocations, payload authorization, caller/RPC/tenant-scoped idempotency, bounded pagination, and operation status.
+- `rebac-management-api`: Domain gRPC and REST APIs on `serve` for roles, role-assignee listing, user-role and group-role links, direct permission listing with filtering, role/user grants and offboarded revocations, payload authorization, caller/RPC/tenant-scoped idempotency, bounded pagination, and operation status.
 
 ### Modified Capabilities
 - `permission-update-ingestion`: Carries `tenant` and internal `cleanup_role_id` in `PermissionUpdateEnvelope`, syncs active-role `user_roles`/`group_roles` and tenant-less natural-key `authorization_tuples`, and provides bounded resumable role cleanup and retry compensation.

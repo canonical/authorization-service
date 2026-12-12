@@ -420,6 +420,45 @@ func (s *GRPCServer) ListRolePermissions(ctx context.Context, req *messagesv1.Li
 	}, req.GetResourceType(), req.GetResourceId(), req.GetPermissionType(), req.GetExact(), req.GetAfter(), req.GetPageSize())
 }
 
+func (s *GRPCServer) ListRoleUsers(ctx context.Context, req *messagesv1.ListRoleUsersRequest) (*messagesv1.ListRoleUsersResponse, error) {
+	c, err := s.auth(ctx, req.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	tenant := c.tenantID
+	if err := s.svc.requireTenantRead(ctx, c, tenant); err != nil {
+		return nil, mapErr(err)
+	}
+	roleID, err := parseRoleID(req.GetRoleId())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	role, err := s.svc.mgmt.GetRole(ctx, tenant, roleID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if role == nil {
+		return nil, mapErr(errNotFound)
+	}
+	after, err := parseCursor(req.GetAfter())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	pageSize, err := normalizePageSize(req.GetPageSize())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	userIDs, next, err := s.svc.mgmt.ListRoleUsers(ctx, tenant, roleID, after, pageSize)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	out := &messagesv1.ListRoleUsersResponse{UserIds: userIDs}
+	if next > 0 {
+		out.NextCursor = strconv.FormatInt(next, 10)
+	}
+	return out, nil
+}
+
 func (s *GRPCServer) ListUserPermissions(ctx context.Context, req *messagesv1.ListUserPermissionsRequest) (*messagesv1.ListManagementPermissionsResponse, error) {
 	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {

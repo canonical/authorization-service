@@ -382,7 +382,7 @@ View the results by opening `coverage.html` in your browser.
   - `ListPermissions`
   - `DeletePermissions`
 - **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService`
-  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`
+  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`, `ListRoleUsers`
   - Permission catalog: `ListAvailablePermissions`
   - Direct permissions: `ListRolePermissions`, `GrantRolePermissions`, `RevokeRolePermissions`, `ListUserPermissions`, `GrantUserPermissions`, `RevokeUserPermissions`, `ListGroupPermissions` (read-only)
   - Role assignments: `ListUserRoles`, `AssignUserRole`, `RemoveUserRole`, `ListGroupRoles`, `AssignGroupRole`, `RemoveGroupRole`
@@ -417,6 +417,7 @@ original operation safely; reusing a key with a different request returns
 - Role assignments:
   - `GET /api/v1/users/{user_id}/roles`, `POST /api/v1/users/{user_id}/roles`, `DELETE /api/v1/users/{user_id}/roles/{role_id}`
   - `GET /api/v1/groups/{group_id}/roles`, `POST /api/v1/groups/{group_id}/roles`, `DELETE /api/v1/groups/{group_id}/roles/{role_id}`
+  - `GET /api/v1/roles/{role_id}/users` lists direct user assignees
 - Operation status: `GET /api/v1/operations/{operation_id}`
 
 Permission listings are **direct-only** (stored `authorization_tuples`, no

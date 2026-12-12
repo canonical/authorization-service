@@ -170,6 +170,15 @@ components:
                         $ref: '#/components/schemas/v1GetPermissionsResponse'
                     type: array
             type: object
+        v1ListRoleUsersResponse:
+            properties:
+                nextCursor:
+                    type: string
+                userIds:
+                    items:
+                        type: string
+                    type: array
+            type: object
         v1ListRolesResponse:
             properties:
                 nextCursor:
@@ -820,6 +829,46 @@ paths:
                                 $ref: '#/components/schemas/rpcStatus'
                     description: An unexpected error response.
             summary: GrantRolePermissions enqueues resource permission grants for a role.
+            tags:
+                - RebacManagementService
+    /api/v1/roles/{roleId}/users:
+        get:
+            operationId: ListRoleUsers
+            parameters:
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - in: query
+                  name: after
+                  schema:
+                    type: string
+                - in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRoleUsersResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: |-
+                ListRoleUsers returns users directly assigned to an active role in the
+                target tenant.
             tags:
                 - RebacManagementService
     /api/v1/users/{userId}/permissions:

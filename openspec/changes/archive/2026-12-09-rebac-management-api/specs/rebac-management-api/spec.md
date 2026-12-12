@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines the domain-level gRPC and HTTP REST APIs on `serve` for managing roles, user-to-role assignments, group-to-role assignments, and resource permissions, while supporting filtered direct permission queries, idempotent replay, and asynchronous operation tracking.
+Defines the domain-level gRPC and HTTP REST APIs on `serve` for managing roles, user-to-role assignments, group-to-role assignments, and resource permissions, while supporting filtered direct permission queries, role-assignee listing, idempotent replay, and asynchronous operation tracking.
 
 ## ADDED Requirements
 
@@ -100,7 +100,18 @@ The service SHALL expose `GET /api/v1/roles`, `GET /api/v1/roles/{role_id}`, `PU
 
 #### Scenario: Soft-deleting a role and enqueueing cleanup
 - **WHEN** an authorized caller invokes `DELETE /api/v1/roles/{role_id}` for an active role in the target `tenant`
-- **THEN** `serve` marks the role deleted so subsequent `GET /api/v1/roles`, `GET /api/v1/users/{user_id}/roles`, and `GET /api/v1/groups/{group_id}/roles` exclude it immediately, enqueues cleanup of the role's user assignments, group assignments, and resource permissions, and returns HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` and `operation_id`
+- **THEN** `serve` marks the role deleted so subsequent `GET /api/v1/roles`, `GET /api/v1/roles/{role_id}/users`, `GET /api/v1/users/{user_id}/roles`, and `GET /api/v1/groups/{group_id}/roles` exclude it immediately, enqueues cleanup of the role's user assignments, group assignments, and resource permissions, and returns HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` and `operation_id`
+
+### Requirement: Role Assignee Listing
+The service SHALL expose `GET /api/v1/roles/{role_id}/users` returning the users directly assigned to an active role in the target tenant. The response SHALL use cursor pagination with `after` and `page_size`. The service SHALL exclude group-inherited assignments and soft-deleted roles.
+
+#### Scenario: Listing users assigned to a role
+- **WHEN** an authorized caller invokes `GET /api/v1/roles/{role_id}/users` for an active role in the caller's tenant
+- **THEN** `serve` returns HTTP `200 OK` with the directly assigned user IDs ordered by cursor sequence and a `next_cursor` when more results exist
+
+#### Scenario: Rejecting role-assignee listing for an unknown or deleted role
+- **WHEN** an authorized caller invokes `GET /api/v1/roles/{role_id}/users` for a role that does not exist, belongs to another tenant, or is soft-deleted
+- **THEN** `serve` returns HTTP `404 Not Found` / gRPC `NotFound`
 
 ### Requirement: Permission Catalog Discovery
 The service SHALL expose `GET /api/v1/permissions` returning the resource types and directly assignable permission types defined in the active authorization model, excluding computed-only alias relations such as `can_grant`.

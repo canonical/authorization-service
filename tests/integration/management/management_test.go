@@ -390,6 +390,15 @@ func TestManagement_EndToEnd(t *testing.T) {
 	if len(rolesResp.GetRoles()) != 1 || rolesResp.GetRoles()[0].GetRoleId() != roleID {
 		t.Fatalf("expected assigned role in mirror, got %+v", rolesResp.GetRoles())
 	}
+	usersResp, err := cli.ListRoleUsers(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListRoleUsersRequest{
+		RoleId: roleID,
+	})
+	if err != nil {
+		t.Fatalf("ListRoleUsers after worker: %v", err)
+	}
+	if len(usersResp.GetUserIds()) != 1 || usersResp.GetUserIds()[0] != "u-bob" {
+		t.Fatalf("expected direct role assignee u-bob, got %+v", usersResp.GetUserIds())
+	}
 
 	// A caller whose token tenant differs cannot read the operation even when it
 	// names the operation's tenant explicitly.
@@ -551,7 +560,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 	}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied for cross-tenant UUID overwrite, got %v", err)
 	}
-	// Cross-tenant GetRole / ListRoles are isolated.
+	// Cross-tenant GetRole / ListRoleUsers / ListRolePermissions are isolated.
 	if _, err := cli.GetRole(metadata.NewOutgoingContext(ctx, bearer("tok-other-admin")), &messagesv1.GetRoleRequest{RoleId: roleID}); status.Code(err) != codes.NotFound {
 		t.Fatalf("expected NotFound for cross-tenant GetRole, got %v", err)
 	}
@@ -715,6 +724,11 @@ func TestManagement_EndToEnd(t *testing.T) {
 		RoleId: roleID,
 	}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied for deleted role assignment, got %v", err)
+	}
+	if _, err := cli.ListRoleUsers(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.ListRoleUsersRequest{
+		RoleId: roleID,
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for deleted role assignees, got %v", err)
 	}
 	if _, err := cli.RemoveUserRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.RemoveRoleAssignmentRequest{
 		UserId: "u-bob",

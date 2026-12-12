@@ -74,6 +74,10 @@ func (m *handlerMgmtRepo) GetRole(ctx context.Context, tenant, id string) (*perm
 	return m.mgmtRepo.GetRole(ctx, tenant, id)
 }
 
+func (m *handlerMgmtRepo) ListRoleUsers(_ context.Context, tenant, roleID string, _ int64, _ int) ([]string, int64, error) {
+	return m.roleUsers[tenant+":"+roleID], m.roleUsersNext, nil
+}
+
 func (m *handlerMgmtRepo) ListUserPermissions(_ context.Context, _, _ string, f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
 	m.lastPermFilter = f
 	return nil, 0, nil
@@ -213,6 +217,50 @@ func TestGRPCServer_ListRolePermissions_AuthorizesBeforeLookup(t *testing.T) {
 		RoleId: roleID,
 	})
 	require.NoError(t, err)
+}
+
+func TestGRPCServer_ListRoleUsers(t *testing.T) {
+	roleID := "00000000-0000-7000-8000-0000000000a1"
+	srv, mr, _, _ := newHandlerTestServer(t, map[string]any{
+		"sub":       "u-reader",
+		"tenant_id": "t1",
+	}, func(client.ClientBatchCheckItem) bool { return false })
+
+	t.Run("missing or deleted role returns NotFound", func(t *testing.T) {
+		_, err := srv.ListRoleUsers(incomingBearer("tok"), &messagesv1.ListRoleUsersRequest{RoleId: roleID})
+		assert.Equal(t, codes.NotFound, status.Code(err))
+	})
+
+	t.Run("active role returns paginated assignees", func(t *testing.T) {
+		mr.roles["t1:"+roleID] = &permissions.Role{ID: roleID, Tenant: "t1", Name: "editors"}
+		mr.roleUsers["t1:"+roleID] = []string{"u-1", "u-2"}
+		mr.roleUsersNext = 42
+
+		resp, err := srv.ListRoleUsers(incomingBearer("tok"), &messagesv1.ListRoleUsersRequest{
+			RoleId:   roleID,
+			PageSize: 2,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"u-1", "u-2"}, resp.GetUserIds())
+		assert.Equal(t, "42", resp.GetNextCursor())
+	})
+
+	t.Run("rejects oversized page_size", func(t *testing.T) {
+		_, err := srv.ListRoleUsers(incomingBearer("tok"), &messagesv1.ListRoleUsersRequest{
+			RoleId:   roleID,
+			PageSize: 101,
+		})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	})
+
+	t.Run("denies cross-tenant reader without can_view", func(t *testing.T) {
+		other := "t2"
+		_, err := srv.ListRoleUsers(incomingBearer("tok"), &messagesv1.ListRoleUsersRequest{
+			Tenant: &other,
+			RoleId: roleID,
+		})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	})
 }
 
 func TestGRPCServer_ListPermissions_CrossTypeExpansion(t *testing.T) {

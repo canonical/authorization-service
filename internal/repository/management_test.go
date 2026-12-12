@@ -87,6 +87,30 @@ func TestManagementRepository_ListRoles_Keyset(t *testing.T) {
 	require.Len(t, roles, 2)
 	assert.Equal(t, int64(12), next)
 }
+func TestManagementRepository_ListRoleUsers(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	rows := pgxmock.NewRows([]string{"user_id", "seq_id"}).
+		AddRow("u1", int64(11)).
+		AddRow("u2", int64(12)).
+		AddRow("u3", int64(13))
+
+	mockDB.EXPECT().
+		Query(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+			pool.ExpectQuery("SELECT ur.user_id, ur.seq_id").
+				WithArgs("role-1", "t-1", int64(0), 3).
+				WillReturnRows(rows)
+			return pool.Query(ctx, query, args...)
+		})
+
+	userIDs, next, err := repo.ListRoleUsers(context.Background(), "t-1", "role-1", 0, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"u1", "u2"}, userIDs)
+	assert.Equal(t, int64(12), next)
+}
+
 func TestManagementRepository_SoftDeleteRole(t *testing.T) {
 	mockDB, pool := setupMocks(t)
 	repo := NewPostgresManagementRepository(mockDB, nil)

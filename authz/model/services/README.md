@@ -62,7 +62,7 @@ To isolate authorization models and resource types to a specific service scope a
 
 #### ReBAC Management API (Phase 1)
 
-`authorization-service` federates its own ReBAC management API (`/api/v1/*`) via `authz/model/services/authorization-service/rules.yaml`, gating every management route on `can_access` for `service:authorization-service`. Handler-level payload inspection then enforces `can_grant` + `permission_type` on resource grants and `can_edit` on `tenant:{tenant}` (or global `role:admin`) for role/assignment mutations.
+`authorization-service` federates its own ReBAC management API (`/api/v1/*`) via `authz/model/services/authorization-service/rules.yaml`, gating every management route on `can_access` for `service:authorization-service`. Handler-level payload inspection then enforces `can_grant` + `permission_type` on resource grants and `can_edit` on `tenant:{tenant}` (or global `role:admin`) for role/assignment mutations. `GET /api/v1/roles/{role_id}/users` lists direct user assignees and uses the same route gate.
 
 Rollout for the management schema (`migrations/00004_rebac_management_schema.sql`: `roles`, `user_roles`, `group_roles`, decomposed `authorization_tuples`, `permission_update_work.request_hash`):
 1. Run `./bin/app migrate` to apply the schema before deploying new binaries.
