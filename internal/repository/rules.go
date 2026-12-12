@@ -60,6 +60,8 @@ func (r *PostgresRuleRepository) buildFindCandidatesQuery(method string, pathPre
 }
 
 // FindCandidates retrieves candidate rules (with their tuples) for the given HTTP method and path.
+// The lookup is global across services. The deployment manager owns cross-service
+// path partitioning and receives advisory overlap warnings during ingestion.
 func (r *PostgresRuleRepository) FindCandidates(ctx context.Context, method, path string) (result []*rules.RuleWithTuples, err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("find_candidates", err, time.Since(start)) }()

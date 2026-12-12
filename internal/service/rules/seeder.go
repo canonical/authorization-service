@@ -595,6 +595,7 @@ func compileSeedRules(file rules.SeedFile) ([]rules.CompiledRuleWithTuples, erro
 		}
 
 		compiledRules = append(compiledRules, rules.CompiledRuleWithTuples{
+			Match:        r.Match,
 			Method:       r.Method,
 			SegmentCount: cp.SegmentCount,
 			StaticPrefix: cp.StaticPrefix,
