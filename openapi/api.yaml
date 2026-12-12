@@ -1,5 +1,64 @@
 components:
     schemas:
+        RebacManagementServiceAssignGroupRoleBody:
+            properties:
+                roleId:
+                    type: string
+                tenant:
+                    type: string
+            type: object
+        RebacManagementServiceAssignUserRoleBody:
+            properties:
+                roleId:
+                    type: string
+                tenant:
+                    type: string
+            type: object
+        RebacManagementServiceGrantRolePermissionsBody:
+            properties:
+                items:
+                    items:
+                        $ref: '#/components/schemas/v1PermissionItem'
+                    type: array
+                tenant:
+                    type: string
+            type: object
+        RebacManagementServiceGrantUserPermissionsBody:
+            properties:
+                items:
+                    items:
+                        $ref: '#/components/schemas/v1PermissionItem'
+                    type: array
+                tenant:
+                    type: string
+            type: object
+        RebacManagementServiceRevokeRolePermissionsBody:
+            properties:
+                items:
+                    items:
+                        $ref: '#/components/schemas/v1PermissionItem'
+                    type: array
+                tenant:
+                    type: string
+            type: object
+        RebacManagementServiceRevokeUserPermissionsBody:
+            properties:
+                items:
+                    items:
+                        $ref: '#/components/schemas/v1PermissionItem'
+                    type: array
+                tenant:
+                    type: string
+            type: object
+        RebacManagementServiceUpsertRoleBody:
+            properties:
+                description:
+                    type: string
+                name:
+                    type: string
+                tenant:
+                    type: string
+            type: object
         protobufAny:
             additionalProperties: {}
             properties:
@@ -30,10 +89,37 @@ components:
                 message:
                     type: string
             type: object
+        v1AssignablePermissions:
+            description: AssignablePermissions describes assignable permissions for a resource type.
+            properties:
+                permissionTypes:
+                    items:
+                        type: string
+                    type: array
+                resourceType:
+                    type: string
+            type: object
         v1DeletePermissionsResponse:
             properties:
                 success:
                     type: boolean
+            type: object
+        v1GetOperationResponse:
+            properties:
+                createdAt:
+                    format: date-time
+                    type: string
+                error:
+                    title: populated when status is failed
+                    type: string
+                operationId:
+                    type: string
+                status:
+                    title: received, processing, completed, failed
+                    type: string
+                updatedAt:
+                    format: date-time
+                    type: string
             type: object
         v1GetPermissionsResponse:
             properties:
@@ -49,6 +135,32 @@ components:
                 version:
                     type: string
             type: object
+        v1GetRoleResponse:
+            properties:
+                role:
+                    $ref: '#/components/schemas/v1Role'
+            type: object
+        v1IngestPermissionUpdateResponse:
+            description: |-
+                IngestPermissionUpdateResponse is returned when a permission-update envelope
+                has been durably persisted or recognized as a duplicate.
+            type: object
+        v1ListAvailablePermissionsResponse:
+            properties:
+                resourceTypes:
+                    items:
+                        $ref: '#/components/schemas/v1AssignablePermissions'
+                    type: array
+            type: object
+        v1ListManagementPermissionsResponse:
+            properties:
+                nextCursor:
+                    type: string
+                permissions:
+                    items:
+                        $ref: '#/components/schemas/v1PermissionGrant'
+                    type: array
+            type: object
         v1ListPermissionsResponse:
             properties:
                 nextPageToken:
@@ -57,6 +169,83 @@ components:
                     items:
                         $ref: '#/components/schemas/v1GetPermissionsResponse'
                     type: array
+            type: object
+        v1ListRoleUsersResponse:
+            properties:
+                nextCursor:
+                    type: string
+                userIds:
+                    items:
+                        type: string
+                    type: array
+            type: object
+        v1ListRolesResponse:
+            properties:
+                nextCursor:
+                    type: string
+                roles:
+                    items:
+                        $ref: '#/components/schemas/v1Role'
+                    type: array
+            type: object
+        v1MutationAccepted:
+            description: MutationAccepted is returned by asynchronous mutation endpoints (HTTP 202).
+            properties:
+                operationId:
+                    type: string
+                status:
+                    type: string
+            type: object
+        v1PermissionGrant:
+            description: PermissionGrant is a stored direct permission returned by list endpoints.
+            properties:
+                permissionType:
+                    type: string
+                resourceId:
+                    type: string
+                resourceType:
+                    type: string
+                subjectId:
+                    type: string
+                subjectType:
+                    title: user, role, or group
+                    type: string
+            type: object
+        v1PermissionItem:
+            description: PermissionItem is a natural-key permission operation on a resource.
+            properties:
+                permissionType:
+                    title: assignable relation such as can_edit
+                    type: string
+                resourceId:
+                    type: string
+                resourceType:
+                    title: OpenFGA object type such as svc-x/contract
+                    type: string
+            type: object
+        v1PermissionOp:
+            default: PERMISSION_OP_UNSPECIFIED
+            description: '- PERMISSION_OP_UNSPECIFIED: Zero value to notice when an operation wasn''t explicitly set'
+            enum:
+                - PERMISSION_OP_UNSPECIFIED
+                - PERMISSION_OP_WRITE
+                - PERMISSION_OP_DELETE
+            title: Enum for operation types; includes unspecified zero value
+            type: string
+        v1PermissionOperation:
+            properties:
+                object:
+                    title: '"type:id" e.g. "invoice:inv-1"'
+                    type: string
+                op:
+                    $ref: '#/components/schemas/v1PermissionOp'
+                relation:
+                    title: relation name e.g. "viewer", "owner"
+                    type: string
+                subject:
+                    title: '"type:id" e.g. "user:u2"'
+                    type: string
+            title: Single operation that maps to one or more OpenFGA tuple writes/deletes
             type: object
         v1RegisterPermissionsRequest:
             properties:
@@ -77,7 +266,35 @@ components:
                     format: date-time
                     type: string
             type: object
+        v1Role:
+            description: Role describes a named authorization grouping in a tenant.
+            properties:
+                createdAt:
+                    format: date-time
+                    type: string
+                description:
+                    type: string
+                name:
+                    type: string
+                roleId:
+                    type: string
+                tenant:
+                    type: string
+                updatedAt:
+                    format: date-time
+                    type: string
+            type: object
+        v1UpsertRoleResponse:
+            properties:
+                role:
+                    $ref: '#/components/schemas/v1Role'
+            type: object
     securitySchemes:
+        Bearer:
+            description: STS Bearer JWT
+            in: header
+            name: Authorization
+            type: apiKey
         OAuth2:
             flows:
                 authorizationCode:
@@ -103,6 +320,818 @@ info:
     version: "1.0"
 openapi: 3.0.3
 paths:
+    /api/v1/groups/{groupId}/permissions:
+        get:
+            operationId: ListGroupPermissions
+            parameters:
+                - in: path
+                  name: groupId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - in: query
+                  name: resourceType
+                  schema:
+                    type: string
+                - in: query
+                  name: resourceId
+                  schema:
+                    type: string
+                - in: query
+                  name: permissionType
+                  schema:
+                    type: string
+                - in: query
+                  name: exact
+                  schema:
+                    type: boolean
+                - in: query
+                  name: after
+                  schema:
+                    type: string
+                - in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListManagementPermissionsResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: |-
+                ListGroupPermissions returns direct resource permissions granted to a
+                group (read-only; groups receive managed access through roles).
+            tags:
+                - RebacManagementService
+    /api/v1/groups/{groupId}/roles:
+        get:
+            operationId: ListGroupRoles
+            parameters:
+                - in: path
+                  name: groupId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - in: query
+                  name: after
+                  schema:
+                    type: string
+                - in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRolesResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: |-
+                ListGroupRoles returns active roles assigned to a group in the target
+                tenant.
+            tags:
+                - RebacManagementService
+        post:
+            operationId: AssignGroupRole
+            parameters:
+                - description: group_id from the request path
+                  in: path
+                  name: groupId
+                  required: true
+                  schema:
+                    type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RebacManagementServiceAssignGroupRoleBody'
+                required: true
+                x-originalParamName: body
+            responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: AssignGroupRole enqueues a group-to-role assignment in the target tenant.
+            tags:
+                - RebacManagementService
+    /api/v1/groups/{groupId}/roles/{roleId}:
+        delete:
+            operationId: RemoveGroupRole
+            parameters:
+                - in: path
+                  name: groupId
+                  required: true
+                  schema:
+                    type: string
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
+            responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: RemoveGroupRole enqueues removal of a group-to-role assignment.
+            tags:
+                - RebacManagementService
+    /api/v1/operations/{operationId}:
+        get:
+            operationId: GetOperation
+            parameters:
+                - in: path
+                  name: operationId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1GetOperationResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: |-
+                GetOperation returns the status of a queued management mutation visible to
+                the caller's target tenant.
+            tags:
+                - RebacManagementService
+    /api/v1/permissions:
+        get:
+            operationId: ListAvailablePermissions
+            parameters:
+                - description: optional filter
+                  in: query
+                  name: resourceType
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListAvailablePermissionsResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: |-
+                ListAvailablePermissions returns the assignable permission catalog from
+                the active authorization model, excluding computed-only relations.
+            tags:
+                - RebacManagementService
+    /api/v1/roles:
+        get:
+            operationId: ListRoles
+            parameters:
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - description: cursor from the last returned seq_id
+                  in: query
+                  name: after
+                  schema:
+                    type: string
+                - in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRolesResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: ListRoles returns active roles in the target tenant.
+            tags:
+                - RebacManagementService
+    /api/v1/roles/{roleId}:
+        delete:
+            operationId: DeleteRole
+            parameters:
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
+            responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: |-
+                DeleteRole soft-deletes a role and enqueues cleanup of its user and group
+                assignments and resource permissions.
+            tags:
+                - RebacManagementService
+        get:
+            operationId: GetRole
+            parameters:
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1GetRoleResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: GetRole returns one active role by ID in the target tenant.
+            tags:
+                - RebacManagementService
+        put:
+            operationId: UpsertRole
+            parameters:
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RebacManagementServiceUpsertRoleBody'
+                required: true
+                x-originalParamName: body
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1UpsertRoleResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: UpsertRole creates or updates a role in the target tenant.
+            tags:
+                - RebacManagementService
+    /api/v1/roles/{roleId}/permissions:
+        delete:
+            operationId: RevokeRolePermissions
+            parameters:
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RebacManagementServiceRevokeRolePermissionsBody'
+                required: true
+                x-originalParamName: body
+            responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: RevokeRolePermissions enqueues resource permission revocations for a role.
+            tags:
+                - RebacManagementService
+        get:
+            operationId: ListRolePermissions
+            parameters:
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - in: query
+                  name: resourceType
+                  schema:
+                    type: string
+                - in: query
+                  name: resourceId
+                  schema:
+                    type: string
+                - in: query
+                  name: permissionType
+                  schema:
+                    type: string
+                - in: query
+                  name: exact
+                  schema:
+                    type: boolean
+                - in: query
+                  name: after
+                  schema:
+                    type: string
+                - in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListManagementPermissionsResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: ListRolePermissions returns direct resource permissions granted to a role.
+            tags:
+                - RebacManagementService
+        post:
+            operationId: GrantRolePermissions
+            parameters:
+                - description: role_id from the request path
+                  in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RebacManagementServiceGrantRolePermissionsBody'
+                required: true
+                x-originalParamName: body
+            responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: GrantRolePermissions enqueues resource permission grants for a role.
+            tags:
+                - RebacManagementService
+    /api/v1/roles/{roleId}/users:
+        get:
+            operationId: ListRoleUsers
+            parameters:
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - in: query
+                  name: after
+                  schema:
+                    type: string
+                - in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRoleUsersResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: |-
+                ListRoleUsers returns users directly assigned to an active role in the
+                target tenant.
+            tags:
+                - RebacManagementService
+    /api/v1/users/{userId}/permissions:
+        delete:
+            operationId: RevokeUserPermissions
+            parameters:
+                - in: path
+                  name: userId
+                  required: true
+                  schema:
+                    type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RebacManagementServiceRevokeUserPermissionsBody'
+                required: true
+                x-originalParamName: body
+            responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: RevokeUserPermissions enqueues resource permission revocations for a user.
+            tags:
+                - RebacManagementService
+        get:
+            operationId: ListUserPermissions
+            parameters:
+                - in: path
+                  name: userId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - in: query
+                  name: resourceType
+                  schema:
+                    type: string
+                - in: query
+                  name: resourceId
+                  schema:
+                    type: string
+                - in: query
+                  name: permissionType
+                  schema:
+                    type: string
+                - in: query
+                  name: exact
+                  schema:
+                    type: boolean
+                - in: query
+                  name: after
+                  schema:
+                    type: string
+                - in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListManagementPermissionsResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: ListUserPermissions returns direct resource permissions granted to a user.
+            tags:
+                - RebacManagementService
+        post:
+            operationId: GrantUserPermissions
+            parameters:
+                - description: user_id from the request path
+                  in: path
+                  name: userId
+                  required: true
+                  schema:
+                    type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RebacManagementServiceGrantUserPermissionsBody'
+                required: true
+                x-originalParamName: body
+            responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: GrantUserPermissions enqueues resource permission grants for a user.
+            tags:
+                - RebacManagementService
+    /api/v1/users/{userId}/roles:
+        get:
+            operationId: ListUserRoles
+            parameters:
+                - in: path
+                  name: userId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - in: query
+                  name: after
+                  schema:
+                    type: string
+                - in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRolesResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: ListUserRoles returns active roles assigned to a user in the target tenant.
+            tags:
+                - RebacManagementService
+        post:
+            operationId: AssignUserRole
+            parameters:
+                - description: user_id from the request path
+                  in: path
+                  name: userId
+                  required: true
+                  schema:
+                    type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            $ref: '#/components/schemas/RebacManagementServiceAssignUserRoleBody'
+                required: true
+                x-originalParamName: body
+            responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: AssignUserRole enqueues a user-to-role assignment in the target tenant.
+            tags:
+                - RebacManagementService
+    /api/v1/users/{userId}/roles/{roleId}:
+        delete:
+            operationId: RemoveUserRole
+            parameters:
+                - in: path
+                  name: userId
+                  required: true
+                  schema:
+                    type: string
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
+            responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: RemoveUserRole enqueues removal of a user-to-role assignment.
+            tags:
+                - RebacManagementService
     /v1/permissions:
         get:
             operationId: ListPermissions
@@ -117,6 +1146,12 @@ paths:
                   schema:
                     type: string
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListPermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -136,6 +1171,12 @@ paths:
                 required: true
                 x-originalParamName: body
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1RegisterPermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -155,6 +1196,12 @@ paths:
                   schema:
                     type: string
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1DeletePermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -177,6 +1224,12 @@ paths:
                   schema:
                     type: string
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1GetPermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -186,5 +1239,13 @@ paths:
             summary: GetPermissions retrieves permissions for a service
             tags:
                 - PermissionsService
+security:
+    - Bearer: []
+    - OAuth2:
+        - openid
+        - profile
+        - email
 tags:
+    - name: RebacManagementService
+    - name: PermissionIngestionService
     - name: PermissionsService

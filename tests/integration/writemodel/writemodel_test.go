@@ -181,4 +181,42 @@ func TestWriteModel_Integration(t *testing.T) {
 	if conditions := model.GetConditions(); len(conditions) != 0 {
 		t.Errorf("expected no conditions in the compiled model, got %v", conditions)
 	}
+
+	// Verify computed-only can_grant aliases and their exact target relations.
+	expectedCanGrantTargets := map[string]string{
+		"generic-asset":   "editor",
+		"tenant":          "can_delete",
+		"support/feature": "can_administer",
+	}
+	foundCanGrant := map[string]bool{}
+
+	for _, td := range model.GetTypeDefinitions() {
+		typeName := td.GetType()
+		wantTarget, ok := expectedCanGrantTargets[typeName]
+		if !ok {
+			continue
+		}
+		relations := td.GetRelations()
+		rel, exists := relations["can_grant"]
+		if !exists {
+			continue
+		}
+		foundCanGrant[typeName] = true
+		computed := rel.GetComputedUserset()
+		if gotTarget := computed.GetRelation(); gotTarget != wantTarget {
+			t.Errorf("type %q can_grant computed target = %q, want %q", typeName, gotTarget, wantTarget)
+		}
+		meta := td.GetMetadata()
+		if relMeta, ok := meta.GetRelations()["can_grant"]; ok {
+			if refs := relMeta.GetDirectlyRelatedUserTypes(); len(refs) != 0 {
+				t.Errorf("type %q can_grant must be computed-only, got direct types %v", typeName, refs)
+			}
+		}
+	}
+
+	for typeName := range expectedCanGrantTargets {
+		if !foundCanGrant[typeName] {
+			t.Errorf("expected computed relation 'can_grant' not found on type %q", typeName)
+		}
+	}
 }

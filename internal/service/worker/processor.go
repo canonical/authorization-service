@@ -31,13 +31,14 @@ func strOrEmpty(s *string) string {
 	return *s
 }
 
-// TupleApplier applies a batch of tuple writes and deletes to OpenFGA. The
-// application must be idempotent (duplicate writes and missing deletes are not
-// errors). It is an interface so the Processor's mapping, classification and
-// bookkeeping logic can be unit-tested without the OpenFGA SDK; openFGAApplier is
-// the production implementation.
+// TupleApplier applies a batch of tuple writes and deletes to OpenFGA and reads
+// tuples that reference a role. The application must be idempotent (duplicate
+// writes and missing deletes are not errors). It is an interface so the
+// Processor's mapping, classification and bookkeeping logic can be unit-tested
+// without the OpenFGA SDK; openFGAApplier is the production implementation.
 type TupleApplier interface {
 	ApplyTuples(ctx context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error
+	ReadRoleTuples(ctx context.Context, roleID string) ([]client.ClientTupleKey, error)
 }
 
 // Processor applies a single claimed work row to OpenFGA and records the outcome.
@@ -80,9 +81,30 @@ func NewProcessor(
 // has resolved (processed, retried or failed); it returns an error only if it
 // could not even record the outcome, so the caller can surface it.
 func (p *Processor) ProcessRow(ctx context.Context, row permissions.ClaimedRow) error {
-	writes, deletes, err := p.buildTuples(row)
+	env, err := p.decoder.Decode(row.Payload)
 	if err != nil {
-		// Undecodable payload / bad operation: permanent, cannot succeed on retry.
+		return p.fail(ctx, row, permanent("decode_failed", err))
+	}
+
+	if roleID := env.GetCleanupRoleId(); roleID != "" {
+		return p.processRoleCleanup(ctx, row, roleID)
+	}
+
+	writes, deletes, err := tuplesFromEnvelope(env)
+	if err != nil {
+		return p.fail(ctx, row, err)
+	}
+
+	// A role may have been soft-deleted after this work was queued. Convert
+	// writes that would recreate its assignments or grants into compensating
+	// deletes so the retry cannot resurrect access.
+	writes, deletes, err = p.compensateDeletedRoleWrites(ctx, row.Service, writes, deletes)
+	if err != nil {
+		return p.retryOrFail(ctx, row, "role_lookup_failed", err)
+	}
+
+	writes, deletes, err = normalizeTupleBatch(writes, deletes)
+	if err != nil {
 		return p.fail(ctx, row, err)
 	}
 
@@ -109,15 +131,137 @@ func (p *Processor) ProcessRow(ctx context.Context, row permissions.ClaimedRow) 
 	return nil
 }
 
-// buildTuples decodes the stored envelope and splits its operations into OpenFGA
-// write and delete tuples. The subject/relation/object are already in "type:id"
-// form and were validated at ingestion, so the mapping is 1:1.
-func (p *Processor) buildTuples(row permissions.ClaimedRow) ([]client.ClientTupleKey, []client.ClientTupleKeyWithoutCondition, error) {
-	env, err := p.decoder.Decode(row.Payload)
-	if err != nil {
-		return nil, nil, permanent("decode_failed", err)
+// processRoleCleanup deletes every tuple that references a soft-deleted role.
+// It reads OpenFGA directly so writes applied but not mirrored before a
+// bookkeeping failure are still removed.
+func (p *Processor) processRoleCleanup(ctx context.Context, row permissions.ClaimedRow, roleID string) error {
+	const maxCleanupBatches = 1000
+	for range maxCleanupBatches {
+		tuples, err := p.applier.ReadRoleTuples(ctx, roleID)
+		if err != nil {
+			return p.retryOrFail(ctx, row, "cleanup_read_failed", err)
+		}
+		if len(tuples) == 0 {
+			if err := p.repo.DeleteRoleProjection(ctx, roleID); err != nil {
+				return p.retryOrFail(ctx, row, "cleanup_projection_failed", err)
+			}
+			if err := p.repo.RecordProcessed(ctx, row.ID, row.Service, nil, nil); err != nil {
+				return p.repo.MarkRetry(ctx, row.ID, "bookkeeping_failed", err.Error(), false)
+			}
+			p.metrics.IncProcessed(row.Service)
+			return nil
+		}
+
+		deletes := make([]client.ClientTupleKeyWithoutCondition, 0, len(tuples))
+		for _, tuple := range tuples {
+			deletes = append(deletes, client.ClientTupleKeyWithoutCondition{
+				User:     tuple.User,
+				Relation: tuple.Relation,
+				Object:   tuple.Object,
+			})
+		}
+		if err := p.applier.ApplyTuples(ctx, nil, deletes); err != nil {
+			return p.classifyAndRecord(ctx, row, err)
+		}
+		p.metrics.IncCleanupBatch(row.Service)
+	}
+	return p.retryOrFail(ctx, row, "cleanup_incomplete", fmt.Errorf("role %s still has tuples after %d batches", roleID, maxCleanupBatches))
+}
+
+// compensateDeletedRoleWrites converts writes for soft-deleted roles into
+// idempotent deletes. Role IDs are checked once per batch.
+func (p *Processor) compensateDeletedRoleWrites(ctx context.Context, service string, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) ([]client.ClientTupleKey, []client.ClientTupleKeyWithoutCondition, error) {
+	deleted := make(map[string]bool)
+	outWrites := make([]client.ClientTupleKey, 0, len(writes))
+	outDeletes := append([]client.ClientTupleKeyWithoutCondition(nil), deletes...)
+	for _, w := range writes {
+		roleID, ok := managedRoleID(w)
+		if !ok {
+			outWrites = append(outWrites, w)
+			continue
+		}
+		isDeleted, checked := deleted[roleID]
+		if !checked {
+			var err error
+			isDeleted, err = p.repo.IsRoleDeleted(ctx, roleID)
+			if err != nil {
+				return nil, nil, err
+			}
+			deleted[roleID] = isDeleted
+		}
+		if isDeleted {
+			outDeletes = append(outDeletes, client.ClientTupleKeyWithoutCondition{
+				User:     w.User,
+				Relation: w.Relation,
+				Object:   w.Object,
+			})
+			p.metrics.IncCompensatingDelete(service)
+			continue
+		}
+		outWrites = append(outWrites, w)
+	}
+	return outWrites, outDeletes, nil
+}
+
+type tupleKey struct {
+	user     string
+	relation string
+	object   string
+}
+
+// normalizeTupleBatch deduplicates writes/deletes and rejects batches that
+// exceed one OpenFGA transaction or contain the same tuple in both sets.
+func normalizeTupleBatch(writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) ([]client.ClientTupleKey, []client.ClientTupleKeyWithoutCondition, error) {
+	if len(writes)+len(deletes) > maxTuplesPerWrite {
+		return nil, nil, permanent("batch_too_large", fmt.Errorf("tuple batch has %d entries, limit is %d", len(writes)+len(deletes), maxTuplesPerWrite))
 	}
 
+	writeSeen := make(map[tupleKey]struct{}, len(writes))
+	outWrites := make([]client.ClientTupleKey, 0, len(writes))
+	for _, w := range writes {
+		key := tupleKey{user: w.User, relation: w.Relation, object: w.Object}
+		if _, ok := writeSeen[key]; ok {
+			continue
+		}
+		writeSeen[key] = struct{}{}
+		outWrites = append(outWrites, w)
+	}
+
+	deleteSeen := make(map[tupleKey]struct{}, len(deletes))
+	outDeletes := make([]client.ClientTupleKeyWithoutCondition, 0, len(deletes))
+	for _, d := range deletes {
+		key := tupleKey{user: d.User, relation: d.Relation, object: d.Object}
+		if _, ok := deleteSeen[key]; ok {
+			continue
+		}
+		if _, ok := writeSeen[key]; ok {
+			return nil, nil, permanent("invalid_operation", fmt.Errorf("tuple %s %s %s appears in both writes and deletes", key.user, key.relation, key.object))
+		}
+		deleteSeen[key] = struct{}{}
+		outDeletes = append(outDeletes, d)
+	}
+	return outWrites, outDeletes, nil
+}
+
+// managedRoleID returns the canonical role UUID when a write targets a tenant
+// role assignment or a role's resource grant.
+func managedRoleID(t client.ClientTupleKey) (string, bool) {
+	if t.Relation == "assignee" {
+		if id, ok := permissions.ParseRoleUUID(t.Object); ok {
+			return id, true
+		}
+	}
+	base, rel := permissions.ParseSubject(t.User)
+	if rel != nil && *rel == "assignee" {
+		return permissions.ParseRoleUUID(base)
+	}
+	return "", false
+}
+
+// tuplesFromEnvelope splits an envelope's operations into OpenFGA write and
+// delete tuples. The subject/relation/object are already in "type:id" form and
+// were validated at ingestion, so the mapping is 1:1.
+func tuplesFromEnvelope(env *messagesv1.PermissionUpdateEnvelope) ([]client.ClientTupleKey, []client.ClientTupleKeyWithoutCondition, error) {
 	var (
 		writes  []client.ClientTupleKey
 		deletes []client.ClientTupleKeyWithoutCondition

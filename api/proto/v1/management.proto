@@ -1,0 +1,456 @@
+// Copyright 2026 Canonical Ltd.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+syntax = "proto3";
+package authorization.service.api.v1;
+option go_package = "github.com/canonical/authorization-service/api/proto/v1";
+
+import "google/api/annotations.proto";
+import "google/protobuf/timestamp.proto";
+import "protoc-gen-openapiv2/options/annotations.proto";
+
+// RebacManagementService exposes domain-level ReBAC management over gRPC and
+// the REST gateway (/api/v1/*). All endpoints authenticate an STS Bearer JWT,
+// resolve an optional tenant scope, and authorize payloads before queueing
+// asynchronous permission-update work.
+service RebacManagementService {
+  // ListRoles returns active roles in the target tenant.
+  rpc ListRoles(ListRolesRequest) returns (ListRolesResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/roles"
+    };
+  }
+
+  // GetRole returns one active role by ID in the target tenant.
+  rpc GetRole(GetRoleRequest) returns (GetRoleResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/roles/{role_id}"
+    };
+  }
+
+  // ListRoleUsers returns users directly assigned to an active role in the
+  // target tenant.
+  rpc ListRoleUsers(ListRoleUsersRequest) returns (ListRoleUsersResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/roles/{role_id}/users"
+    };
+  }
+
+  // UpsertRole creates or updates a role in the target tenant.
+  rpc UpsertRole(UpsertRoleRequest) returns (UpsertRoleResponse) {
+    option (google.api.http) = {
+      put: "/api/v1/roles/{role_id}"
+      body: "*"
+    };
+  }
+
+  // DeleteRole soft-deletes a role and enqueues cleanup of its user and group
+  // assignments and resource permissions.
+  rpc DeleteRole(DeleteRoleRequest) returns (MutationAccepted) {
+    option (google.api.http) = {
+      delete: "/api/v1/roles/{role_id}"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      parameters: {
+        headers: {
+          name: "Idempotency-Key"
+          description: "Unique key for safe retries; identical replays return the original operation."
+          type: STRING
+        }
+      }
+    };
+  }
+
+  // ListAvailablePermissions returns the assignable permission catalog from
+  // the active authorization model, excluding computed-only relations.
+  rpc ListAvailablePermissions(ListAvailablePermissionsRequest) returns (ListAvailablePermissionsResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/permissions"
+    };
+  }
+
+  // ListRolePermissions returns direct resource permissions granted to a role.
+  rpc ListRolePermissions(ListRolePermissionsRequest) returns (ListManagementPermissionsResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/roles/{role_id}/permissions"
+    };
+  }
+
+  // GrantRolePermissions enqueues resource permission grants for a role.
+  rpc GrantRolePermissions(GrantRolePermissionsRequest) returns (MutationAccepted) {
+    option (google.api.http) = {
+      post: "/api/v1/roles/{role_id}/permissions"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      parameters: {
+        headers: {
+          name: "Idempotency-Key"
+          description: "Unique key for safe retries; identical replays return the original operation."
+          type: STRING
+        }
+      }
+    };
+  }
+
+  // RevokeRolePermissions enqueues resource permission revocations for a role.
+  rpc RevokeRolePermissions(RevokeRolePermissionsRequest) returns (MutationAccepted) {
+    option (google.api.http) = {
+      delete: "/api/v1/roles/{role_id}/permissions"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      parameters: {
+        headers: {
+          name: "Idempotency-Key"
+          description: "Unique key for safe retries; identical replays return the original operation."
+          type: STRING
+        }
+      }
+    };
+  }
+
+  // ListUserPermissions returns direct resource permissions granted to a user.
+  rpc ListUserPermissions(ListUserPermissionsRequest) returns (ListManagementPermissionsResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/users/{user_id}/permissions"
+    };
+  }
+
+  // GrantUserPermissions enqueues resource permission grants for a user.
+  rpc GrantUserPermissions(GrantUserPermissionsRequest) returns (MutationAccepted) {
+    option (google.api.http) = {
+      post: "/api/v1/users/{user_id}/permissions"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      parameters: {
+        headers: {
+          name: "Idempotency-Key"
+          description: "Unique key for safe retries; identical replays return the original operation."
+          type: STRING
+        }
+      }
+    };
+  }
+
+  // RevokeUserPermissions enqueues resource permission revocations for a user.
+  rpc RevokeUserPermissions(RevokeUserPermissionsRequest) returns (MutationAccepted) {
+    option (google.api.http) = {
+      delete: "/api/v1/users/{user_id}/permissions"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      parameters: {
+        headers: {
+          name: "Idempotency-Key"
+          description: "Unique key for safe retries; identical replays return the original operation."
+          type: STRING
+        }
+      }
+    };
+  }
+
+  // ListGroupPermissions returns direct resource permissions granted to a
+  // group (read-only; groups receive managed access through roles).
+  rpc ListGroupPermissions(ListGroupPermissionsRequest) returns (ListManagementPermissionsResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/groups/{group_id}/permissions"
+    };
+  }
+
+  // ListUserRoles returns active roles assigned to a user in the target tenant.
+  rpc ListUserRoles(ListUserRolesRequest) returns (ListRolesResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/users/{user_id}/roles"
+    };
+  }
+
+  // AssignUserRole enqueues a user-to-role assignment in the target tenant.
+  rpc AssignUserRole(AssignUserRoleRequest) returns (MutationAccepted) {
+    option (google.api.http) = {
+      post: "/api/v1/users/{user_id}/roles"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      parameters: {
+        headers: {
+          name: "Idempotency-Key"
+          description: "Unique key for safe retries; identical replays return the original operation."
+          type: STRING
+        }
+      }
+    };
+  }
+
+  // RemoveUserRole enqueues removal of a user-to-role assignment.
+  rpc RemoveUserRole(RemoveRoleAssignmentRequest) returns (MutationAccepted) {
+    option (google.api.http) = {
+      delete: "/api/v1/users/{user_id}/roles/{role_id}"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      parameters: {
+        headers: {
+          name: "Idempotency-Key"
+          description: "Unique key for safe retries; identical replays return the original operation."
+          type: STRING
+        }
+      }
+    };
+  }
+
+  // ListGroupRoles returns active roles assigned to a group in the target
+  // tenant.
+  rpc ListGroupRoles(ListGroupRolesRequest) returns (ListRolesResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/groups/{group_id}/roles"
+    };
+  }
+
+  // AssignGroupRole enqueues a group-to-role assignment in the target tenant.
+  rpc AssignGroupRole(AssignGroupRoleRequest) returns (MutationAccepted) {
+    option (google.api.http) = {
+      post: "/api/v1/groups/{group_id}/roles"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      parameters: {
+        headers: {
+          name: "Idempotency-Key"
+          description: "Unique key for safe retries; identical replays return the original operation."
+          type: STRING
+        }
+      }
+    };
+  }
+
+  // RemoveGroupRole enqueues removal of a group-to-role assignment.
+  rpc RemoveGroupRole(RemoveGroupRoleAssignmentRequest) returns (MutationAccepted) {
+    option (google.api.http) = {
+      delete: "/api/v1/groups/{group_id}/roles/{role_id}"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      parameters: {
+        headers: {
+          name: "Idempotency-Key"
+          description: "Unique key for safe retries; identical replays return the original operation."
+          type: STRING
+        }
+      }
+    };
+  }
+
+  // GetOperation returns the status of a queued management mutation visible to
+  // the caller's target tenant.
+  rpc GetOperation(GetOperationRequest) returns (GetOperationResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/operations/{operation_id}"
+    };
+  }
+}
+
+// Role describes a named authorization grouping in a tenant.
+message Role {
+  string role_id = 1;
+  string tenant = 2;
+  string name = 3;
+  string description = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+// PermissionItem is a natural-key permission operation on a resource.
+message PermissionItem {
+  string resource_type = 1; // OpenFGA object type such as svc-x/contract
+  string resource_id = 2;
+  string permission_type = 3; // assignable relation such as can_edit
+}
+
+// PermissionGrant is a stored direct permission returned by list endpoints.
+message PermissionGrant {
+  string resource_type = 1;
+  string resource_id = 2;
+  string permission_type = 3;
+  string subject_type = 4; // user, role, or group
+  string subject_id = 5;
+}
+
+// AssignablePermissions describes assignable permissions for a resource type.
+message AssignablePermissions {
+  string resource_type = 1;
+  repeated string permission_types = 2;
+}
+
+// MutationAccepted is returned by asynchronous mutation endpoints (HTTP 202).
+message MutationAccepted {
+  string operation_id = 1;
+  string status = 2;
+}
+
+message ListRolesRequest {
+  optional string tenant = 1;
+  string after = 2; // cursor from the last returned seq_id
+  int32 page_size = 3;
+}
+
+message ListRolesResponse {
+  repeated Role roles = 1;
+  string next_cursor = 2;
+}
+
+message GetRoleRequest {
+  optional string tenant = 1;
+  string role_id = 2;
+}
+
+message GetRoleResponse {
+  Role role = 1;
+}
+
+message UpsertRoleRequest {
+  optional string tenant = 1;
+  string role_id = 2;
+  string name = 3;
+  string description = 4;
+}
+
+message UpsertRoleResponse {
+  Role role = 1;
+}
+
+message DeleteRoleRequest {
+  optional string tenant = 1;
+  string role_id = 2;
+}
+
+message ListAvailablePermissionsRequest {
+  string resource_type = 1; // optional filter
+}
+
+message ListAvailablePermissionsResponse {
+  repeated AssignablePermissions resource_types = 1;
+}
+
+message ListRoleUsersRequest {
+  optional string tenant = 1;
+  string role_id = 2;
+  string after = 3;
+  int32 page_size = 4;
+}
+
+message ListRoleUsersResponse {
+  repeated string user_ids = 1;
+  string next_cursor = 2;
+}
+message ListRolePermissionsRequest {
+  optional string tenant = 1;
+  string role_id = 2;
+  string resource_type = 3;
+  string resource_id = 4;
+  string permission_type = 5;
+  bool exact = 6;
+  string after = 7;
+  int32 page_size = 8;
+}
+
+message ListUserPermissionsRequest {
+  optional string tenant = 1;
+  string user_id = 2;
+  string resource_type = 3;
+  string resource_id = 4;
+  string permission_type = 5;
+  bool exact = 6;
+  string after = 7;
+  int32 page_size = 8;
+}
+
+message ListGroupPermissionsRequest {
+  optional string tenant = 1;
+  string group_id = 2;
+  string resource_type = 3;
+  string resource_id = 4;
+  string permission_type = 5;
+  bool exact = 6;
+  string after = 7;
+  int32 page_size = 8;
+}
+
+message ListManagementPermissionsResponse {
+  repeated PermissionGrant permissions = 1;
+  string next_cursor = 2;
+}
+
+message GrantRolePermissionsRequest {
+  optional string tenant = 1;
+  string role_id = 2; // role_id from the request path
+  repeated PermissionItem items = 3;
+}
+
+message RevokeRolePermissionsRequest {
+  optional string tenant = 1;
+  string role_id = 2;
+  repeated PermissionItem items = 3;
+}
+
+message GrantUserPermissionsRequest {
+  optional string tenant = 1;
+  string user_id = 2; // user_id from the request path
+  repeated PermissionItem items = 3;
+}
+
+message RevokeUserPermissionsRequest {
+  optional string tenant = 1;
+  string user_id = 2;
+  repeated PermissionItem items = 3;
+}
+
+message ListUserRolesRequest {
+  optional string tenant = 1;
+  string user_id = 2;
+  string after = 3;
+  int32 page_size = 4;
+}
+
+message ListGroupRolesRequest {
+  optional string tenant = 1;
+  string group_id = 2;
+  string after = 3;
+  int32 page_size = 4;
+}
+
+message AssignUserRoleRequest {
+  optional string tenant = 1;
+  string user_id = 2; // user_id from the request path
+  string role_id = 3;
+}
+
+message AssignGroupRoleRequest {
+  optional string tenant = 1;
+  string group_id = 2; // group_id from the request path
+  string role_id = 3;
+}
+
+message RemoveRoleAssignmentRequest {
+  optional string tenant = 1;
+  string user_id = 2;
+  string role_id = 3;
+}
+
+message RemoveGroupRoleAssignmentRequest {
+  optional string tenant = 1;
+  string group_id = 2;
+  string role_id = 3;
+}
+
+message GetOperationRequest {
+  optional string tenant = 1;
+  string operation_id = 2;
+}
+
+message GetOperationResponse {
+  string operation_id = 1;
+  string status = 2; // received, processing, completed, failed
+  google.protobuf.Timestamp created_at = 3;
+  google.protobuf.Timestamp updated_at = 4;
+  string error = 5; // populated when status is failed
+}

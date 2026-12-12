@@ -5,23 +5,33 @@ package worker
 
 import (
 	"context"
+	"fmt"
+	"sync"
 
 	"github.com/openfga/go-sdk/client"
 
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 )
 
-// openFGAApplier is the production TupleApplier: it issues a single transactional
+// openFGAApplier is the production TupleApplier: it issues one transactional
 // Write to OpenFGA carrying the batch of writes and deletes for one work row.
+// Work rows are bounded to OpenFGA's per-write tuple limit before enqueue, so a
+// row is never partially applied.
 //
 // Idempotency is delegated to the server via the conflict options: duplicate
 // writes and missing deletes are ignored rather than erroring, so re-processing
 // the same logical event (on retry or stale-row reclaim) never produces an
 // inconsistent tuple state. The authorization model ID is specified explicitly,
 // as recommended for consistency and performance.
+const maxTuplesPerWrite = 100
+
 type openFGAApplier struct {
 	fga     openfga.OpenFGAClientInterface
 	modelID string
+
+	typesMu      sync.Mutex
+	grantObjType []string
+	typesLoaded  bool
 }
 
 // NewOpenFGAApplier constructs the production TupleApplier.
@@ -29,12 +39,122 @@ func NewOpenFGAApplier(fga openfga.OpenFGAClientInterface, modelID string) Tuple
 	return &openFGAApplier{fga: fga, modelID: modelID}
 }
 
-// ApplyTuples applies the batch to OpenFGA. An empty batch is a no-op.
+// ApplyTuples applies the batch to OpenFGA in one transaction. An empty batch is
+// a no-op. Batches larger than OpenFGA's per-write limit are rejected.
 func (a *openFGAApplier) ApplyTuples(ctx context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error {
-	if len(writes) == 0 && len(deletes) == 0 {
+	if len(writes)+len(deletes) == 0 {
 		return nil
 	}
+	if len(writes)+len(deletes) > maxTuplesPerWrite {
+		return fmt.Errorf("tuple batch has %d entries, limit is %d", len(writes)+len(deletes), maxTuplesPerWrite)
+	}
+	return a.writeBatch(ctx, writes, deletes)
+}
 
+// ReadRoleTuples returns up to maxTuplesPerWrite tuples that reference the role
+// as an assignment object or as a grant subject. The caller repeats the read
+// after each delete batch until it returns empty.
+func (a *openFGAApplier) ReadRoleTuples(ctx context.Context, roleID string) ([]client.ClientTupleKey, error) {
+	roleObject := "role:" + roleID
+	roleSubject := roleObject + "#assignee"
+
+	tuples, err := a.readTuples(ctx, client.ClientReadRequest{Object: &roleObject}, maxTuplesPerWrite)
+	if err != nil {
+		return nil, err
+	}
+	if len(tuples) == maxTuplesPerWrite {
+		return tuples, nil
+	}
+
+	objectTypes, err := a.roleGrantObjectTypes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, objectType := range objectTypes {
+		remaining := maxTuplesPerWrite - len(tuples)
+		if remaining <= 0 {
+			break
+		}
+		prefix := objectType + ":"
+		grants, err := a.readTuples(ctx, client.ClientReadRequest{
+			User:   &roleSubject,
+			Object: &prefix,
+		}, remaining)
+		if err != nil {
+			return nil, err
+		}
+		tuples = append(tuples, grants...)
+	}
+	return tuples, nil
+}
+
+// roleGrantObjectTypes returns the OpenFGA object types in the configured model
+// that have relations (excluding "role" and "group"). OpenFGA Read requires a
+// non-empty object type prefix whenever a tuple_key filter is supplied.
+func (a *openFGAApplier) roleGrantObjectTypes(ctx context.Context) ([]string, error) {
+	a.typesMu.Lock()
+	if a.typesLoaded {
+		types := a.grantObjType
+		a.typesMu.Unlock()
+		return types, nil
+	}
+	a.typesMu.Unlock()
+
+	modelID := a.modelID
+	req := a.fga.ReadAuthorizationModel(ctx)
+	if modelID != "" {
+		req = req.Options(client.ClientReadAuthorizationModelOptions{
+			AuthorizationModelId: &modelID,
+		})
+	}
+	resp, err := req.Execute()
+	if err != nil {
+		return nil, fmt.Errorf("read authorization model for role cleanup: %w", err)
+	}
+
+	var types []string
+	model := resp.GetAuthorizationModel()
+	for _, td := range model.GetTypeDefinitions() {
+		t := td.GetType()
+		if len(td.GetRelations()) == 0 || t == "role" || t == "group" {
+			continue
+		}
+		types = append(types, t)
+	}
+
+	a.typesMu.Lock()
+	a.grantObjType = types
+	a.typesLoaded = true
+	a.typesMu.Unlock()
+	return types, nil
+}
+
+func (a *openFGAApplier) readTuples(ctx context.Context, request client.ClientReadRequest, limit int) ([]client.ClientTupleKey, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	pageSize := int32(limit)
+	resp, err := a.fga.Read(ctx).
+		Options(client.ClientReadOptions{PageSize: &pageSize}).
+		Body(request).
+		Execute()
+	if err != nil {
+		return nil, err
+	}
+
+	tuples := make([]client.ClientTupleKey, 0, len(resp.GetTuples()))
+	for _, tuple := range resp.GetTuples() {
+		key := tuple.GetKey()
+		tuples = append(tuples, client.ClientTupleKey{
+			User:     key.GetUser(),
+			Relation: key.GetRelation(),
+			Object:   key.GetObject(),
+		})
+	}
+	return tuples, nil
+}
+
+func (a *openFGAApplier) writeBatch(ctx context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error {
 	modelID := a.modelID
 	req := a.fga.Write(ctx).
 		Body(client.ClientWriteRequest{Writes: writes, Deletes: deletes}).
@@ -45,8 +165,6 @@ func (a *openFGAApplier) ApplyTuples(ctx context.Context, writes []client.Client
 				OnMissingDeletes:  client.CLIENT_WRITE_REQUEST_ON_MISSING_DELETES_IGNORE,
 			},
 		})
-	if _, err := a.fga.WriteExecute(req); err != nil {
-		return err
-	}
-	return nil
+	_, err := a.fga.WriteExecute(req)
+	return err
 }

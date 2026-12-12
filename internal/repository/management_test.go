@@ -1,0 +1,229 @@
+// Copyright 2026 Canonical Ltd.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package repository
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/pashagolub/pgxmock/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	"github.com/canonical/authorization-service/internal/model/permissions"
+)
+
+func TestManagementRepository_UpsertAndGetRole(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	role := &permissions.Role{ID: "role-1", Tenant: "t-1", Name: "editor", Description: "d"}
+
+	mockDB.EXPECT().
+		Exec(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+			pool.ExpectExec("INSERT INTO roles").
+				WithArgs(role.ID, role.Tenant, role.Name, role.Description).
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			return pool.Exec(ctx, query, args...)
+		})
+
+	written, err := repo.UpsertRole(context.Background(), role)
+	require.NoError(t, err)
+	assert.True(t, written)
+	require.NoError(t, pool.ExpectationsWereMet())
+}
+
+func TestManagementRepository_GetRole(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	now := time.Now()
+	rows := pgxmock.NewRows([]string{"id", "seq_id", "tenant", "name", "description", "created_at", "updated_at", "deleted_at"}).
+		AddRow("role-1", int64(7), "t-1", "editor", "d", now, now, nil)
+
+	mockDB.EXPECT().
+		QueryRow(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) interface{} {
+			pool.ExpectQuery("SELECT id, seq_id, tenant, name, description, created_at, updated_at, deleted_at FROM roles").
+				WithArgs("role-1", "t-1").
+				WillReturnRows(rows)
+			return pool.QueryRow(ctx, query, args...)
+		})
+
+	role, err := repo.GetRole(context.Background(), "t-1", "role-1")
+	require.NoError(t, err)
+	require.NotNil(t, role)
+	assert.Equal(t, "role-1", role.ID)
+	assert.Equal(t, int64(7), role.SeqID)
+	assert.Equal(t, "editor", role.Name)
+}
+
+func TestManagementRepository_ListRoles_Keyset(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	now := time.Now()
+	// Return pageSize+1 rows to trigger next cursor.
+	rows := pgxmock.NewRows([]string{"id", "seq_id", "tenant", "name", "description", "created_at", "updated_at", "deleted_at"}).
+		AddRow("r1", int64(11), "t-1", "a", "", now, now, nil).
+		AddRow("r2", int64(12), "t-1", "b", "", now, now, nil).
+		AddRow("r3", int64(13), "t-1", "c", "", now, now, nil)
+
+	mockDB.EXPECT().
+		Query(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+			pool.ExpectQuery("SELECT id, seq_id, tenant, name, description, created_at, updated_at, deleted_at FROM roles").
+				WithArgs("t-1", int64(0), 3).
+				WillReturnRows(rows)
+			return pool.Query(ctx, query, args...)
+		})
+
+	roles, next, err := repo.ListRoles(context.Background(), "t-1", 0, 2)
+	require.NoError(t, err)
+	require.Len(t, roles, 2)
+	assert.Equal(t, int64(12), next)
+}
+func TestManagementRepository_ListRoleUsers(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	rows := pgxmock.NewRows([]string{"user_id", "seq_id"}).
+		AddRow("u1", int64(11)).
+		AddRow("u2", int64(12)).
+		AddRow("u3", int64(13))
+
+	mockDB.EXPECT().
+		Query(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+			pool.ExpectQuery("SELECT ur.user_id, ur.seq_id").
+				WithArgs("role-1", "t-1", int64(0), 3).
+				WillReturnRows(rows)
+			return pool.Query(ctx, query, args...)
+		})
+
+	userIDs, next, err := repo.ListRoleUsers(context.Background(), "t-1", "role-1", 0, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"u1", "u2"}, userIDs)
+	assert.Equal(t, int64(12), next)
+}
+
+func TestManagementRepository_SoftDeleteRole(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	mockDB.EXPECT().
+		Begin(gomock.Any()).
+		DoAndReturn(func(ctx context.Context) (interface{}, error) {
+			pool.ExpectBegin()
+			pool.ExpectQuery("UPDATE roles SET deleted_at").
+				WithArgs("role-1", "t-1").
+				WillReturnRows(pgxmock.NewRows([]string{"seq_id"}).AddRow(int64(9)))
+			pool.ExpectExec("INSERT INTO permission_update_work").
+				WithArgs(
+					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+				).
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			pool.ExpectCommit()
+			return pool.Begin(ctx)
+		})
+
+	opID, found, err := repo.SoftDeleteRole(context.Background(), "t-1", "role-1", func() (permissions.WorkRow, error) {
+		return permissions.WorkRow{
+			Service:        "authorization-service",
+			MessageID:      "msg-1",
+			IdempotencyKey: "t-1:key",
+			Version:        "1",
+			Payload:        []byte{1},
+			Partition:      -1,
+			Offset:         -1,
+		}, nil
+	})
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.NotEmpty(t, opID)
+}
+
+func TestManagementRepository_SoftDeleteRole_RollsBackOnBuildWorkError(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	mockDB.EXPECT().
+		Begin(gomock.Any()).
+		DoAndReturn(func(ctx context.Context) (interface{}, error) {
+			pool.ExpectBegin()
+			pool.ExpectQuery("UPDATE roles SET deleted_at").
+				WithArgs("role-1", "t-1").
+				WillReturnRows(pgxmock.NewRows([]string{"seq_id"}).AddRow(int64(9)))
+			pool.ExpectRollback()
+			return pool.Begin(ctx)
+		})
+
+	_, found, err := repo.SoftDeleteRole(context.Background(), "t-1", "role-1", func() (permissions.WorkRow, error) {
+		return permissions.WorkRow{}, assert.AnError
+	})
+	require.ErrorIs(t, err, assert.AnError)
+	assert.True(t, found)
+	require.NoError(t, pool.ExpectationsWereMet())
+}
+
+func TestManagementRepository_ListUserPermissions_DirectOnly(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	now := time.Now()
+	rows := pgxmock.NewRows([]string{"seq_id", "tenant", "subject_type", "subject_id", "user_set_subject_relation", "relation", "object_type", "object_id", "object", "created_at"}).
+		AddRow(int64(21), "t-1", "user", "u1", nil, "can_edit", "svc-x/contract", "1", "svc-x/contract:1", now)
+
+	mockDB.EXPECT().
+		Query(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+			// user direct query: tenant, subject filters, userset IS NULL, exclude role objects
+			pool.ExpectQuery("FROM authorization_tuples").
+				WithArgs("u1", "user", "t-1", int64(0), "role").
+				WillReturnRows(rows)
+			return pool.Query(ctx, query, args...)
+		})
+
+	grants, next, err := repo.ListUserPermissions(context.Background(), "t-1", "u1", PermissionFilter{PageSize: 2})
+	require.NoError(t, err)
+	require.Len(t, grants, 1)
+	assert.Equal(t, int64(0), next)
+	assert.Equal(t, "can_edit", grants[0].Relation)
+	assert.Equal(t, "svc-x/contract:1", grants[0].Object)
+}
+
+func TestManagementRepository_ListGroupPermissions_DirectOnly(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	now := time.Now()
+	rows := pgxmock.NewRows([]string{"seq_id", "tenant", "subject_type", "subject_id", "user_set_subject_relation", "relation", "object_type", "object_id", "object", "created_at"}).
+		AddRow(int64(31), "t-1", "group", "g1", "member", "can_delete", "tenant", "300", "tenant:300", now)
+
+	mockDB.EXPECT().
+		Query(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+			pool.ExpectQuery("FROM authorization_tuples").
+				WithArgs("g1", "group", "t-1", int64(0), "member", "role").
+				WillReturnRows(rows)
+			return pool.Query(ctx, query, args...)
+		})
+
+	grants, _, err := repo.ListGroupPermissions(context.Background(), "t-1", "g1", PermissionFilter{PageSize: 2})
+	require.NoError(t, err)
+	require.Len(t, grants, 1)
+	assert.Equal(t, "can_delete", grants[0].Relation)
+}
+
+func TestIsRoleID(t *testing.T) {
+	assert.True(t, IsRoleID("role:01923abc-7def-7abc-8def-0123456789ab"))
+	assert.True(t, IsRoleID("01923abc-7def-7abc-8def-0123456789ab"))
+	assert.False(t, IsRoleID("role:admin"))
+	assert.False(t, IsRoleID("not-a-uuid"))
+}

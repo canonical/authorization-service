@@ -60,6 +60,18 @@ To isolate authorization models and resource types to a specific service scope a
   - `tenantX/dummy/testGroup`
 - **Model Rollout Ordering**: `canonical/hook-service#458` (`IAM-2505`) tracks emitting tenant-scoped group UUIDs from `hook-service` (required before `serve` evaluates production tokens carrying `groups`; strict UUID validation in `serve` is tracked in `#156`). Publish `core.fga` and service `.fga` updates with `./bin/app authz write-model <store-id>` before deploying `serve` and `worker` instances configured with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
 
+#### ReBAC Management API (Phase 1)
+
+`authorization-service` exposes the ReBAC management API (`/api/v1/*`) on `serve`, enforcing STS Bearer JWT authentication, contextual `groups`, and handler-level payload inspection (`can_grant` + `permission_type` on resource grants, `can_edit` on `tenant:{tenant}` or global `role:admin` for role/assignment mutations). Route-level `rules.yaml` setup for `/api/v1/*` is deferred to #159 (with portal `can_access` bootstrap onboarding tracked in #158).
+
+Rollout for the management schema (`migrations/00004_rebac_management_schema.sql`: `roles`, `user_roles`, `group_roles`, decomposed `authorization_tuples`, `permission_update_work.request_hash`):
+1. Run `./bin/app migrate` to apply the schema before deploying new binaries.
+2. Publish the updated model with `./bin/app authz write-model <store-id>`.
+3. Deploy `worker` and `serve` with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
+4. Track route-level `rules.yaml` design (#159) and `service:authorization-service` `can_access` portal bootstrap onboarding (#158) before enabling mesh route gating for `/api/v1/*`.
+
+Group-role reads use a Phase 1 interim gate (contextual `member` on `group:{group_id}` or tenant/global admin) until `type group` becomes a first-class OpenFGA resource type (tracked in canonical/authorization-service#153). `condition tenant_match` was removed with PR #149 (resolving canonical/authorization-service#154).
+
 #### Event Topic ACLs & Ingestion Validation
 - **Topic Write Isolation**: Each federated service will have an ACL granting write access strictly to a single event topic matching `permissions.<serviceSlug>`. Meanwhile, Authorization-service maintains read access to all available service topics following this slug-based nomenclature.
 ---

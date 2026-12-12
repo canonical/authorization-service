@@ -76,12 +76,13 @@ func TestServiceRegistry_TrimsWhitespace(t *testing.T) {
 
 func TestNewServiceRegistry_Errors(t *testing.T) {
 	cases := map[string][]string{
-		"empty slug":     {""},
-		"blank slug":     {"   "},
-		"duplicate slug": {"payments", "payments"},
-		"dot in slug":    {"pay.ments"},
-		"uppercase":      {"Payments"},
-		"invalid char":   {"pay_ments"},
+		"empty slug":               {""},
+		"blank slug":               {"   "},
+		"duplicate slug":           {"payments", "payments"},
+		"dot in slug":              {"pay.ments"},
+		"uppercase":                {"Payments"},
+		"invalid char":             {"pay_ments"},
+		"reserved management slug": {"authorization-service"},
 	}
 	for name, slugs := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -106,7 +107,7 @@ func TestNewServiceRegistry_Empty(t *testing.T) {
 func TestNewServiceRegistryFromFS(t *testing.T) {
 	mockFS := fstest.MapFS{
 		"services/dummy/dummy.fga":           &fstest.MapFile{Data: []byte("content")},
-		"services/core/core.fga":            &fstest.MapFile{Data: []byte("content")},
+		"services/core/core.fga":             &fstest.MapFile{Data: []byte("content")},
 		"services/tenant-service/tenant.fga": &fstest.MapFile{Data: []byte("content")},
 		"services/payments/payments.fga":     &fstest.MapFile{Data: []byte("content")},
 		"services/README.md":                 &fstest.MapFile{Data: []byte("readme")},
@@ -154,4 +155,3 @@ func TestNewServiceRegistryFromFS(t *testing.T) {
 		}
 	})
 }
-

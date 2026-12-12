@@ -14,6 +14,7 @@ type generic-asset
   relations
     define viewer: [user, role#assignee] or editor
     define editor: [user, role#assignee]
+    define can_grant: editor
 
 # Shared check for routes available to all or selected signed-in users. The
 # user:* can_access service:portal tuple is written by the platform, never by services.
