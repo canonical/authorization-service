@@ -467,6 +467,7 @@ func (s *RuleSeeder) SeedService(ctx context.Context, file rules.SeedFile) (inse
 		}
 
 		compiledRules = append(compiledRules, rules.CompiledRuleWithTuples{
+			Match:        r.Match,
 			Method:       r.Method,
 			SegmentCount: cp.SegmentCount,
 			StaticPrefix: cp.StaticPrefix,

@@ -122,6 +122,8 @@ func NewResourceMapper(repo repository.RuleRepository, matcher RuleMatcherInterf
 
 // Map takes an HTTP method and path, looks up candidate rules from the database,
 // matches the first applicable rule, resolves its tuple, and returns the result.
+// Candidate lookup is global across services. Cross-service path partitioning is
+// the deployment manager's responsibility.
 func (rm *ResourceMapper) Map(ctx context.Context, userID, method, path string) ([]client.ClientBatchCheckItem, *rules.RuleWithTuples, error) {
 	candidates, err := rm.repo.FindCandidates(ctx, method, path)
 	if err != nil {
