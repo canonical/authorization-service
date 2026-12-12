@@ -68,6 +68,7 @@ type Services struct {
 	ExternalAuthz   *authz.ExternalAuthzService
 	BatchCheck      *authz.BatchCheckService
 	RebacManagement *management.GRPCServer
+	RuleIngestion   *rules.RuleIngestionServer
 }
 
 // Integrations holds all external service clients
@@ -334,6 +335,7 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 	services := &Services{
 		ExternalAuthz: extAuthz,
 		BatchCheck:    batchCheck,
+		RuleIngestion: rules.NewRuleIngestionServer(i.OpenFGA, i.openFGAModelID, i.Postgres, ruleRepo, metrics.NewRuleIngestRecorder(reg), serviceLogger),
 	}
 
 	if !opts.Management {

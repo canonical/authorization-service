@@ -5,6 +5,8 @@ package grpc
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/canonical/authorization-service/internal/metrics"
 	"github.com/canonical/authorization-service/internal/service/authz"
 	"github.com/canonical/authorization-service/internal/service/listen"
+	"github.com/canonical/authorization-service/internal/service/rules"
 	"github.com/canonical/authorization-service/internal/testutil"
 )
 
@@ -82,4 +85,15 @@ func TestNewServer_UnconditionalReflection(t *testing.T) {
 	assert.Contains(t, names, "envoy.service.auth.v3.Authorization")
 	assert.Contains(t, names, "authorization.service.api.v1.PermissionIngestionService")
 	assert.Contains(t, names, "grpc.health.v1.Health")
+}
+
+func TestNewServer_RegistersRuleIngestion(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &config.ServerConfig{Host: "127.0.0.1", GRPCPort: 0}
+	ingestion := rules.NewRuleIngestionServer(nil, "", nil, nil, nil, logger)
+
+	server, err := NewServer(cfg, logger, metrics.NewRegistry(), WithRuleIngestionService(ingestion))
+	require.NoError(t, err)
+	require.NotNil(t, server)
+	server.GracefulStop()
 }
