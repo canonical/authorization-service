@@ -7,7 +7,7 @@ Defines the domain-level gRPC and HTTP REST APIs on `serve` for managing roles, 
 Goals:
 - Expose a consistent ReBAC management contract over gRPC and REST without leaking raw authorization-engine tuples or model DSL to clients.
 - Route all permission, user-role, and group-role mutations through the durable work queue (`202 Accepted`) to preserve one write pipeline.
-- Enforce two-tier authorization: mesh route checks (bootstrap onboarding tracked in #158) followed by payload inspection (`can_grant`, anti-escalation, and tenant isolation) with caller contextual `groups` injected before queueing work.
+- Enforce handler-level authorization (`can_grant`, anti-escalation, and tenant isolation) with caller contextual `groups` injected before queueing work; mesh `rules.yaml` route setup is deferred to #159 (with portal bootstrap onboarding tracked in #158).
 - Serve `GET /api/v1/users/{user_id}/permissions`, `GET /api/v1/roles/{role_id}/permissions`, and read-only `GET /api/v1/groups/{group_id}/permissions` as direct-link cursor-paginated projections with model-aware `permission_type` filtering (`can_grant`, concentric relations, and `exact=true`), while `GET /api/v1/users/{user_id}/roles`, `GET /api/v1/groups/{group_id}/roles`, and `GET /api/v1/roles/{role_id}/users` expose stored role links.
 
 Non-goals:
@@ -15,7 +15,7 @@ Non-goals:
 - Exposing `POST` or `DELETE` on `/api/v1/groups/{group_id}/permissions`.
 - Modeling `type group` as a full OpenFGA resource type with `can_view`/`can_edit` relations (deferred to #153).
 - Deriving resource tenancy for direct user grants on tenant-ambiguous resources (deferred to #160).
-- Bootstrapping route-level `can_access` grants on `service:authorization-service` in the portal deployment (tracked in #158).
+- Adding `authz/model/services/authorization-service/rules.yaml` route rules (#159) or bootstrapping route-level `can_access` grants on `service:authorization-service` in the portal deployment (#158).
 - Hosting management APIs or operating modes on `worker`, introducing a second JWKS verifier, or Phase 2 design changes (#138, #159).
 
 Key decisions:

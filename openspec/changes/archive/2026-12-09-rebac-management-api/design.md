@@ -25,7 +25,7 @@ See `proposal.md` for motivation and `specs/` for behavioral requirements.
 - Persisting `user -> group` memberships in PostgreSQL or OpenFGA.
 - Exposing `POST` or `DELETE` on `/api/v1/groups/{group_id}/permissions`.
 - Promoting `type group` to a first-class OpenFGA resource type with `can_view`/`can_edit` relations (tracked in #153).
-- Bootstrapping route-level `can_access` grants on `service:authorization-service` (#158).
+- Adding `authz/model/services/authorization-service/rules.yaml` route rules (#159) or bootstrapping route-level `can_access` grants on `service:authorization-service` (#158).
 - Deriving resource tenancy for direct user grants on tenant-ambiguous resources (#160).
 - Adding HTTP/gRPC servers, operating modes, or dual-JWKS configuration to `cmd/worker.go`.
 - Ingesting `resource.created` lifecycle events or running role-template backfills (Phase 2, #138) or Phase 2 design changes (#159).
@@ -103,7 +103,7 @@ flowchart TD
 - **Choice**:
   - Build on PR #149's `core.fga` (`group.member: [user]`, `role.assignee: [user, group#member]`, no `owner`) and add computed `define can_grant: <top_relation>` aliases (`core.fga` `generic-asset`: `editor`; `tenant-service.fga` `tenant`: `can_delete`; `support.fga` `support/feature`: `can_administer`).
   - Remove `config.MultitenancyEnabled` (`MULTITENANCY_ENABLED`) and the broken `matchedRule.Tenant` check in `internal/service/authz/external.go`. Carry no `tenant_match` / `tenant_enabled` / `user_tenant` check context: route checks and management checks evaluate the graph directly against `user:{sub}` plus contextual `group#member` tuples (resolving #154).
-  - Add `authz/model/services/authorization-service/rules.yaml` enforcing `can_access` on `service:authorization-service` and forwarding the STS JWT (`sub`, `tenant_id`, `groups`).
+  - Defer `authz/model/services/authorization-service/rules.yaml` route setup to #159 (alongside #158 portal `can_access` onboarding); Phase 1 relies on STS Bearer JWT verification and handler-level OpenFGA `BatchCheck` authorization on `/api/v1/*`.
   - Verify the STS Bearer JWT in `RebacManagementService` via `ext_authz_service.jwk_set_url`, decode `sts.v1.TokenClaims` (`sub`, `tenant_id`, `groups`), resolve `tenant` from optional field presence (omitted defaults to `claims.GetTenantId()` or `""`; explicitly empty `""` selects global scope), validate/deduplicate `groups` with PR #149's fail-closed rules (`401` on invalid/excessive entries), and attach `(user:{sub}, member, group:{g})` contextual tuples to every management OpenFGA `BatchCheck` call.
   - Enforce canonical lowercase UUID validation on role IDs (`ParseRoleUUID`), reject Unicode whitespace/control characters on `user_id`/`group_id`, and enforce centralized pagination limits (default 50, max 100).
   - Enforce handler-level OpenFGA `BatchCheck` (max 50 resource items per request):
@@ -290,6 +290,6 @@ DROP TABLE IF EXISTS roles;
 
 1. Ensure PR #149 (`TokenClaims` contextual groups and `owner`-free, `tenant_match`-free `core.fga`) is merged and `hook-service` emits UUIDv7 group IDs.
 2. Run `authorization-service migrate` to apply `00004_rebac_management_schema.sql` before rolling out updated binaries.
-3. Compile and write the updated `.fga` model (`authz write-model`) and seed `authorization-service/rules.yaml` (`seed`).
+3. Compile and write the updated `.fga` model (`authz write-model`).
 4. Deploy updated `worker` and `serve` instances with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
 5. Roll back by redeploying the previous binary version and running `goose down` only if `roles`/`user_roles`/`group_roles` data can be discarded.

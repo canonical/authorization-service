@@ -17,7 +17,7 @@ Portal applications need domain APIs to manage roles, user-role links, group-rol
 
 - Persisting `user -> group` memberships or exposing `POST`/`DELETE /api/v1/groups/{group_id}/permissions`.
 - Modeling `type group` as a full OpenFGA resource type (#153).
-- Bootstrapping route-level `can_access` grants on `service:authorization-service` (#158).
+- Adding `authz/model/services/authorization-service/rules.yaml` route rules (#159) or bootstrapping route-level `can_access` grants on `service:authorization-service` (#158).
 - Deriving resource tenancy for direct user grants on tenant-ambiguous resources (#160).
 - Resource-creation backfill (Phase 2, #138), Phase 2 API design topics (#159), `worker` API modes, dual-JWKS verification, or raw tuple/model endpoints.
 
