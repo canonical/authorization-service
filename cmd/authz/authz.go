@@ -20,4 +20,5 @@ func init() {
 	AuthzCmd.AddCommand(checkCmd)
 	AuthzCmd.AddCommand(writeModelCmd)
 	AuthzCmd.AddCommand(validateCmd)
+	AuthzCmd.AddCommand(rulesCmd)
 }
