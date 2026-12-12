@@ -24,7 +24,6 @@ func TestMigrations_Lifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	// 1. Start a fresh Postgres container (without running migrations automatically)
 	pgCtr, dsn, _, err := suite.StartPostgres(ctx)
 	require.NoError(t, err, "failed to start Postgres container")
 	defer testutil.StopContainer(ctx, pgCtr)
@@ -38,11 +37,6 @@ func TestMigrations_Lifecycle(t *testing.T) {
 	goose.SetBaseFS(migrations.EmbedMigrations)
 	require.NoError(t, goose.SetDialect("postgres"))
 
-	// --- Phase 1: Migrate UP to latest ---
-	t.Log("Phase 1: Running goose UpContext to latest version...")
-	err = goose.UpContext(ctx, db, ".", goose.WithNoColor(true))
-	require.NoError(t, err, "goose UpContext failed")
-
 	expectedTables := []string{
 		"federated_service",
 		"authorization_rule",
@@ -53,62 +47,85 @@ func TestMigrations_Lifecycle(t *testing.T) {
 		"user_roles",
 		"group_roles",
 	}
+	expectedEnums := []string{"http_method", "permission_update_status"}
 
-	for _, tbl := range expectedTables {
+	assertTableExists := func(table string, want bool) {
+		t.Helper()
 		var exists bool
-		query := `SELECT EXISTS (
-			SELECT FROM information_schema.tables 
-			WHERE table_schema = 'public' AND table_name = $1
-		)`
-		err := db.QueryRowContext(ctx, query, tbl).Scan(&exists)
-		require.NoError(t, err)
-		assert.True(t, exists, "table %s should exist after goose Up", tbl)
+		require.NoError(t, db.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT FROM information_schema.tables
+				WHERE table_schema = 'public' AND table_name = $1
+			)
+		`, table).Scan(&exists))
+		assert.Equal(t, want, exists, "table %s existence", table)
+	}
+	assertColumnExists := func(table, column string, want bool) {
+		t.Helper()
+		var exists bool
+		require.NoError(t, db.QueryRowContext(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM information_schema.columns
+				WHERE table_name = $1 AND column_name = $2
+			)
+		`, table, column).Scan(&exists))
+		assert.Equal(t, want, exists, "%s.%s existence", table, column)
+	}
+	assertIndexExists := func(index string, want bool) {
+		t.Helper()
+		var exists bool
+		require.NoError(t, db.QueryRowContext(ctx, `
+			SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = $1)
+		`, index).Scan(&exists))
+		assert.Equal(t, want, exists, "index %s existence", index)
 	}
 
-	// Verify custom enum types exist
-	expectedEnums := []string{"http_method", "permission_update_status"}
+	// Phase 1: migrate up to latest.
+	t.Log("Phase 1: Running goose UpContext to latest version...")
+	require.NoError(t, goose.UpContext(ctx, db, ".", goose.WithNoColor(true)))
+
+	for _, tbl := range expectedTables {
+		assertTableExists(tbl, true)
+	}
 	for _, enumName := range expectedEnums {
 		var exists bool
-		query := `SELECT EXISTS (
-			SELECT 1 FROM pg_type WHERE typname = $1
-		)`
-		err := db.QueryRowContext(ctx, query, enumName).Scan(&exists)
-		require.NoError(t, err)
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = $1)`, enumName).Scan(&exists))
 		assert.True(t, exists, "enum type %s should exist after goose Up", enumName)
 	}
 
-	// --- Phase 2: Migrate DOWN to 0 (revert all migrations) ---
-	t.Log("Phase 2: Running goose DownToContext to version 0...")
-	err = goose.DownToContext(ctx, db, ".", 0, goose.WithNoColor(true))
-	require.NoError(t, err, "goose DownToContext to 0 failed")
-
-	for _, tbl := range expectedTables {
-		var exists bool
-		query := `SELECT EXISTS (
-			SELECT FROM information_schema.tables 
-			WHERE table_schema = 'public' AND table_name = $1
-		)`
-		err := db.QueryRowContext(ctx, query, tbl).Scan(&exists)
-		require.NoError(t, err)
-		assert.False(t, exists, "table %s should NOT exist after goose Down to 0", tbl)
+	assertColumnExists("permission_update_work", "request_hash", true)
+	assertIndexExists("idx_authz_tuples_subject_natural", true)
+	assertIndexExists("idx_authz_tuples_object_natural", true)
+	for _, col := range []string{"subject_type", "subject_id", "object_type", "object_id", "tenant", "seq_id"} {
+		assertColumnExists("authorization_tuples", col, true)
 	}
 
+	// Phase 2a: revert only 00004.
+	t.Log("Phase 2a: Running goose DownToContext to version 3...")
+	require.NoError(t, goose.DownToContext(ctx, db, ".", 3, goose.WithNoColor(true)))
+	assertColumnExists("permission_update_work", "request_hash", false)
+	assertIndexExists("idx_authz_tuples_subject_natural", false)
+	assertIndexExists("idx_authz_tuples_object_natural", false)
+	for _, col := range []string{"subject_type", "subject_id", "object_type", "object_id", "tenant", "seq_id"} {
+		assertColumnExists("authorization_tuples", col, false)
+	}
+
+	// Phase 2b: revert all migrations.
+	t.Log("Phase 2b: Running goose DownToContext to version 0...")
+	require.NoError(t, goose.DownToContext(ctx, db, ".", 0, goose.WithNoColor(true)))
+	for _, tbl := range expectedTables {
+		assertTableExists(tbl, false)
+	}
 	for _, enumName := range expectedEnums {
 		var exists bool
-		query := `SELECT EXISTS (
-			SELECT 1 FROM pg_type WHERE typname = $1
-		)`
-		err := db.QueryRowContext(ctx, query, enumName).Scan(&exists)
-		require.NoError(t, err)
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = $1)`, enumName).Scan(&exists))
 		assert.False(t, exists, "enum type %s should NOT exist after goose Down to 0", enumName)
 	}
 
-	// --- Phase 3: Re-migrate UP to latest (verify idempotency and re-creation) ---
+	// Phase 3: re-migrate up to latest.
 	t.Log("Phase 3: Re-running goose UpContext to latest version...")
-	err = goose.UpContext(ctx, db, ".", goose.WithNoColor(true))
-	require.NoError(t, err, "goose Re-Up failed")
+	require.NoError(t, goose.UpContext(ctx, db, ".", goose.WithNoColor(true)))
 
-	// Verify tables are re-created and usable by executing a test insert
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO federated_service (id, slug, description, tenant)
 		VALUES ('00000000-0000-0000-0000-000000000001', 'test-service', 'Test Description', 'Canonical')

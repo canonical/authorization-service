@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -42,8 +43,12 @@ func (f *fakeRepo) InsertReturningID(context.Context, permissions.WorkRow) (stri
 	return "", nil
 }
 
-func (f *fakeRepo) GetIDByIdempotencyKey(context.Context, string, string) (string, error) {
-	return "", nil
+func (f *fakeRepo) GetIDByIdempotencyKey(context.Context, string, string) (string, *string, error) {
+	return "", nil, nil
+}
+
+func (f *fakeRepo) DeleteRoleProjection(context.Context, string) error {
+	return nil
 }
 
 func (f *fakeRepo) GetByID(context.Context, string) (*permissions.OperationRecord, error) {
@@ -394,5 +399,75 @@ func TestIngestEnvelope_NilEnvelopeIsPermanent(t *testing.T) {
 	err := ing.IngestEnvelope(context.Background(), nil)
 	if err == nil || !permissions.IsPermanent(err) {
 		t.Fatalf("expected permanent error for nil envelope, got %v", err)
+	}
+}
+func TestIngestEnvelope_SplitsLargeOperationBatch(t *testing.T) {
+	repo := &fakeRepo{}
+	ing := newIngestor(t, repo, nil)
+
+	env := validEnvelope()
+	env.Operations = make([]*messagesv1.PermissionOperation, 0, 205)
+	for i := range 205 {
+		env.Operations = append(env.Operations, &messagesv1.PermissionOperation{
+			Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
+			Subject:  "user:u1",
+			Relation: "viewer",
+			Object:   fmt.Sprintf("doc:d%d", i),
+		})
+	}
+
+	if err := ing.IngestEnvelope(context.Background(), env); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(repo.inserted) != 3 {
+		t.Fatalf("expected 3 work rows, got %d", len(repo.inserted))
+	}
+
+	wantKeys := []string{env.GetIdempotencyKey(), env.GetIdempotencyKey() + "#2", env.GetIdempotencyKey() + "#3"}
+	wantCounts := []int{100, 100, 5}
+	for i, row := range repo.inserted {
+		if row.IdempotencyKey != wantKeys[i] {
+			t.Errorf("row %d idempotency key = %q, want %q", i, row.IdempotencyKey, wantKeys[i])
+		}
+		var chunk messagesv1.PermissionUpdateEnvelope
+		if err := proto.Unmarshal(row.Payload, &chunk); err != nil {
+			t.Fatalf("unmarshal row %d: %v", i, err)
+		}
+		if len(chunk.GetOperations()) != wantCounts[i] {
+			t.Errorf("row %d operations = %d, want %d", i, len(chunk.GetOperations()), wantCounts[i])
+		}
+	}
+}
+
+func TestIngestEnvelope_PreservesTenantAndRoleLinkOps(t *testing.T) {
+	repo := &fakeRepo{}
+	ing := newIngestor(t, repo, nil)
+
+	const roleID = "00000000-0000-7000-8000-0000000000a1"
+	env := validEnvelope()
+	env.Tenant = proto.String("300")
+	env.Operations = []*messagesv1.PermissionOperation{
+		{Op: messagesv1.PermissionOp_PERMISSION_OP_WRITE, Subject: "user:u1", Relation: "assignee", Object: "role:" + roleID},
+		{Op: messagesv1.PermissionOp_PERMISSION_OP_WRITE, Subject: "group:g1#member", Relation: "assignee", Object: "role:" + roleID},
+	}
+
+	if err := ing.IngestEnvelope(context.Background(), env); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(repo.inserted) != 1 {
+		t.Fatalf("expected 1 inserted row, got %d", len(repo.inserted))
+	}
+	var stored messagesv1.PermissionUpdateEnvelope
+	if err := proto.Unmarshal(repo.inserted[0].Payload, &stored); err != nil {
+		t.Fatalf("unmarshal stored payload: %v", err)
+	}
+	if stored.GetTenant() != "300" {
+		t.Errorf("stored tenant = %q, want %q", stored.GetTenant(), "300")
+	}
+	if len(stored.GetOperations()) != 2 {
+		t.Fatalf("stored operations = %d, want 2", len(stored.GetOperations()))
+	}
+	if stored.GetOperations()[0].GetSubject() != "user:u1" || stored.GetOperations()[1].GetSubject() != "group:g1#member" {
+		t.Errorf("unexpected stored role-link operations: %+v", stored.GetOperations())
 	}
 }

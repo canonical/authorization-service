@@ -6,6 +6,7 @@ package permissions
 import (
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 )
@@ -101,20 +102,29 @@ func ValidateGroupID(id string) bool {
 		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			return false
 		}
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
 	}
 	return true
 }
 
-// ParseRoleUUID extracts the canonical UUID from a "role:<uuid>" object.
-// It returns false for platform roles such as "role:admin".
+// ParseRoleUUID extracts the canonical lowercase UUID from a "role:<uuid>"
+// object. It returns false for platform roles such as "role:admin" and for
+// non-canonical spellings such as uppercase, raw hex, braced, or URN forms.
 func ParseRoleUUID(object string) (string, bool) {
 	const prefix = "role:"
 	if !strings.HasPrefix(object, prefix) {
 		return "", false
 	}
-	id, err := uuid.Parse(object[len(prefix):])
+	suffix := object[len(prefix):]
+	id, err := uuid.Parse(suffix)
 	if err != nil {
 		return "", false
 	}
-	return id.String(), true
+	canonical := id.String()
+	if suffix != canonical {
+		return "", false
+	}
+	return canonical, true
 }

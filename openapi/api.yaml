@@ -170,6 +170,15 @@ components:
                         $ref: '#/components/schemas/v1GetPermissionsResponse'
                     type: array
             type: object
+        v1ListRoleUsersResponse:
+            properties:
+                nextCursor:
+                    type: string
+                userIds:
+                    items:
+                        type: string
+                    type: array
+            type: object
         v1ListRolesResponse:
             properties:
                 nextCursor:
@@ -281,6 +290,11 @@ components:
                     $ref: '#/components/schemas/v1Role'
             type: object
     securitySchemes:
+        Bearer:
+            description: STS Bearer JWT
+            in: header
+            name: Authorization
+            type: apiKey
         OAuth2:
             flows:
                 authorizationCode:
@@ -345,6 +359,12 @@ paths:
                     format: int32
                     type: integer
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListManagementPermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -379,6 +399,12 @@ paths:
                     format: int32
                     type: integer
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRolesResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -399,6 +425,11 @@ paths:
                   required: true
                   schema:
                     type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
             requestBody:
                 content:
                     application/json:
@@ -407,6 +438,17 @@ paths:
                 required: true
                 x-originalParamName: body
             responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
                 default:
                     content:
                         application/json:
@@ -434,7 +476,23 @@ paths:
                   name: tenant
                   schema:
                     type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
             responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
                 default:
                     content:
                         application/json:
@@ -458,6 +516,12 @@ paths:
                   schema:
                     type: string
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1GetOperationResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -479,6 +543,12 @@ paths:
                   schema:
                     type: string
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListAvailablePermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -509,6 +579,12 @@ paths:
                     format: int32
                     type: integer
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRolesResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -531,7 +607,23 @@ paths:
                   name: tenant
                   schema:
                     type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
             responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
                 default:
                     content:
                         application/json:
@@ -556,6 +648,12 @@ paths:
                   schema:
                     type: string
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1GetRoleResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -581,6 +679,12 @@ paths:
                 required: true
                 x-originalParamName: body
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1UpsertRoleResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -599,6 +703,11 @@ paths:
                   required: true
                   schema:
                     type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
             requestBody:
                 content:
                     application/json:
@@ -607,6 +716,17 @@ paths:
                 required: true
                 x-originalParamName: body
             responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
                 default:
                     content:
                         application/json:
@@ -654,6 +774,12 @@ paths:
                     format: int32
                     type: integer
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListManagementPermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -672,6 +798,11 @@ paths:
                   required: true
                   schema:
                     type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
             requestBody:
                 content:
                     application/json:
@@ -680,6 +811,17 @@ paths:
                 required: true
                 x-originalParamName: body
             responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
                 default:
                     content:
                         application/json:
@@ -687,6 +829,46 @@ paths:
                                 $ref: '#/components/schemas/rpcStatus'
                     description: An unexpected error response.
             summary: GrantRolePermissions enqueues resource permission grants for a role.
+            tags:
+                - RebacManagementService
+    /api/v1/roles/{roleId}/users:
+        get:
+            operationId: ListRoleUsers
+            parameters:
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - in: query
+                  name: after
+                  schema:
+                    type: string
+                - in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRoleUsersResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: |-
+                ListRoleUsers returns users directly assigned to an active role in the
+                target tenant.
             tags:
                 - RebacManagementService
     /api/v1/users/{userId}/permissions:
@@ -698,6 +880,11 @@ paths:
                   required: true
                   schema:
                     type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
             requestBody:
                 content:
                     application/json:
@@ -706,6 +893,17 @@ paths:
                 required: true
                 x-originalParamName: body
             responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
                 default:
                     content:
                         application/json:
@@ -753,6 +951,12 @@ paths:
                     format: int32
                     type: integer
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListManagementPermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -771,6 +975,11 @@ paths:
                   required: true
                   schema:
                     type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
             requestBody:
                 content:
                     application/json:
@@ -779,6 +988,17 @@ paths:
                 required: true
                 x-originalParamName: body
             responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
                 default:
                     content:
                         application/json:
@@ -811,6 +1031,12 @@ paths:
                     format: int32
                     type: integer
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRolesResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -829,6 +1055,11 @@ paths:
                   required: true
                   schema:
                     type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
             requestBody:
                 content:
                     application/json:
@@ -837,6 +1068,17 @@ paths:
                 required: true
                 x-originalParamName: body
             responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
                 default:
                     content:
                         application/json:
@@ -864,7 +1106,23 @@ paths:
                   name: tenant
                   schema:
                     type: string
+                - description: Unique key for safe retries; identical replays return the original operation.
+                  in: header
+                  name: Idempotency-Key
+                  schema:
+                    type: string
             responses:
+                "202":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1MutationAccepted'
+                    description: Accepted for asynchronous processing.
+                    headers:
+                        Location:
+                            description: URL of the operation status resource.
+                            schema:
+                                type: string
                 default:
                     content:
                         application/json:
@@ -888,6 +1146,12 @@ paths:
                   schema:
                     type: string
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListPermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -907,6 +1171,12 @@ paths:
                 required: true
                 x-originalParamName: body
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1RegisterPermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -926,6 +1196,12 @@ paths:
                   schema:
                     type: string
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1DeletePermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -948,6 +1224,12 @@ paths:
                   schema:
                     type: string
             responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1GetPermissionsResponse'
+                    description: A successful response.
                 default:
                     content:
                         application/json:
@@ -957,6 +1239,12 @@ paths:
             summary: GetPermissions retrieves permissions for a service
             tags:
                 - PermissionsService
+security:
+    - Bearer: []
+    - OAuth2:
+        - openid
+        - profile
+        - email
 tags:
     - name: RebacManagementService
     - name: PermissionIngestionService

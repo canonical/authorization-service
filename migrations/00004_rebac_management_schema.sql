@@ -70,6 +70,10 @@ ALTER TABLE authorization_tuples
     ADD CONSTRAINT chk_authorization_tuples_colon_delimited
         CHECK (strpos(subject, ':') > 1 AND strpos(object, ':') > 1);
 
+-- Request fingerprint for management idempotency replay.
+ALTER TABLE permission_update_work
+    ADD COLUMN request_hash TEXT;
+
 -- Replaced by decomposed-column keyset indexes below.
 DROP INDEX IF EXISTS idx_authorization_tuples_subject_userset;
 
@@ -84,6 +88,14 @@ CREATE INDEX idx_authz_tuples_subject_type_seq
 CREATE INDEX idx_authz_tuples_object_seq
     ON authorization_tuples (tenant, object_type, object_id, relation, seq_id);
 
+CREATE INDEX idx_authz_tuples_subject_natural
+    ON authorization_tuples (subject_type, subject_id, user_set_subject_relation, seq_id)
+    INCLUDE (tenant, relation, object_type, object_id, object, created_at);
+
+CREATE INDEX idx_authz_tuples_object_natural
+    ON authorization_tuples (object_type, object_id, seq_id)
+    INCLUDE (tenant, subject_type, subject_id, user_set_subject_relation, relation, created_at);
+
 -- +goose StatementEnd
 
 -- +goose Down
@@ -92,6 +104,11 @@ CREATE INDEX idx_authz_tuples_object_seq
 DROP INDEX IF EXISTS idx_authz_tuples_object_seq;
 DROP INDEX IF EXISTS idx_authz_tuples_subject_type_seq;
 DROP INDEX IF EXISTS idx_authz_tuples_subject_seq;
+DROP INDEX IF EXISTS idx_authz_tuples_object_natural;
+DROP INDEX IF EXISTS idx_authz_tuples_subject_natural;
+
+ALTER TABLE permission_update_work
+    DROP COLUMN IF EXISTS request_hash;
 
 CREATE INDEX idx_authorization_tuples_subject_userset
     ON authorization_tuples (subject, user_set_subject_relation);

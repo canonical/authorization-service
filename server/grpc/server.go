@@ -4,9 +4,11 @@
 package grpc
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
@@ -65,6 +67,21 @@ func WithRebacManagementService(svc *management.GRPCServer) ServerOption {
 	}
 }
 
+// rebacManagementMethodPrefix is the fully-qualified method prefix for the
+// RebacManagementService.
+const rebacManagementMethodPrefix = "/authorization.service.api.v1.RebacManagementService/"
+
+// managementMetricsInterceptor restricts next to RebacManagementService RPCs
+// so other services do not record management operation metrics.
+func managementMetricsInterceptor(next grpc.UnaryServerInterceptor) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if !strings.HasPrefix(info.FullMethod, rebacManagementMethodPrefix) {
+			return handler(ctx, req)
+		}
+		return next(ctx, req, info, handler)
+	}
+}
+
 // NewServer creates a new gRPC server. reg registers the request-count and
 // latency collectors; pass a fresh internal/metrics.NewRegistry() per process.
 func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Registry, opts ...ServerOption) (*Server, error) {
@@ -90,7 +107,7 @@ func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Re
 		grpcMetrics.UnaryServerInterceptor(),
 	}
 	if server.rebacManagement != nil {
-		interceptors = append(interceptors, server.rebacManagement.UnaryInterceptor())
+		interceptors = append(interceptors, managementMetricsInterceptor(server.rebacManagement.UnaryInterceptor()))
 	}
 	server.grpcServer = grpc.NewServer(grpc.ChainUnaryInterceptor(interceptors...))
 	grpcServer := server.grpcServer

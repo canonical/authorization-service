@@ -24,6 +24,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	RebacManagementService_ListRoles_FullMethodName                = "/authorization.service.api.v1.RebacManagementService/ListRoles"
 	RebacManagementService_GetRole_FullMethodName                  = "/authorization.service.api.v1.RebacManagementService/GetRole"
+	RebacManagementService_ListRoleUsers_FullMethodName            = "/authorization.service.api.v1.RebacManagementService/ListRoleUsers"
 	RebacManagementService_UpsertRole_FullMethodName               = "/authorization.service.api.v1.RebacManagementService/UpsertRole"
 	RebacManagementService_DeleteRole_FullMethodName               = "/authorization.service.api.v1.RebacManagementService/DeleteRole"
 	RebacManagementService_ListAvailablePermissions_FullMethodName = "/authorization.service.api.v1.RebacManagementService/ListAvailablePermissions"
@@ -56,6 +57,9 @@ type RebacManagementServiceClient interface {
 	ListRoles(ctx context.Context, in *ListRolesRequest, opts ...grpc.CallOption) (*ListRolesResponse, error)
 	// GetRole returns one active role by ID in the target tenant.
 	GetRole(ctx context.Context, in *GetRoleRequest, opts ...grpc.CallOption) (*GetRoleResponse, error)
+	// ListRoleUsers returns users directly assigned to an active role in the
+	// target tenant.
+	ListRoleUsers(ctx context.Context, in *ListRoleUsersRequest, opts ...grpc.CallOption) (*ListRoleUsersResponse, error)
 	// UpsertRole creates or updates a role in the target tenant.
 	UpsertRole(ctx context.Context, in *UpsertRoleRequest, opts ...grpc.CallOption) (*UpsertRoleResponse, error)
 	// DeleteRole soft-deletes a role and enqueues cleanup of its user and group
@@ -119,6 +123,16 @@ func (c *rebacManagementServiceClient) GetRole(ctx context.Context, in *GetRoleR
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetRoleResponse)
 	err := c.cc.Invoke(ctx, RebacManagementService_GetRole_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *rebacManagementServiceClient) ListRoleUsers(ctx context.Context, in *ListRoleUsersRequest, opts ...grpc.CallOption) (*ListRoleUsersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListRoleUsersResponse)
+	err := c.cc.Invoke(ctx, RebacManagementService_ListRoleUsers_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -308,6 +322,9 @@ type RebacManagementServiceServer interface {
 	ListRoles(context.Context, *ListRolesRequest) (*ListRolesResponse, error)
 	// GetRole returns one active role by ID in the target tenant.
 	GetRole(context.Context, *GetRoleRequest) (*GetRoleResponse, error)
+	// ListRoleUsers returns users directly assigned to an active role in the
+	// target tenant.
+	ListRoleUsers(context.Context, *ListRoleUsersRequest) (*ListRoleUsersResponse, error)
 	// UpsertRole creates or updates a role in the target tenant.
 	UpsertRole(context.Context, *UpsertRoleRequest) (*UpsertRoleResponse, error)
 	// DeleteRole soft-deletes a role and enqueues cleanup of its user and group
@@ -362,6 +379,9 @@ func (UnimplementedRebacManagementServiceServer) ListRoles(context.Context, *Lis
 }
 func (UnimplementedRebacManagementServiceServer) GetRole(context.Context, *GetRoleRequest) (*GetRoleResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetRole not implemented")
+}
+func (UnimplementedRebacManagementServiceServer) ListRoleUsers(context.Context, *ListRoleUsersRequest) (*ListRoleUsersResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListRoleUsers not implemented")
 }
 func (UnimplementedRebacManagementServiceServer) UpsertRole(context.Context, *UpsertRoleRequest) (*UpsertRoleResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpsertRole not implemented")
@@ -468,6 +488,24 @@ func _RebacManagementService_GetRole_Handler(srv interface{}, ctx context.Contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(RebacManagementServiceServer).GetRole(ctx, req.(*GetRoleRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RebacManagementService_ListRoleUsers_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListRoleUsersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RebacManagementServiceServer).ListRoleUsers(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: RebacManagementService_ListRoleUsers_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RebacManagementServiceServer).ListRoleUsers(ctx, req.(*ListRoleUsersRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -792,6 +830,10 @@ var RebacManagementService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetRole",
 			Handler:    _RebacManagementService_GetRole_Handler,
+		},
+		{
+			MethodName: "ListRoleUsers",
+			Handler:    _RebacManagementService_ListRoleUsers_Handler,
 		},
 		{
 			MethodName: "UpsertRole",

@@ -75,7 +75,7 @@ func runCheck(cmd *cobra.Command, args []string) error {
 	defer integrations.CleanupIntegrations(logger)
 
 	// This is a one-off debugging command, not continuously scraped, so the registry is discarded.
-	services, err := integrations.InitializeServices(tracer, logger, metrics.NewRegistry())
+	services, err := integrations.InitializeServices(tracer, logger, metrics.NewRegistry(), config.ServiceOptions{Management: false})
 	if err != nil {
 		return fmt.Errorf("failed to initialize services: %w", err)
 	}

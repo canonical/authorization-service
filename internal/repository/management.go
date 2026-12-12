@@ -31,16 +31,15 @@ type ManagementRepository interface {
 	UpsertRole(ctx context.Context, role *permissions.Role) (written bool, err error)
 	GetRole(ctx context.Context, tenant, id string) (*permissions.Role, error)
 	ListRoles(ctx context.Context, tenant string, after int64, pageSize int) ([]permissions.Role, int64, error)
-	// SoftDeleteRole marks the role deleted and builds its cleanup work row in
-	// the same transaction. buildWork receives the assignments and grants to
-	// clean up and returns the work row to insert. found is false when no active
-	// role exists in the tenant.
-	SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error)) (opID string, found bool, err error)
+	// SoftDeleteRole marks the role deleted and inserts its cleanup work row in
+	// the same transaction. found is false when no active role exists in the
+	// tenant.
+	SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func() (permissions.WorkRow, error)) (opID string, found bool, err error)
 
 	// Role links
 	ListUserRoles(ctx context.Context, tenant, userID string, after int64, pageSize int) ([]permissions.Role, int64, error)
 	ListGroupRoles(ctx context.Context, tenant, groupID string, after int64, pageSize int) ([]permissions.Role, int64, error)
-
+	ListRoleUsers(ctx context.Context, tenant, roleID string, after int64, pageSize int) ([]string, int64, error)
 	// Direct permission projections
 	ListUserPermissions(ctx context.Context, tenant, userID string, f PermissionFilter) ([]permissions.DirectGrant, int64, error)
 	ListRolePermissions(ctx context.Context, tenant, roleID string, f PermissionFilter) ([]permissions.DirectGrant, int64, error)
@@ -161,11 +160,10 @@ func (r *PostgresManagementRepository) ListRoles(ctx context.Context, tenant str
 	return roles, next, nil
 }
 
-// SoftDeleteRole marks a role deleted in the target tenant, reads the
-// assignments and direct resource grants to clean up, and inserts the cleanup
-// work row in the same transaction. buildWork turns that snapshot into the
-// durable work row; an error rolls the soft-delete back.
-func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error)) (opID string, found bool, err error) {
+// SoftDeleteRole marks a role deleted in the target tenant and inserts its
+// cleanup work row in the same transaction. buildWork returns the durable
+// cleanup row; an error rolls the soft-delete back.
+func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func() (permissions.WorkRow, error)) (opID string, found bool, err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("management_soft_delete_role", err, time.Since(start)) }()
 
@@ -175,7 +173,6 @@ func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenan
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Soft-delete the role, returning its seq_id for the link reads.
 	var seqID int64
 	err = tx.QueryRow(ctx, `
 		UPDATE roles SET deleted_at = now(), updated_at = now()
@@ -189,70 +186,7 @@ func (r *PostgresManagementRepository) SoftDeleteRole(ctx context.Context, tenan
 		return "", false, fmt.Errorf("failed to soft-delete role: %w", err)
 	}
 
-	// Read user assignments.
-	var userIDs []string
-	urRows, err := tx.Query(ctx, `SELECT user_id FROM user_roles WHERE role_id = $1`, id)
-	if err != nil {
-		return "", true, fmt.Errorf("failed to read user_roles: %w", err)
-	}
-	for urRows.Next() {
-		var uid string
-		if err := urRows.Scan(&uid); err != nil {
-			urRows.Close()
-			return "", true, err
-		}
-		userIDs = append(userIDs, uid)
-	}
-	urRows.Close()
-
-	// Read group assignments.
-	var groupIDs []string
-	grRows, err := tx.Query(ctx, `SELECT group_id FROM group_roles WHERE role_id = $1`, id)
-	if err != nil {
-		return "", true, fmt.Errorf("failed to read group_roles: %w", err)
-	}
-	for grRows.Next() {
-		var gid string
-		if err := grRows.Scan(&gid); err != nil {
-			grRows.Close()
-			return "", true, err
-		}
-		groupIDs = append(groupIDs, gid)
-	}
-	grRows.Close()
-
-	// Read direct resource grants for the role (subject role:<id>#assignee).
-	// The tuple mirror is tenant-less, so match the role across all labels.
-	var grants []permissions.Tuple
-	grantRows, err := tx.Query(ctx, `
-		SELECT subject, user_set_subject_relation, relation, object
-		FROM authorization_tuples
-		WHERE subject_type = 'role' AND subject_id = $1
-	`, id)
-	if err != nil {
-		return "", true, fmt.Errorf("failed to read role grants: %w", err)
-	}
-	for grantRows.Next() {
-		var subject, object, relation string
-		var userset sql.NullString
-		if err := grantRows.Scan(&subject, &userset, &relation, &object); err != nil {
-			grantRows.Close()
-			return "", true, err
-		}
-		var us *string
-		if userset.Valid {
-			v := userset.String
-			us = &v
-		}
-		grants = append(grants, permissions.Tuple{
-			Subject:  permissions.FormatSubject(subject, us),
-			Relation: relation,
-			Object:   object,
-		})
-	}
-	grantRows.Close()
-
-	workRow, err := buildWork(userIDs, groupIDs, grants)
+	workRow, err := buildWork()
 	if err != nil {
 		return "", true, err
 	}
@@ -372,6 +306,49 @@ func (r *PostgresManagementRepository) ListRolePermissions(ctx context.Context, 
 func (r *PostgresManagementRepository) ListGroupPermissions(ctx context.Context, tenant, groupID string, f PermissionFilter) ([]permissions.DirectGrant, int64, error) {
 	member := "member"
 	return r.listDirectPermissions(ctx, "management_list_group_permissions", tenant, "group", groupID, &member, true, f)
+}
+
+// ListRoleUsers returns user IDs directly assigned to an active role in the
+// tenant via seq_id keyset pagination.
+func (r *PostgresManagementRepository) ListRoleUsers(ctx context.Context, tenant, roleID string, after int64, pageSize int) (userIDs []string, next int64, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("management_list_role_users", err, time.Since(start)) }()
+
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+
+	rows, err := r.db.Query(ctx, `
+		SELECT ur.user_id, ur.seq_id
+		FROM user_roles ur
+		JOIN roles r ON r.id = ur.role_id
+		WHERE ur.role_id = $1 AND r.tenant = $2 AND r.deleted_at IS NULL AND ur.seq_id > $3
+		ORDER BY ur.seq_id ASC
+		LIMIT $4
+	`, roleID, tenant, after, pageSize+1)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to list role users: %w", err)
+	}
+	defer rows.Close()
+
+	var seqs []int64
+	for rows.Next() {
+		var userID string
+		var seq int64
+		if err := rows.Scan(&userID, &seq); err != nil {
+			return nil, 0, fmt.Errorf("failed to scan role user: %w", err)
+		}
+		userIDs = append(userIDs, userID)
+		seqs = append(seqs, seq)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(userIDs) > pageSize {
+		next = seqs[pageSize-1]
+		userIDs = userIDs[:pageSize]
+	}
+	return userIDs, next, nil
 }
 
 // listDirectQueries runs a direct-only keyset scan on authorization_tuples for

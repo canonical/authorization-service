@@ -95,7 +95,7 @@ func (f *fakeOpenFGA) BatchCheck(context.Context) client.SdkClientBatchCheckRequ
 // mgmtRepo is a minimal in-memory ManagementRepository.
 type mgmtRepo struct {
 	roles      map[string]*permissions.Role
-	softDelete func(ctx context.Context, tenant, id string, buildWork func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error)) (string, bool, error)
+	softDelete func(ctx context.Context, tenant, id string, buildWork func() (permissions.WorkRow, error)) (string, bool, error)
 }
 
 func (m *mgmtRepo) UpsertRole(_ context.Context, r *permissions.Role) (bool, error) {
@@ -117,13 +117,16 @@ func (m *mgmtRepo) GetRole(_ context.Context, tenant, id string) (*permissions.R
 func (m *mgmtRepo) ListRoles(context.Context, string, int64, int) ([]permissions.Role, int64, error) {
 	return nil, 0, nil
 }
-func (m *mgmtRepo) SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error)) (string, bool, error) {
+func (m *mgmtRepo) SoftDeleteRole(ctx context.Context, tenant, id string, buildWork func() (permissions.WorkRow, error)) (string, bool, error) {
 	if m.softDelete != nil {
 		return m.softDelete(ctx, tenant, id, buildWork)
 	}
 	return "", false, nil
 }
 func (m *mgmtRepo) ListUserRoles(context.Context, string, string, int64, int) ([]permissions.Role, int64, error) {
+	return nil, 0, nil
+}
+func (m *mgmtRepo) ListRoleUsers(context.Context, string, string, int64, int) ([]string, int64, error) {
 	return nil, 0, nil
 }
 func (m *mgmtRepo) ListGroupRoles(context.Context, string, string, int64, int) ([]permissions.Role, int64, error) {
@@ -141,9 +144,10 @@ func (m *mgmtRepo) ListGroupPermissions(context.Context, string, string, reposit
 
 // workRepo captures enqueued envelopes.
 type workRepo struct {
-	inserted []permissions.WorkRow
-	err      error
-	byKey    map[string]string
+	inserted  []permissions.WorkRow
+	err       error
+	byKey     map[string]string
+	hashByKey map[string]*string
 }
 
 func (w *workRepo) Insert(context.Context, permissions.WorkRow) error { return w.err }
@@ -152,18 +156,27 @@ func (w *workRepo) InsertReturningID(_ context.Context, row permissions.WorkRow)
 		return "", w.err
 	}
 	w.inserted = append(w.inserted, row)
+	if w.byKey == nil {
+		w.byKey = map[string]string{}
+	}
+	if w.hashByKey == nil {
+		w.hashByKey = map[string]*string{}
+	}
+	w.byKey[row.IdempotencyKey] = "op-1"
+	w.hashByKey[row.IdempotencyKey] = row.RequestHash
 	return "op-1", nil
 }
-func (w *workRepo) GetIDByIdempotencyKey(_ context.Context, _, key string) (string, error) {
+func (w *workRepo) GetIDByIdempotencyKey(_ context.Context, _, key string) (string, *string, error) {
 	if w.byKey == nil {
-		return "", nil
+		return "", nil, nil
 	}
-	return w.byKey[key], nil
+	return w.byKey[key], w.hashByKey[key], nil
 }
 func (w *workRepo) GetByID(context.Context, string) (*permissions.OperationRecord, error) {
 	return nil, nil
 }
 func (w *workRepo) IsRoleDeleted(context.Context, string) (bool, error) { return false, nil }
+func (w *workRepo) DeleteRoleProjection(context.Context, string) error  { return nil }
 func (w *workRepo) ClaimBatch(context.Context, int, time.Duration) ([]permissions.ClaimedRow, error) {
 	return nil, nil
 }
@@ -232,7 +245,7 @@ func newTestService(t *testing.T, claims map[string]any, allowed bool) (*Service
 
 func TestAuthenticate_RequiresSub(t *testing.T) {
 	svc, _ := newTestService(t, map[string]any{"tenant_id": "t1"}, true)
-	_, err := svc.authenticate(context.Background(), "token", "")
+	_, err := svc.authenticate(context.Background(), "token", nil)
 	require.ErrorIs(t, err, errUnauthenticated)
 }
 
@@ -242,16 +255,24 @@ func TestAuthenticate_ResolvesTenantAndContextualGroups(t *testing.T) {
 		"tenant_id": "t1",
 		"groups":    []any{"g-eng", "g-eng", "g-ops"},
 	}, true)
-	c, err := svc.authenticate(context.Background(), "token", "")
+	c, err := svc.authenticate(context.Background(), "token", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "u1", c.sub)
 	assert.Equal(t, "t1", c.tenantID)
 	// Deduplicated contextual tuples.
 	assert.Len(t, c.contextual, 2)
 
-	// Explicit tenant param overrides the token claim.
-	assert.Equal(t, "t-override", c.resolveTenant("t-override"))
-	assert.Equal(t, "t1", c.resolveTenant(""))
+	// Explicit tenant param overrides the token claim, including an explicitly
+	// empty value selecting global scope.
+	override := "t-override"
+	cOverride, err := svc.authenticate(context.Background(), "token", &override)
+	require.NoError(t, err)
+	assert.Equal(t, "t-override", cOverride.tenantID)
+
+	empty := ""
+	cGlobal, err := svc.authenticate(context.Background(), "token", &empty)
+	require.NoError(t, err)
+	assert.Equal(t, "", cGlobal.tenantID)
 }
 
 func TestAuthenticate_RejectsInvalidGroupID(t *testing.T) {
@@ -259,7 +280,7 @@ func TestAuthenticate_RejectsInvalidGroupID(t *testing.T) {
 		"sub":    "u1",
 		"groups": []any{"g bad"},
 	}, true)
-	_, err := svc.authenticate(context.Background(), "token", "")
+	_, err := svc.authenticate(context.Background(), "token", nil)
 	require.ErrorIs(t, err, errUnauthenticated)
 }
 
@@ -306,17 +327,17 @@ func TestInspectGrantPayload(t *testing.T) {
 
 func TestEnqueue_NamespacesIdempotencyKeyAndSetsTenant(t *testing.T) {
 	svc, wr := newTestService(t, map[string]any{"sub": "u1"}, true)
-	opID, err := svc.enqueue(context.Background(), "t1", []*messagesv1.PermissionOperation{{
+	opID, err := svc.enqueue(context.Background(), &caller{sub: "u1"}, "t1", "test", []*messagesv1.PermissionOperation{{
 		Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
 		Subject:  "user:u2",
 		Relation: "assignee",
 		Object:   "role:r1",
-	}}, "my-key")
+	}}, "my-key", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "op-1", opID)
 	require.Len(t, wr.inserted, 1)
 	row := wr.inserted[0]
-	assert.Equal(t, "t1:my-key", row.IdempotencyKey)
+	assert.Equal(t, "t1:u1:test:my-key", row.IdempotencyKey)
 	assert.Equal(t, "authorization-service", row.Service)
 
 	// Verify the envelope tenant is set in the marshalled payload.
@@ -329,14 +350,16 @@ func TestEnqueue_NamespacesIdempotencyKeyAndSetsTenant(t *testing.T) {
 func TestEnqueue_ReplaysExistingOperationOnDuplicate(t *testing.T) {
 	svc, wr := newTestService(t, map[string]any{"sub": "u1"}, true)
 	wr.err = repository.ErrDuplicate
-	wr.byKey = map[string]string{"t1:my-key": "op-existing"}
+	wr.byKey = map[string]string{"t1:u1:test:my-key": "op-existing"}
+	emptyHash := ""
+	wr.hashByKey = map[string]*string{"t1:u1:test:my-key": &emptyHash}
 
-	opID, err := svc.enqueue(context.Background(), "t1", []*messagesv1.PermissionOperation{{
+	opID, err := svc.enqueue(context.Background(), &caller{sub: "u1"}, "t1", "test", []*messagesv1.PermissionOperation{{
 		Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
 		Subject:  "user:u2",
 		Relation: "assignee",
 		Object:   "role:r1",
-	}}, "my-key")
+	}}, "my-key", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "op-existing", opID)
 }
@@ -359,4 +382,63 @@ func TestBuildContextualTuples_GroupLimit(t *testing.T) {
 	tooMany := append(append([]string{}, groups...), "g-100")
 	_, err = buildContextualTuples("u1", tooMany)
 	require.Error(t, err)
+}
+func TestEnqueue_RejectsMismatchedReplay(t *testing.T) {
+	svc, wr := newTestService(t, map[string]any{"sub": "u1"}, true)
+	wr.err = repository.ErrDuplicate
+	key := "t1:u1:test:my-key"
+	wr.byKey = map[string]string{key: "op-existing"}
+	differentHash := "different"
+	wr.hashByKey = map[string]*string{key: &differentHash}
+
+	_, err := svc.enqueue(context.Background(), &caller{sub: "u1"}, "t1", "test", []*messagesv1.PermissionOperation{{
+		Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
+		Subject:  "user:u2",
+		Relation: "assignee",
+		Object:   "role:r1",
+	}}, "my-key", nil)
+	require.ErrorIs(t, err, errAlreadyExists)
+}
+
+func TestNormalizePageSize(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   int32
+		want    int
+		wantErr bool
+	}{
+		{name: "default", input: 0, want: 50},
+		{name: "explicit", input: 25, want: 25},
+		{name: "maximum", input: 100, want: 100},
+		{name: "too large", input: 101, wantErr: true},
+		{name: "negative", input: -1, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := normalizePageSize(tc.input)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errInvalidArgument)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestParseRoleID_RejectsNonCanonicalUUIDs(t *testing.T) {
+	canonical := "00000000-0000-7000-8000-0000000000a1"
+	if _, err := parseRoleID(canonical); err != nil {
+		t.Fatalf("canonical UUID rejected: %v", err)
+	}
+	for _, id := range []string{
+		"00000000-0000-7000-8000-0000000000A1",
+		"000000000000700080000000000000a1",
+		"{00000000-0000-7000-8000-0000000000a1}",
+		"urn:uuid:00000000-0000-7000-8000-0000000000a1",
+	} {
+		if _, err := parseRoleID(id); err == nil {
+			t.Fatalf("expected non-canonical UUID %q to be rejected", id)
+		}
+	}
 }

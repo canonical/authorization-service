@@ -87,6 +87,29 @@ func TestManagementRepository_ListRoles_Keyset(t *testing.T) {
 	require.Len(t, roles, 2)
 	assert.Equal(t, int64(12), next)
 }
+func TestManagementRepository_ListRoleUsers(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	rows := pgxmock.NewRows([]string{"user_id", "seq_id"}).
+		AddRow("u1", int64(11)).
+		AddRow("u2", int64(12)).
+		AddRow("u3", int64(13))
+
+	mockDB.EXPECT().
+		Query(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+			pool.ExpectQuery("SELECT ur.user_id, ur.seq_id").
+				WithArgs("role-1", "t-1", int64(0), 3).
+				WillReturnRows(rows)
+			return pool.Query(ctx, query, args...)
+		})
+
+	userIDs, next, err := repo.ListRoleUsers(context.Background(), "t-1", "role-1", 0, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"u1", "u2"}, userIDs)
+	assert.Equal(t, int64(12), next)
+}
 
 func TestManagementRepository_SoftDeleteRole(t *testing.T) {
 	mockDB, pool := setupMocks(t)
@@ -99,34 +122,18 @@ func TestManagementRepository_SoftDeleteRole(t *testing.T) {
 			pool.ExpectQuery("UPDATE roles SET deleted_at").
 				WithArgs("role-1", "t-1").
 				WillReturnRows(pgxmock.NewRows([]string{"seq_id"}).AddRow(int64(9)))
-			pool.ExpectQuery("SELECT user_id FROM user_roles").
-				WithArgs("role-1").
-				WillReturnRows(pgxmock.NewRows([]string{"user_id"}).AddRow("u1"))
-			pool.ExpectQuery("SELECT group_id FROM group_roles").
-				WithArgs("role-1").
-				WillReturnRows(pgxmock.NewRows([]string{"group_id"}).AddRow("g1"))
-			pool.ExpectQuery("SELECT subject, user_set_subject_relation, relation, object FROM authorization_tuples").
-				WithArgs("role-1").
-				WillReturnRows(pgxmock.NewRows([]string{"subject", "user_set_subject_relation", "relation", "object"}).
-					AddRow("role:role-1", "assignee", "can_edit", "svc-x/contract:1"))
 			pool.ExpectExec("INSERT INTO permission_update_work").
 				WithArgs(
 					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
 					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
+					pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
 				).
 				WillReturnResult(pgxmock.NewResult("INSERT", 1))
 			pool.ExpectCommit()
 			return pool.Begin(ctx)
 		})
 
-	opID, found, err := repo.SoftDeleteRole(context.Background(), "t-1", "role-1", func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error) {
-		assert.Equal(t, []string{"u1"}, userIDs)
-		assert.Equal(t, []string{"g1"}, groupIDs)
-		require.Len(t, grants, 1)
-		assert.Equal(t, "role:role-1#assignee", grants[0].Subject)
-		assert.Equal(t, "can_edit", grants[0].Relation)
-		assert.Equal(t, "svc-x/contract:1", grants[0].Object)
+	opID, found, err := repo.SoftDeleteRole(context.Background(), "t-1", "role-1", func() (permissions.WorkRow, error) {
 		return permissions.WorkRow{
 			Service:        "authorization-service",
 			MessageID:      "msg-1",
@@ -140,6 +147,29 @@ func TestManagementRepository_SoftDeleteRole(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, found)
 	assert.NotEmpty(t, opID)
+}
+
+func TestManagementRepository_SoftDeleteRole_RollsBackOnBuildWorkError(t *testing.T) {
+	mockDB, pool := setupMocks(t)
+	repo := NewPostgresManagementRepository(mockDB, nil)
+
+	mockDB.EXPECT().
+		Begin(gomock.Any()).
+		DoAndReturn(func(ctx context.Context) (interface{}, error) {
+			pool.ExpectBegin()
+			pool.ExpectQuery("UPDATE roles SET deleted_at").
+				WithArgs("role-1", "t-1").
+				WillReturnRows(pgxmock.NewRows([]string{"seq_id"}).AddRow(int64(9)))
+			pool.ExpectRollback()
+			return pool.Begin(ctx)
+		})
+
+	_, found, err := repo.SoftDeleteRole(context.Background(), "t-1", "role-1", func() (permissions.WorkRow, error) {
+		return permissions.WorkRow{}, assert.AnError
+	})
+	require.ErrorIs(t, err, assert.AnError)
+	assert.True(t, found)
+	require.NoError(t, pool.ExpectationsWereMet())
 }
 
 func TestManagementRepository_ListUserPermissions_DirectOnly(t *testing.T) {

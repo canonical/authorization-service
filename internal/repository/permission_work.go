@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/internal/integration/postgres"
@@ -41,10 +42,9 @@ type PermissionWorkRepository interface {
 	// same (service, idempotency_key) already exists.
 	InsertReturningID(ctx context.Context, row permissions.WorkRow) (string, error)
 
-	// GetIDByIdempotencyKey returns the operation ID previously stored for
-	// (service, idempotency_key), or "" when no such row exists. It lets callers
-	// turn an idempotent replay into the original operation handle.
-	GetIDByIdempotencyKey(ctx context.Context, service, idempotencyKey string) (string, error)
+	// GetIDByIdempotencyKey returns the operation ID and request hash previously
+	// stored for (service, idempotency_key), or "" when no such row exists.
+	GetIDByIdempotencyKey(ctx context.Context, service, idempotencyKey string) (string, *string, error)
 
 	// GetByID returns a single operation record by ID for status inspection.
 	GetByID(ctx context.Context, id string) (*permissions.OperationRecord, error)
@@ -52,6 +52,10 @@ type PermissionWorkRepository interface {
 	// IsRoleDeleted reports whether roleID references a soft-deleted role. It is
 	// used by the worker to drop queued writes that would resurrect access.
 	IsRoleDeleted(ctx context.Context, roleID string) (bool, error)
+
+	// DeleteRoleProjection removes all mirror rows and role links for a role.
+	DeleteRoleProjection(ctx context.Context, roleID string) error
+
 	// ClaimBatch atomically claims up to limit rows eligible for processing and
 	// transitions them to 'processing'. A row is eligible when it is 'received'
 	// and either was never attempted or its last attempt is older than retryAfter.
@@ -141,6 +145,7 @@ func insertWorkRow(ctx context.Context, db workRowExecer, row permissions.WorkRo
 			"ingestion_time",
 			"correlation_id",
 			"payload",
+			"request_hash",
 			"partition",
 			"kafka_offset",
 		).
@@ -154,6 +159,7 @@ func insertWorkRow(ctx context.Context, db workRowExecer, row permissions.WorkRo
 			row.IngestionTime,
 			row.CorrelationID,
 			row.Payload,
+			row.RequestHash,
 			row.Partition,
 			row.Offset,
 		).
@@ -173,25 +179,25 @@ func insertWorkRow(ctx context.Context, db workRowExecer, row permissions.WorkRo
 }
 
 // GetIDByIdempotencyKey returns the operation ID stored for an idempotency key.
-func (r *PostgresPermissionWorkRepository) GetIDByIdempotencyKey(ctx context.Context, service, idempotencyKey string) (id string, err error) {
+func (r *PostgresPermissionWorkRepository) GetIDByIdempotencyKey(ctx context.Context, service, idempotencyKey string) (id string, requestHash *string, err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("get_id_by_idempotency_key", err, time.Since(start)) }()
 
 	query, args, err := r.db.Builder().
-		Select("id").
+		Select("id", "request_hash").
 		From("permission_update_work").
 		Where(sq.Eq{"service": service, "idempotency_key": idempotencyKey}).
 		ToSql()
 	if err != nil {
-		return "", fmt.Errorf("failed to build idempotency lookup: %w", err)
+		return "", nil, fmt.Errorf("failed to build idempotency lookup: %w", err)
 	}
-	if err := r.db.QueryRow(ctx, query, args...).Scan(&id); err != nil {
+	if err := r.db.QueryRow(ctx, query, args...).Scan(&id, &requestHash); err != nil {
 		if err == pgx.ErrNoRows {
-			return "", nil
+			return "", nil, nil
 		}
-		return "", fmt.Errorf("failed to look up idempotency key: %w", err)
+		return "", nil, fmt.Errorf("failed to look up idempotency key: %w", err)
 	}
-	return id, nil
+	return id, requestHash, nil
 }
 
 // IsRoleDeleted reports whether roleID references a soft-deleted role.
@@ -222,7 +228,7 @@ func (r *PostgresPermissionWorkRepository) GetByID(ctx context.Context, id strin
 			"status",
 			"payload",
 			"created_at",
-			"COALESCE(processed_at, processing_started_at, created_at)",
+			"GREATEST(processed_at, processing_started_at, last_attempt_at, created_at)",
 			"last_error_message",
 			"last_error_code",
 		).
@@ -390,8 +396,18 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 		return fmt.Errorf("failed to read work row payload for tenant scoping: %w", err)
 	}
 	tenant := decodeEnvelopeTenant(payload)
+	roleState := make(map[string]bool)
 
 	for _, t := range writes {
+		if roleID, ok := managedRoleForTuple(t); ok {
+			if _, seen := roleState[roleID]; !seen {
+				deleted, err := r.ensureRoleActiveOrEnqueueCleanup(ctx, tx, service, roleID)
+				if err != nil {
+					return err
+				}
+				roleState[roleID] = deleted
+			}
+		}
 		baseSubject, userSetRelation := permissions.ParseSubject(t.Subject)
 
 		var suffix string
@@ -463,6 +479,8 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 		Update("permission_update_work").
 		Set("status", string(permissions.StatusProcessed)).
 		Set("processed_at", sq.Expr("now()")).
+		Set("last_error_code", nil).
+		Set("last_error_message", nil).
 		Where(sq.Eq{"id": id}).
 		ToSql()
 	if err != nil {
@@ -474,6 +492,111 @@ func (r *PostgresPermissionWorkRepository) RecordProcessed(ctx context.Context, 
 
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("failed to commit bookkeeping: %w", err)
+	}
+	return nil
+}
+
+// managedRoleForTuple returns the role UUID when a tuple assigns a user/group
+// to a role or grants a permission to a role's assignee set.
+func managedRoleForTuple(t permissions.Tuple) (string, bool) {
+	if t.Relation == "assignee" {
+		if id, ok := permissions.ParseRoleUUID(t.Object); ok {
+			return id, true
+		}
+	}
+	base, relation := permissions.ParseSubject(t.Subject)
+	if relation != nil && *relation == "assignee" {
+		if id, ok := permissions.ParseRoleUUID(base); ok {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// ensureRoleActiveOrEnqueueCleanup locks the role row and, when the role is
+// soft-deleted, enqueues a cleanup row for late-arriving writes.
+func (r *PostgresPermissionWorkRepository) ensureRoleActiveOrEnqueueCleanup(ctx context.Context, tx pgx.Tx, service, roleID string) (bool, error) {
+	var tenant string
+	var deletedAt *time.Time
+	err := tx.QueryRow(ctx, `SELECT tenant, deleted_at FROM roles WHERE id = $1 FOR UPDATE`, roleID).Scan(&tenant, &deletedAt)
+	if err == pgx.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to lock role for bookkeeping: %w", err)
+	}
+	if deletedAt == nil {
+		return false, nil
+	}
+	if err := enqueueRoleCleanup(ctx, tx, service, roleID, tenant); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// enqueueRoleCleanup inserts a resumable cleanup work row. Each late write gets
+// a unique idempotency key so a previously completed cleanup cannot suppress it.
+func enqueueRoleCleanup(ctx context.Context, tx pgx.Tx, service, roleID, tenant string) error {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return fmt.Errorf("failed to generate cleanup ID: %w", err)
+	}
+	now := time.Now().UTC()
+	key := "cleanup:" + roleID + ":" + id.String()
+	env := &messagesv1.PermissionUpdateEnvelope{
+		Version:        "1",
+		Service:        service,
+		MessageId:      id.String(),
+		IdempotencyKey: key,
+		EventTime:      timestamppb.New(now),
+		IngestionTime:  timestamppb.New(now),
+		Tenant:         &tenant,
+		CleanupRoleId:  &roleID,
+	}
+	payload, err := proto.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("failed to marshal cleanup envelope: %w", err)
+	}
+	_, err = insertWorkRow(ctx, tx, permissions.WorkRow{
+		Service:        service,
+		MessageID:      id.String(),
+		IdempotencyKey: key,
+		Version:        "1",
+		EventTime:      &now,
+		IngestionTime:  now,
+		Payload:        payload,
+		Partition:      -1,
+		Offset:         -1,
+	})
+	return err
+}
+
+// DeleteRoleProjection removes all mirror rows and role links for a role.
+func (r *PostgresPermissionWorkRepository) DeleteRoleProjection(ctx context.Context, roleID string) (err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("delete_role_projection", err, time.Since(start)) }()
+
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin role projection cleanup: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM authorization_tuples
+		WHERE (subject_type = 'role' AND subject_id = $1 AND user_set_subject_relation = 'assignee')
+		   OR (object_type = 'role' AND object_id = $1)
+	`, roleID); err != nil {
+		return fmt.Errorf("failed to delete role tuple projection: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM user_roles WHERE role_id = $1`, roleID); err != nil {
+		return fmt.Errorf("failed to delete user role links: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM group_roles WHERE role_id = $1`, roleID); err != nil {
+		return fmt.Errorf("failed to delete group role links: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit role projection cleanup: %w", err)
 	}
 	return nil
 }
@@ -643,7 +766,7 @@ func (r *PostgresPermissionWorkRepository) syncUserRole(ctx context.Context, tx 
 	if isWrite {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO user_roles (user_id, role_id)
-			SELECT $1, id FROM roles WHERE id = $2
+			SELECT $1, id FROM roles WHERE id = $2 AND deleted_at IS NULL
 			ON CONFLICT (user_id, role_id) DO NOTHING
 		`, userID, roleID)
 		if err != nil {
@@ -667,7 +790,7 @@ func (r *PostgresPermissionWorkRepository) syncGroupRole(ctx context.Context, tx
 	if isWrite {
 		_, err := tx.Exec(ctx, `
 			INSERT INTO group_roles (group_id, role_id)
-			SELECT $1, id FROM roles WHERE id = $2
+			SELECT $1, id FROM roles WHERE id = $2 AND deleted_at IS NULL
 			ON CONFLICT (group_id, role_id) DO NOTHING
 		`, groupID, roleID)
 		if err != nil {

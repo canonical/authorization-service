@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/canonical/authorization-service/authz/model"
@@ -39,6 +40,27 @@ import (
 type ClosableClientConnInterface interface {
 	io.Closer
 	grpc.ClientConnInterface
+}
+
+// ServiceOptions controls optional service construction.
+type ServiceOptions struct {
+	// Management enables construction of the ReBAC management service.
+	Management bool
+}
+
+// CloneHTTPClient copies an HTTP client and applies timeout without mutating
+// the source client. It preserves the transport, redirect policy, and cookie
+// jar. A nil source returns a client with only timeout set.
+func CloneHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
+	if base == nil {
+		return &http.Client{Timeout: timeout}
+	}
+	return &http.Client{
+		Transport:     base.Transport,
+		CheckRedirect: base.CheckRedirect,
+		Jar:           base.Jar,
+		Timeout:       timeout,
+	}
 }
 
 // Services holds all business logic services
@@ -103,8 +125,9 @@ func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Trace
 				return nil, fmt.Errorf("failed to set OpenFGA store ID: %w", err)
 			}
 		}
-		if cfg.OpenFGA.Timeout > 0 && openfgaClient.GetConfig().HTTPClient != nil {
-			openfgaClient.GetConfig().HTTPClient.Timeout = cfg.OpenFGA.Timeout
+		if cfg.OpenFGA.Timeout > 0 {
+			sdkConfig := openfgaClient.GetConfig()
+			sdkConfig.HTTPClient = CloneHTTPClient(sdkConfig.HTTPClient, cfg.OpenFGA.Timeout)
 		}
 
 		integrations.OpenFGA = openfgaClient
@@ -306,8 +329,9 @@ func (i *Integrations) InitKafkaConsumer(cfg *Config, logger *slog.Logger) error
 
 // InitializeServices builds the business-logic services. reg registers the
 // recorders backing each service's Metrics seam; pass a fresh
-// internal/metrics.NewRegistry() per process.
-func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *slog.Logger, reg *prometheus.Registry) (*Services, error) {
+// internal/metrics.NewRegistry() per process. opts controls optional
+// management-plane construction.
+func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *slog.Logger, reg *prometheus.Registry, opts ServiceOptions) (*Services, error) {
 	repoMetrics := metrics.NewRepositoryRecorder(reg)
 	ruleRepo := ruleRepository.NewPostgresRuleRepository(i.Postgres, repoMetrics)
 	matcher := rules.NewRuleMatcher()
@@ -321,6 +345,10 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 	services := &Services{
 		Permissions:   permissions.NewService(i.Valkey, metrics.NewPermissionsRecorder(reg), serviceLogger),
 		ExternalAuthz: extAuthz,
+	}
+
+	if !opts.Management {
+		return services, nil
 	}
 
 	// ReBAC management service is only constructed when OpenFGA, Postgres, and a

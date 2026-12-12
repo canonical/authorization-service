@@ -5,6 +5,7 @@ package management
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -127,8 +128,11 @@ type caller struct {
 	contextual    []client.ClientContextualTupleKey
 }
 
-// authenticate verifies the Bearer token and resolves the target tenant.
-func (s *Service) authenticate(ctx context.Context, bearerToken, tenantParam string) (*caller, error) {
+// authenticate verifies the Bearer token and resolves the target tenant. A nil
+// tenantParam means the caller did not supply the optional field and the token
+// tenant applies. A non-nil pointer, including an empty string, selects that
+// scope explicitly.
+func (s *Service) authenticate(ctx context.Context, bearerToken string, tenantParam *string) (*caller, error) {
 	tok, err := s.verifier.Verify(ctx, bearerToken)
 	if err != nil {
 		return nil, errUnauthenticated
@@ -149,8 +153,8 @@ func (s *Service) authenticate(ctx context.Context, bearerToken, tenantParam str
 
 	tokenTenant := claims.GetTenantId()
 	tenant := tokenTenant
-	if tenantParam != "" {
-		tenant = tenantParam
+	if tenantParam != nil {
+		tenant = *tenantParam
 	}
 
 	ctxTuples, err := buildContextualTuples(claims.GetSub(), claims.GetGroups())
@@ -166,14 +170,6 @@ func (s *Service) authenticate(ctx context.Context, bearerToken, tenantParam str
 		groups:        claims.GetGroups(),
 		contextual:    ctxTuples,
 	}, nil
-}
-
-// resolveTenant returns the effective target tenant for a request.
-func (c *caller) resolveTenant(tenantParam string) string {
-	if tenantParam != "" {
-		return tenantParam
-	}
-	return c.tenantID
 }
 
 // Sentinel errors mapped to gRPC status codes by the transport layer.
@@ -309,43 +305,47 @@ func (s *Service) requireTenantUserMembership(ctx context.Context, c *caller, te
 	return nil
 }
 
-// softDeleteRole soft-deletes a role and inserts its cleanup work row in the
-// same transaction. Returns "" when the role does not exist in the tenant.
-func (s *Service) softDeleteRole(ctx context.Context, tenant, roleID, idem string) (string, error) {
-	var namespacedKey string
-	opID, found, err := s.mgmt.SoftDeleteRole(ctx, tenant, roleID, func(userIDs, groupIDs []string, grants []permissions.Tuple) (permissions.WorkRow, error) {
-		ops := make([]*messagesv1.PermissionOperation, 0, len(userIDs)+len(groupIDs)+len(grants))
-		// Membership edges disappear first so the role stops granting immediately.
-		for _, uid := range userIDs {
-			ops = append(ops, &messagesv1.PermissionOperation{
-				Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
-				Subject:  "user:" + uid,
-				Relation: "assignee",
-				Object:   "role:" + roleID,
-			})
+// mutationIdentity binds an idempotency key to the caller, RPC, tenant, and
+// canonical request body.
+type mutationIdentity struct {
+	key         string
+	requestHash string
+}
+
+// identifyMutation builds the namespaced idempotency key and request hash.
+func (s *Service) identifyMutation(c *caller, tenant, rpc, idem string, request proto.Message) (mutationIdentity, error) {
+	if idem == "" {
+		id, err := uuid.NewV7()
+		if err != nil {
+			return mutationIdentity{}, err
 		}
-		for _, gid := range groupIDs {
-			ops = append(ops, &messagesv1.PermissionOperation{
-				Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
-				Subject:  "group:" + gid + "#member",
-				Relation: "assignee",
-				Object:   "role:" + roleID,
-			})
+		idem = id.String()
+	}
+
+	identity := mutationIdentity{key: tenant + ":" + c.sub + ":" + rpc + ":" + idem}
+	if request != nil {
+		payload, err := (proto.MarshalOptions{Deterministic: true}).Marshal(request)
+		if err != nil {
+			return mutationIdentity{}, fmt.Errorf("failed to hash request: %w", err)
 		}
-		for _, g := range grants {
-			ops = append(ops, &messagesv1.PermissionOperation{
-				Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
-				Subject:  g.Subject,
-				Relation: g.Relation,
-				Object:   g.Object,
-			})
-		}
-		row, key, err := s.newWorkRow(tenant, ops, idem)
-		namespacedKey = key
-		return row, err
+		identity.requestHash = fmt.Sprintf("%x", sha256.Sum256(payload))
+	}
+	return identity, nil
+}
+
+// softDeleteRole soft-deletes a role and inserts a resumable cleanup work row in
+// the same transaction. Returns "" when the role does not exist in the tenant.
+func (s *Service) softDeleteRole(ctx context.Context, c *caller, tenant, roleID, idem string, request proto.Message) (string, error) {
+	identity, err := s.identifyMutation(c, tenant, "DeleteRole", idem, request)
+	if err != nil {
+		return "", err
+	}
+
+	opID, found, err := s.mgmt.SoftDeleteRole(ctx, tenant, roleID, func() (permissions.WorkRow, error) {
+		return s.newWorkRow(identity, tenant, nil, &roleID)
 	})
 	if errors.Is(err, repository.ErrDuplicate) {
-		return s.lookupExistingOperation(ctx, namespacedKey)
+		return s.replayOrConflict(ctx, identity)
 	}
 	if err != nil {
 		return "", err
@@ -354,8 +354,12 @@ func (s *Service) softDeleteRole(ctx context.Context, tenant, roleID, idem strin
 		// A retry after a successful delete finds no active role. Return the
 		// original operation when the caller supplied the same idempotency key.
 		if idem != "" {
-			if existing, lookupErr := s.lookupExistingOperation(ctx, tenant+":"+idem); lookupErr == nil {
+			existing, lookupErr := s.replayOrConflict(ctx, identity)
+			if lookupErr == nil {
 				return existing, nil
+			}
+			if !errors.Is(lookupErr, errNotFound) {
+				return "", lookupErr
 			}
 		}
 		return "", nil
@@ -445,82 +449,80 @@ func (s *Service) inspectGrantPayload(ctx context.Context, c *caller, items []pe
 	return nil
 }
 
-// newWorkRow builds a durable work row for a management mutation and returns it
-// with its namespaced idempotency key. The key defaults to a generated UUIDv7.
-func (s *Service) newWorkRow(tenant string, ops []*messagesv1.PermissionOperation, idempotencyKey string) (permissions.WorkRow, string, error) {
-	if idempotencyKey == "" {
-		id, err := uuid.NewV7()
-		if err != nil {
-			return permissions.WorkRow{}, "", err
-		}
-		idempotencyKey = id.String()
-	}
-	namespacedKey := tenant + ":" + idempotencyKey
-
+// newWorkRow builds a durable work row for a management mutation.
+func (s *Service) newWorkRow(identity mutationIdentity, tenant string, ops []*messagesv1.PermissionOperation, cleanupRoleID *string) (permissions.WorkRow, error) {
 	msgID, err := uuid.NewV7()
 	if err != nil {
-		return permissions.WorkRow{}, "", err
+		return permissions.WorkRow{}, err
 	}
 
 	env := &messagesv1.PermissionUpdateEnvelope{
 		Version:        "1",
 		Service:        managementServiceSlug,
 		MessageId:      msgID.String(),
-		IdempotencyKey: namespacedKey,
+		IdempotencyKey: identity.key,
 		EventTime:      timestamppb.Now(),
 		IngestionTime:  timestamppb.Now(),
 		Operations:     ops,
 		Tenant:         &tenant,
+		CleanupRoleId:  cleanupRoleID,
 	}
 	payload, err := proto.Marshal(env)
 	if err != nil {
-		return permissions.WorkRow{}, "", fmt.Errorf("failed to marshal envelope: %w", err)
+		return permissions.WorkRow{}, fmt.Errorf("failed to marshal envelope: %w", err)
 	}
 
 	return permissions.WorkRow{
 		Service:        managementServiceSlug,
 		MessageID:      env.GetMessageId(),
-		IdempotencyKey: namespacedKey,
+		IdempotencyKey: identity.key,
 		Version:        env.GetVersion(),
 		EventTime:      new(env.EventTime.AsTime()),
 		IngestionTime:  env.IngestionTime.AsTime(),
 		Payload:        payload,
 		Partition:      -1,
 		Offset:         -1,
-	}, namespacedKey, nil
+		RequestHash:    &identity.requestHash,
+	}, nil
 }
 
-// lookupExistingOperation resolves an idempotent replay to the original
-// operation ID.
-func (s *Service) lookupExistingOperation(ctx context.Context, namespacedKey string) (string, error) {
-	if namespacedKey == "" {
+// replayOrConflict resolves an idempotent replay to the original operation ID.
+// Reusing the key for a different request returns errAlreadyExists.
+func (s *Service) replayOrConflict(ctx context.Context, identity mutationIdentity) (string, error) {
+	if identity.key == "" {
 		return "", errNotFound
 	}
-	id, err := s.work.GetIDByIdempotencyKey(ctx, managementServiceSlug, namespacedKey)
+	id, hash, err := s.work.GetIDByIdempotencyKey(ctx, managementServiceSlug, identity.key)
 	if err != nil {
 		return "", err
 	}
 	if id == "" {
 		return "", errNotFound
 	}
+	if hash == nil || *hash != identity.requestHash {
+		return "", errAlreadyExists
+	}
 	return id, nil
 }
 
 // enqueue builds a PermissionUpdateEnvelope and persists it via the work queue,
-// returning the operation_id. Replays of the same idempotency key return the
-// original operation ID.
-func (s *Service) enqueue(ctx context.Context, tenant string, ops []*messagesv1.PermissionOperation, idempotencyKey string) (string, error) {
-	row, namespacedKey, err := s.newWorkRow(tenant, ops, idempotencyKey)
+// returning the operation_id. Replays of the same idempotency key and request
+// return the original operation ID.
+func (s *Service) enqueue(ctx context.Context, c *caller, tenant, rpc string, ops []*messagesv1.PermissionOperation, idem string, request proto.Message) (string, error) {
+	if len(ops) > 100 {
+		return "", errInvalidArgument
+	}
+	identity, err := s.identifyMutation(c, tenant, rpc, idem, request)
+	if err != nil {
+		return "", err
+	}
+	row, err := s.newWorkRow(identity, tenant, ops, nil)
 	if err != nil {
 		return "", err
 	}
 	opID, err := s.work.InsertReturningID(ctx, row)
 	if errors.Is(err, repository.ErrDuplicate) {
-		existing, lookupErr := s.lookupExistingOperation(ctx, namespacedKey)
-		if lookupErr != nil {
-			return "", err
-		}
-		return existing, nil
+		return s.replayOrConflict(ctx, identity)
 	}
 	if err != nil {
 		return "", err

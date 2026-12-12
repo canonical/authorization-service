@@ -34,6 +34,9 @@ type WorkRow struct {
 	// Payload is the raw protobuf envelope bytes, retained so the worker can
 	// re-derive the operations without depending on a decoded, in-memory copy.
 	Payload []byte
+	// RequestHash binds a management idempotency key to the canonical request.
+	// It is nil for listener-ingested rows.
+	RequestHash *string
 	// Partition and Offset record the Kafka provenance of the message, for
 	// reconciliation and debugging.
 	Partition int

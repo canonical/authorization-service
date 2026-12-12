@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
@@ -87,7 +88,7 @@ func idempotencyKey(ctx context.Context) string {
 }
 
 // auth authenticates the request and resolves the target tenant.
-func (s *GRPCServer) auth(ctx context.Context, tenantParam string) (*caller, error) {
+func (s *GRPCServer) auth(ctx context.Context, tenantParam *string) (*caller, error) {
 	token, err := bearerToken(ctx)
 	if err != nil {
 		return nil, status.Error(codes.Unauthenticated, "missing or invalid bearer token")
@@ -138,14 +139,25 @@ func parseCursor(after string) (int64, error) {
 	return n, nil
 }
 
-// parseRoleID canonicalizes a tenant role UUID so Postgres and OpenFGA see the
-// same identifier.
+// parseRoleID validates the canonical lowercase UUID form used by OpenFGA role
+// objects. Non-canonical aliases are rejected rather than canonicalized.
 func parseRoleID(id string) (string, error) {
 	parsed, err := uuid.Parse(id)
-	if err != nil {
+	if err != nil || parsed.String() != id {
 		return "", errInvalidArgument
 	}
-	return parsed.String(), nil
+	return id, nil
+}
+
+// normalizePageSize applies the default and maximum page sizes.
+func normalizePageSize(pageSize int32) (int, error) {
+	if pageSize < 0 || pageSize > 100 {
+		return 0, errInvalidArgument
+	}
+	if pageSize == 0 {
+		return 50, nil
+	}
+	return int(pageSize), nil
 }
 
 // validateUserID checks the STS subject identifier used in user:<id> tuples.
@@ -189,11 +201,11 @@ func toProtoGrant(g *permissions.DirectGrant) *messagesv1.PermissionGrant {
 // ── Roles ─────────────────────────────────────────────────────────────────
 
 func (s *GRPCServer) ListRoles(ctx context.Context, req *messagesv1.ListRolesRequest) (*messagesv1.ListRolesResponse, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireTenantRead(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -201,7 +213,11 @@ func (s *GRPCServer) ListRoles(ctx context.Context, req *messagesv1.ListRolesReq
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	roles, next, err := s.svc.mgmt.ListRoles(ctx, tenant, after, int(req.GetPageSize()))
+	pageSize, err := normalizePageSize(req.GetPageSize())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	roles, next, err := s.svc.mgmt.ListRoles(ctx, tenant, after, pageSize)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -216,11 +232,11 @@ func (s *GRPCServer) ListRoles(ctx context.Context, req *messagesv1.ListRolesReq
 }
 
 func (s *GRPCServer) GetRole(ctx context.Context, req *messagesv1.GetRoleRequest) (*messagesv1.GetRoleResponse, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireTenantRead(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -239,11 +255,11 @@ func (s *GRPCServer) GetRole(ctx context.Context, req *messagesv1.GetRoleRequest
 }
 
 func (s *GRPCServer) UpsertRole(ctx context.Context, req *messagesv1.UpsertRoleRequest) (*messagesv1.UpsertRoleResponse, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if req.GetName() == "" {
 		return nil, mapErr(errInvalidArgument)
 	}
@@ -281,11 +297,11 @@ func (s *GRPCServer) UpsertRole(ctx context.Context, req *messagesv1.UpsertRoleR
 }
 
 func (s *GRPCServer) DeleteRole(ctx context.Context, req *messagesv1.DeleteRoleRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -293,7 +309,7 @@ func (s *GRPCServer) DeleteRole(ctx context.Context, req *messagesv1.DeleteRoleR
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	opID, err := s.svc.softDeleteRole(ctx, tenant, roleID, idempotencyKey(ctx))
+	opID, err := s.svc.softDeleteRole(ctx, c, tenant, roleID, idempotencyKey(ctx), req)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -307,7 +323,7 @@ func (s *GRPCServer) DeleteRole(ctx context.Context, req *messagesv1.DeleteRoleR
 // ── Permission catalog ────────────────────────────────────────────────────
 
 func (s *GRPCServer) ListAvailablePermissions(ctx context.Context, req *messagesv1.ListAvailablePermissionsRequest) (*messagesv1.ListAvailablePermissionsResponse, error) {
-	if _, err := s.auth(ctx, ""); err != nil {
+	if _, err := s.auth(ctx, nil); err != nil {
 		return nil, err
 	}
 	catalog := s.svc.insp.AssignableCatalog(req.GetResourceType())
@@ -335,9 +351,13 @@ func (s *GRPCServer) listPermissions(
 	reqResourceType, reqResourceID, reqPermissionType string,
 	exact bool,
 	after string,
-	pageSize int32,
+	pageSizeRaw int32,
 ) (*messagesv1.ListManagementPermissionsResponse, error) {
 	cursor, err := parseCursor(after)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	pageSize, err := normalizePageSize(pageSizeRaw)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -347,15 +367,15 @@ func (s *GRPCServer) listPermissions(
 		PermissionType: reqPermissionType,
 		Exact:          exact,
 		After:          cursor,
-		PageSize:       int(pageSize),
+		PageSize:       pageSize,
 	}
 	if reqPermissionType != "" && !exact {
-		// Expand can_grant / concentric relations into concrete stored relations.
-		resourceType := reqResourceType
-		if resourceType == "" {
-			return nil, mapErr(errInvalidArgument) // expansion needs a resource_type
+		var relations []string
+		if reqResourceType == "" {
+			relations, err = s.svc.insp.ExpandPermissionTypeAll(reqPermissionType)
+		} else {
+			relations, err = s.svc.insp.ExpandPermissionType(reqResourceType, reqPermissionType, false)
 		}
-		relations, err := s.svc.insp.ExpandPermissionType(resourceType, reqPermissionType, false)
 		if err != nil {
 			return nil, mapErr(errInvalidArgument)
 		}
@@ -376,16 +396,18 @@ func (s *GRPCServer) listPermissions(
 }
 
 func (s *GRPCServer) ListRolePermissions(ctx context.Context, req *messagesv1.ListRolePermissionsRequest) (*messagesv1.ListManagementPermissionsResponse, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
+	if err := s.svc.requireTenantRead(ctx, c, tenant); err != nil {
+		return nil, mapErr(err)
+	}
 	roleID, err := parseRoleID(req.GetRoleId())
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	// Role must be active in the tenant and caller must pass the admin gate.
 	role, err := s.svc.mgmt.GetRole(ctx, tenant, roleID)
 	if err != nil {
 		return nil, mapErr(err)
@@ -393,20 +415,56 @@ func (s *GRPCServer) ListRolePermissions(ctx context.Context, req *messagesv1.Li
 	if role == nil {
 		return nil, mapErr(errNotFound)
 	}
-	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
-		return nil, mapErr(err)
-	}
 	return s.listPermissions(ctx, tenant, func(f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
 		return s.svc.mgmt.ListRolePermissions(ctx, tenant, roleID, f)
 	}, req.GetResourceType(), req.GetResourceId(), req.GetPermissionType(), req.GetExact(), req.GetAfter(), req.GetPageSize())
 }
 
-func (s *GRPCServer) ListUserPermissions(ctx context.Context, req *messagesv1.ListUserPermissionsRequest) (*messagesv1.ListManagementPermissionsResponse, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+func (s *GRPCServer) ListRoleUsers(ctx context.Context, req *messagesv1.ListRoleUsersRequest) (*messagesv1.ListRoleUsersResponse, error) {
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
+	if err := s.svc.requireTenantRead(ctx, c, tenant); err != nil {
+		return nil, mapErr(err)
+	}
+	roleID, err := parseRoleID(req.GetRoleId())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	role, err := s.svc.mgmt.GetRole(ctx, tenant, roleID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if role == nil {
+		return nil, mapErr(errNotFound)
+	}
+	after, err := parseCursor(req.GetAfter())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	pageSize, err := normalizePageSize(req.GetPageSize())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	userIDs, next, err := s.svc.mgmt.ListRoleUsers(ctx, tenant, roleID, after, pageSize)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	out := &messagesv1.ListRoleUsersResponse{UserIds: userIDs}
+	if next > 0 {
+		out.NextCursor = strconv.FormatInt(next, 10)
+	}
+	return out, nil
+}
+
+func (s *GRPCServer) ListUserPermissions(ctx context.Context, req *messagesv1.ListUserPermissionsRequest) (*messagesv1.ListManagementPermissionsResponse, error) {
+	c, err := s.auth(ctx, req.Tenant)
+	if err != nil {
+		return nil, err
+	}
+	tenant := c.tenantID
 	// Self reads are allowed; reading another user requires the admin gate.
 	if req.GetUserId() != c.sub {
 		if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
@@ -419,11 +477,11 @@ func (s *GRPCServer) ListUserPermissions(ctx context.Context, req *messagesv1.Li
 }
 
 func (s *GRPCServer) ListGroupPermissions(ctx context.Context, req *messagesv1.ListGroupPermissionsRequest) (*messagesv1.ListManagementPermissionsResponse, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireGroupRead(ctx, c, tenant, req.GetGroupId()); err != nil {
 		return nil, mapErr(err)
 	}
@@ -446,7 +504,7 @@ func toPermissionItems(items []*messagesv1.PermissionItem) []permissions.Permiss
 	return out
 }
 
-func (s *GRPCServer) grantOrRevoke(ctx context.Context, c *caller, tenant, subjectKind, operation string, items []*messagesv1.PermissionItem, subjectOf func(*messagesv1.PermissionItem) (subject, relation, object string), idem string) (*messagesv1.MutationAccepted, error) {
+func (s *GRPCServer) grantOrRevoke(ctx context.Context, c *caller, tenant, subjectKind, operation string, items []*messagesv1.PermissionItem, subjectOf func(*messagesv1.PermissionItem) (subject, relation, object string), idem string, request proto.Message) (*messagesv1.MutationAccepted, error) {
 	domainItems := toPermissionItems(items)
 	if err := s.svc.inspectGrantPayload(ctx, c, domainItems, subjectKind, operation); err != nil {
 		return nil, mapErr(err)
@@ -461,7 +519,7 @@ func (s *GRPCServer) grantOrRevoke(ctx context.Context, c *caller, tenant, subje
 			Object:   object,
 		})
 	}
-	opID, err := s.svc.enqueue(ctx, tenant, ops, idem)
+	opID, err := s.svc.enqueue(ctx, c, tenant, operation, ops, idem, request)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -469,7 +527,7 @@ func (s *GRPCServer) grantOrRevoke(ctx context.Context, c *caller, tenant, subje
 	return &messagesv1.MutationAccepted{OperationId: opID, Status: "received"}, nil
 }
 
-func (s *GRPCServer) revoke(ctx context.Context, c *caller, tenant, subjectKind, operation string, items []*messagesv1.PermissionItem, subjectOf func(*messagesv1.PermissionItem) (subject, relation, object string), idem string) (*messagesv1.MutationAccepted, error) {
+func (s *GRPCServer) revoke(ctx context.Context, c *caller, tenant, subjectKind, operation string, items []*messagesv1.PermissionItem, subjectOf func(*messagesv1.PermissionItem) (subject, relation, object string), idem string, request proto.Message) (*messagesv1.MutationAccepted, error) {
 	domainItems := toPermissionItems(items)
 	if err := s.svc.inspectGrantPayload(ctx, c, domainItems, subjectKind, operation); err != nil {
 		return nil, mapErr(err)
@@ -484,7 +542,7 @@ func (s *GRPCServer) revoke(ctx context.Context, c *caller, tenant, subjectKind,
 			Object:   object,
 		})
 	}
-	opID, err := s.svc.enqueue(ctx, tenant, ops, idem)
+	opID, err := s.svc.enqueue(ctx, c, tenant, operation, ops, idem, request)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -493,11 +551,11 @@ func (s *GRPCServer) revoke(ctx context.Context, c *caller, tenant, subjectKind,
 }
 
 func (s *GRPCServer) GrantRolePermissions(ctx context.Context, req *messagesv1.GrantRolePermissionsRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -511,15 +569,15 @@ func (s *GRPCServer) GrantRolePermissions(ctx context.Context, req *messagesv1.G
 	subject := "role:" + roleID + "#assignee"
 	return s.grantOrRevoke(ctx, c, tenant, "role", "grant_role_permissions", req.GetItems(), func(it *messagesv1.PermissionItem) (string, string, string) {
 		return subject, it.GetPermissionType(), it.GetResourceType() + ":" + it.GetResourceId()
-	}, idempotencyKey(ctx))
+	}, idempotencyKey(ctx), req)
 }
 
 func (s *GRPCServer) RevokeRolePermissions(ctx context.Context, req *messagesv1.RevokeRolePermissionsRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -533,15 +591,15 @@ func (s *GRPCServer) RevokeRolePermissions(ctx context.Context, req *messagesv1.
 	subject := "role:" + roleID + "#assignee"
 	return s.revoke(ctx, c, tenant, "role", "revoke_role_permissions", req.GetItems(), func(it *messagesv1.PermissionItem) (string, string, string) {
 		return subject, it.GetPermissionType(), it.GetResourceType() + ":" + it.GetResourceId()
-	}, idempotencyKey(ctx))
+	}, idempotencyKey(ctx), req)
 }
 
 func (s *GRPCServer) GrantUserPermissions(ctx context.Context, req *messagesv1.GrantUserPermissionsRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	userID, err := validateUserID(req.GetUserId())
 	if err != nil {
 		return nil, mapErr(err)
@@ -552,36 +610,33 @@ func (s *GRPCServer) GrantUserPermissions(ctx context.Context, req *messagesv1.G
 	subject := "user:" + userID
 	return s.grantOrRevoke(ctx, c, tenant, "user", "grant_user_permissions", req.GetItems(), func(it *messagesv1.PermissionItem) (string, string, string) {
 		return subject, it.GetPermissionType(), it.GetResourceType() + ":" + it.GetResourceId()
-	}, idempotencyKey(ctx))
+	}, idempotencyKey(ctx), req)
 }
 
 func (s *GRPCServer) RevokeUserPermissions(ctx context.Context, req *messagesv1.RevokeUserPermissionsRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	userID, err := validateUserID(req.GetUserId())
 	if err != nil {
-		return nil, mapErr(err)
-	}
-	if err := s.svc.requireTenantUserMembership(ctx, c, tenant, userID); err != nil {
 		return nil, mapErr(err)
 	}
 	subject := "user:" + userID
 	return s.revoke(ctx, c, tenant, "user", "revoke_user_permissions", req.GetItems(), func(it *messagesv1.PermissionItem) (string, string, string) {
 		return subject, it.GetPermissionType(), it.GetResourceType() + ":" + it.GetResourceId()
-	}, idempotencyKey(ctx))
+	}, idempotencyKey(ctx), req)
 }
 
 // ── User/Group role assignments ───────────────────────────────────────────
 
 func (s *GRPCServer) ListUserRoles(ctx context.Context, req *messagesv1.ListUserRolesRequest) (*messagesv1.ListRolesResponse, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireTenantRead(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -598,7 +653,11 @@ func (s *GRPCServer) ListUserRoles(ctx context.Context, req *messagesv1.ListUser
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	roles, next, err := s.svc.mgmt.ListUserRoles(ctx, tenant, userID, after, int(req.GetPageSize()))
+	pageSize, err := normalizePageSize(req.GetPageSize())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	roles, next, err := s.svc.mgmt.ListUserRoles(ctx, tenant, userID, after, pageSize)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -613,11 +672,11 @@ func (s *GRPCServer) ListUserRoles(ctx context.Context, req *messagesv1.ListUser
 }
 
 func (s *GRPCServer) AssignUserRole(ctx context.Context, req *messagesv1.AssignUserRoleRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -641,7 +700,7 @@ func (s *GRPCServer) AssignUserRole(ctx context.Context, req *messagesv1.AssignU
 		Relation: "assignee",
 		Object:   "role:" + roleID,
 	}}
-	opID, err := s.svc.enqueue(ctx, tenant, ops, idempotencyKey(ctx))
+	opID, err := s.svc.enqueue(ctx, c, tenant, "assign_user_role", ops, idempotencyKey(ctx), req)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -650,11 +709,11 @@ func (s *GRPCServer) AssignUserRole(ctx context.Context, req *messagesv1.AssignU
 }
 
 func (s *GRPCServer) RemoveUserRole(ctx context.Context, req *messagesv1.RemoveRoleAssignmentRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -669,16 +728,13 @@ func (s *GRPCServer) RemoveUserRole(ctx context.Context, req *messagesv1.RemoveR
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	if err := s.svc.requireTenantUserMembership(ctx, c, tenant, userID); err != nil {
-		return nil, mapErr(err)
-	}
 	ops := []*messagesv1.PermissionOperation{{
 		Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
 		Subject:  "user:" + userID,
 		Relation: "assignee",
 		Object:   "role:" + roleID,
 	}}
-	opID, err := s.svc.enqueue(ctx, tenant, ops, idempotencyKey(ctx))
+	opID, err := s.svc.enqueue(ctx, c, tenant, "remove_user_role", ops, idempotencyKey(ctx), req)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -687,11 +743,11 @@ func (s *GRPCServer) RemoveUserRole(ctx context.Context, req *messagesv1.RemoveR
 }
 
 func (s *GRPCServer) ListGroupRoles(ctx context.Context, req *messagesv1.ListGroupRolesRequest) (*messagesv1.ListRolesResponse, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireGroupRead(ctx, c, tenant, req.GetGroupId()); err != nil {
 		return nil, mapErr(err)
 	}
@@ -699,7 +755,11 @@ func (s *GRPCServer) ListGroupRoles(ctx context.Context, req *messagesv1.ListGro
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	roles, next, err := s.svc.mgmt.ListGroupRoles(ctx, tenant, req.GetGroupId(), after, int(req.GetPageSize()))
+	pageSize, err := normalizePageSize(req.GetPageSize())
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	roles, next, err := s.svc.mgmt.ListGroupRoles(ctx, tenant, req.GetGroupId(), after, pageSize)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -714,14 +774,14 @@ func (s *GRPCServer) ListGroupRoles(ctx context.Context, req *messagesv1.ListGro
 }
 
 func (s *GRPCServer) AssignGroupRole(ctx context.Context, req *messagesv1.AssignGroupRoleRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
 	if !isValidGroupID(req.GetGroupId()) {
 		return nil, mapErr(errInvalidArgument)
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -738,7 +798,7 @@ func (s *GRPCServer) AssignGroupRole(ctx context.Context, req *messagesv1.Assign
 		Relation: "assignee",
 		Object:   "role:" + roleID,
 	}}
-	opID, err := s.svc.enqueue(ctx, tenant, ops, idempotencyKey(ctx))
+	opID, err := s.svc.enqueue(ctx, c, tenant, "assign_group_role", ops, idempotencyKey(ctx), req)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -747,14 +807,14 @@ func (s *GRPCServer) AssignGroupRole(ctx context.Context, req *messagesv1.Assign
 }
 
 func (s *GRPCServer) RemoveGroupRole(ctx context.Context, req *messagesv1.RemoveGroupRoleAssignmentRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
 	if !isValidGroupID(req.GetGroupId()) {
 		return nil, mapErr(errInvalidArgument)
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
@@ -771,7 +831,7 @@ func (s *GRPCServer) RemoveGroupRole(ctx context.Context, req *messagesv1.Remove
 		Relation: "assignee",
 		Object:   "role:" + roleID,
 	}}
-	opID, err := s.svc.enqueue(ctx, tenant, ops, idempotencyKey(ctx))
+	opID, err := s.svc.enqueue(ctx, c, tenant, "remove_group_role", ops, idempotencyKey(ctx), req)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -782,11 +842,11 @@ func (s *GRPCServer) RemoveGroupRole(ctx context.Context, req *messagesv1.Remove
 // ── Operation status ──────────────────────────────────────────────────────
 
 func (s *GRPCServer) GetOperation(ctx context.Context, req *messagesv1.GetOperationRequest) (*messagesv1.GetOperationResponse, error) {
-	c, err := s.auth(ctx, req.GetTenant())
+	c, err := s.auth(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
-	tenant := c.resolveTenant(req.GetTenant())
+	tenant := c.tenantID
 	// Hide operations the caller cannot access, including malformed IDs.
 	if err := s.svc.requireTenantRead(ctx, c, tenant); err != nil {
 		return nil, mapErr(errNotFound)
@@ -808,10 +868,12 @@ func (s *GRPCServer) GetOperation(ctx context.Context, req *messagesv1.GetOperat
 		CreatedAt:   timestamppb.New(rec.CreatedAt),
 		UpdatedAt:   timestamppb.New(rec.UpdatedAt),
 	}
-	if rec.LastErrorCode != nil {
-		out.Error = *rec.LastErrorCode
-	} else if rec.LastError != nil {
-		out.Error = "operation_failed"
+	if rec.Status == permissions.StatusFailed {
+		if rec.LastErrorCode != nil {
+			out.Error = *rec.LastErrorCode
+		} else if rec.LastError != nil {
+			out.Error = "operation_failed"
+		}
 	}
 	return out, nil
 }

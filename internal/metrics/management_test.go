@@ -34,4 +34,22 @@ func TestManagementRecorder_Registration(t *testing.T) {
 	if snap := histogramSnapshot(t, m.payloadInspect.WithLabelValues("grant_user_permissions")); snap.GetSampleCount() != 1 {
 		t.Errorf("payloadInspect{grant_user_permissions} sample count = %d, want 1", snap.GetSampleCount())
 	}
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	found := map[string]bool{}
+	for _, f := range families {
+		found[f.GetName()] = true
+	}
+	for _, name := range []string{
+		"authz_management_operations_total",
+		"authz_management_operation_duration_seconds",
+		"authz_management_payload_inspection_duration_seconds",
+	} {
+		if !found[name] {
+			t.Errorf("expected metric %q to be registered on reg", name)
+		}
+	}
 }

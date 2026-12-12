@@ -24,8 +24,10 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	"github.com/canonical/authorization-service/internal/metrics"
 	"github.com/canonical/authorization-service/internal/model/permissions"
 	"github.com/canonical/authorization-service/internal/repository"
 	"github.com/canonical/authorization-service/internal/service/listen"
@@ -170,7 +172,8 @@ func TestManagement_EndToEnd(t *testing.T) {
 	if _, err := fga.Write(ctx).Body(fgaclient.ClientWriteRequest{
 		Writes: []fgaclient.ClientTupleKey{
 			{User: "group:g-admins#member", Relation: "can_delete", Object: "tenant:acme"},
-			{User: "user:u-admin", Relation: "editor", Object: "generic-asset:doc-1"},
+			{User: "group:g-other-admins#member", Relation: "can_delete", Object: "tenant:other"},
+			{User: "user:u-alice", Relation: "editor", Object: "generic-asset:doc-1"},
 			{User: "user:u-bob", Relation: "can_view", Object: "tenant:acme"},
 		},
 	}).Execute(); err != nil {
@@ -181,6 +184,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build inspector: %v", err)
 	}
+	reg := metrics.NewRegistry()
 	mgmtRepo := repository.NewPostgresManagementRepository(pgClient, nil)
 	workRepo := repository.NewPostgresPermissionWorkRepository(pgClient, nil)
 
@@ -189,6 +193,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		"tok-plain":        {"sub": "u-bob", "tenant_id": "acme"},
 		"tok-no-tenant":    {"sub": "u-carol"},
 		"tok-other-tenant": {"sub": "u-dave", "tenant_id": "other"},
+		"tok-other-admin":  {"sub": "u-erin", "tenant_id": "other", "groups": []any{"g-other-admins"}},
 	}}
 
 	svc := mgmt.NewService(
@@ -199,7 +204,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		mgmtRepo,
 		workRepo,
 		insp,
-		nil,
+		metrics.NewManagementRecorder(reg),
 		suite.TestLogger,
 	)
 
@@ -208,7 +213,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		worker.NewOpenFGAApplier(fga, modelID),
 		listen.NewDecoder(),
 		5,
-		nil,
+		metrics.NewProcessorRecorder(reg),
 		suite.TestLogger,
 	)
 	claimOne := func() permissions.ClaimedRow {
@@ -224,12 +229,12 @@ func TestManagement_EndToEnd(t *testing.T) {
 	}
 	grpcSvc := mgmt.NewGRPCServer(svc)
 
-	// Serve gRPC on an in-process listener.
+	// Serve gRPC on an in-process listener with the production metrics interceptor.
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.UnaryInterceptor(grpcSvc.UnaryInterceptor()))
 	grpcSvc.Register(grpcServer)
 	go func() { _ = grpcServer.Serve(lis) }()
 	defer grpcServer.GracefulStop()
@@ -297,16 +302,53 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("expected PermissionDenied for non-admin role write, got %v", err)
 	}
 
+	// Explicit empty tenant selects global scope, not the token tenant.
+	if _, err := cli.ListRoles(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.ListRolesRequest{
+		Tenant: new(""),
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected global-scope denial for explicit empty tenant, got %v", err)
+	}
+
 	// ── User role assignment (group-backed admin) ─────────────────────────
-	assignResp, err := cli.AssignUserRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.AssignUserRoleRequest{
+	role2ID := "00000000-0000-7000-8000-0000000000a4"
+	if _, err := cli.UpsertRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.UpsertRoleRequest{
+		RoleId: role2ID,
+		Name:   "auditors",
+	}); err != nil {
+		t.Fatalf("UpsertRole second role: %v", err)
+	}
+
+	assignMD := metadata.Pairs(
+		"authorization", "Bearer tok-group-admin",
+		"idempotency-key", "assign-u-bob-1",
+	)
+	assignReq := &messagesv1.AssignUserRoleRequest{
 		UserId: "u-bob",
 		RoleId: roleID,
-	})
+	}
+	assignResp, err := cli.AssignUserRole(metadata.NewOutgoingContext(ctx, assignMD), assignReq)
 	if err != nil {
 		t.Fatalf("AssignUserRole: %v", err)
 	}
 	if assignResp.GetOperationId() == "" || assignResp.GetStatus() != "received" {
 		t.Fatalf("expected 202-style operation, got %+v", assignResp)
+	}
+
+	// Replaying the identical request returns the original operation.
+	replayResp, err := cli.AssignUserRole(metadata.NewOutgoingContext(ctx, assignMD), assignReq)
+	if err != nil {
+		t.Fatalf("AssignUserRole replay: %v", err)
+	}
+	if replayResp.GetOperationId() != assignResp.GetOperationId() {
+		t.Fatalf("expected replayed operation %q, got %q", assignResp.GetOperationId(), replayResp.GetOperationId())
+	}
+
+	// Reusing the key for a different request is rejected.
+	if _, err := cli.AssignUserRole(metadata.NewOutgoingContext(ctx, assignMD), &messagesv1.AssignUserRoleRequest{
+		UserId: "u-bob",
+		RoleId: role2ID,
+	}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("expected AlreadyExists for idempotency-key reuse, got %v", err)
 	}
 
 	// Operation status is visible to the same tenant.
@@ -347,6 +389,15 @@ func TestManagement_EndToEnd(t *testing.T) {
 	}
 	if len(rolesResp.GetRoles()) != 1 || rolesResp.GetRoles()[0].GetRoleId() != roleID {
 		t.Fatalf("expected assigned role in mirror, got %+v", rolesResp.GetRoles())
+	}
+	usersResp, err := cli.ListRoleUsers(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListRoleUsersRequest{
+		RoleId: roleID,
+	})
+	if err != nil {
+		t.Fatalf("ListRoleUsers after worker: %v", err)
+	}
+	if len(usersResp.GetUserIds()) != 1 || usersResp.GetUserIds()[0] != "u-bob" {
+		t.Fatalf("expected direct role assignee u-bob, got %+v", usersResp.GetUserIds())
 	}
 
 	// A caller whose token tenant differs cannot read the operation even when it
@@ -422,6 +473,148 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("expected InvalidArgument for computed-only permission_type, got %v", err)
 	}
 
+	// ── Direct user permission grant and revoke ──────────────────────────────
+	grantResp, err := cli.GrantUserPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.GrantUserPermissionsRequest{
+		UserId: "u-bob",
+		Items: []*messagesv1.PermissionItem{
+			{ResourceType: "generic-asset", ResourceId: "doc-1", PermissionType: "viewer"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("GrantUserPermissions: %v", err)
+	}
+	if grantResp.GetOperationId() == "" {
+		t.Fatalf("expected grant operation id, got %+v", grantResp)
+	}
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process grant: %v", err)
+	}
+
+	permResp, err = cli.ListUserPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListUserPermissionsRequest{
+		UserId: "u-bob",
+	})
+	if err != nil {
+		t.Fatalf("ListUserPermissions after grant: %v", err)
+	}
+	if len(permResp.GetPermissions()) != 1 || permResp.GetPermissions()[0].GetPermissionType() != "viewer" {
+		t.Fatalf("expected direct viewer grant, got %+v", permResp.GetPermissions())
+	}
+	grantCheck, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
+		User:     "user:u-bob",
+		Relation: "viewer",
+		Object:   "generic-asset:doc-1",
+	}).Execute()
+	if err != nil {
+		t.Fatalf("check grant in OpenFGA: %v", err)
+	}
+	if !grantCheck.GetAllowed() {
+		t.Fatal("expected OpenFGA to allow the direct grant")
+	}
+
+	if _, err := cli.RevokeUserPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.RevokeUserPermissionsRequest{
+		UserId: "u-bob",
+		Items: []*messagesv1.PermissionItem{
+			{ResourceType: "generic-asset", ResourceId: "doc-1", PermissionType: "viewer"},
+		},
+	}); err != nil {
+		t.Fatalf("RevokeUserPermissions: %v", err)
+	}
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process revoke: %v", err)
+	}
+
+	permResp, err = cli.ListUserPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListUserPermissionsRequest{
+		UserId: "u-bob",
+	})
+	if err != nil {
+		t.Fatalf("ListUserPermissions after revoke: %v", err)
+	}
+	if len(permResp.GetPermissions()) != 0 {
+		t.Fatalf("expected direct grant to be removed, got %+v", permResp.GetPermissions())
+	}
+	revokeCheck, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
+		User:     "user:u-bob",
+		Relation: "viewer",
+		Object:   "generic-asset:doc-1",
+	}).Execute()
+	if err != nil {
+		t.Fatalf("check revoke in OpenFGA: %v", err)
+	}
+	if revokeCheck.GetAllowed() {
+		t.Fatal("expected OpenFGA to deny the revoked grant")
+	}
+
+	// ── Two-tenant role isolation ─────────────────────────────────────────
+	otherRoleID := "00000000-0000-7000-8000-0000000000b1"
+	// Identical role name "editors" in tenant "other" must succeed.
+	if _, err := cli.UpsertRole(metadata.NewOutgoingContext(ctx, bearer("tok-other-admin")), &messagesv1.UpsertRoleRequest{
+		RoleId: otherRoleID,
+		Name:   "editors",
+	}); err != nil {
+		t.Fatalf("UpsertRole in other tenant: %v", err)
+	}
+	// Cross-tenant overwrite by UUID must be denied.
+	if _, err := cli.UpsertRole(metadata.NewOutgoingContext(ctx, bearer("tok-other-admin")), &messagesv1.UpsertRoleRequest{
+		RoleId: roleID,
+		Name:   "hijacked",
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied for cross-tenant UUID overwrite, got %v", err)
+	}
+	// Cross-tenant GetRole / ListRoleUsers / ListRolePermissions are isolated.
+	if _, err := cli.GetRole(metadata.NewOutgoingContext(ctx, bearer("tok-other-admin")), &messagesv1.GetRoleRequest{RoleId: roleID}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for cross-tenant GetRole, got %v", err)
+	}
+	otherRoles, err := cli.ListRoles(metadata.NewOutgoingContext(ctx, bearer("tok-other-admin")), &messagesv1.ListRolesRequest{})
+	if err != nil {
+		t.Fatalf("ListRoles other tenant: %v", err)
+	}
+	if len(otherRoles.GetRoles()) != 1 || otherRoles.GetRoles()[0].GetRoleId() != otherRoleID {
+		t.Fatalf("expected only other tenant's role, got %+v", otherRoles.GetRoles())
+	}
+
+	// ── Group assignment + role grant + positive OpenFGA controls before cleanup ─
+	if _, err := cli.AssignGroupRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.AssignGroupRoleRequest{
+		GroupId: "g-ops",
+		RoleId:  roleID,
+	}); err != nil {
+		t.Fatalf("AssignGroupRole: %v", err)
+	}
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process group assignment: %v", err)
+	}
+	if _, err := cli.GrantRolePermissions(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.GrantRolePermissionsRequest{
+		RoleId: roleID,
+		Items: []*messagesv1.PermissionItem{
+			{ResourceType: "generic-asset", ResourceId: "doc-1", PermissionType: "viewer"},
+		},
+	}); err != nil {
+		t.Fatalf("GrantRolePermissions: %v", err)
+	}
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process role grant: %v", err)
+	}
+
+	// Positive OpenFGA controls before deletion prove cleanup actually deletes them.
+	for _, tc := range []struct {
+		name, user, rel, obj string
+	}{
+		{"user assignment", "user:u-bob", "assignee", "role:" + roleID},
+		{"group assignment", "group:g-ops#member", "assignee", "role:" + roleID},
+		{"role grant", "role:" + roleID + "#assignee", "viewer", "generic-asset:doc-1"},
+	} {
+		resp, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
+			User:     tc.user,
+			Relation: tc.rel,
+			Object:   tc.obj,
+		}).Execute()
+		if err != nil {
+			t.Fatalf("pre-cleanup check %s: %v", tc.name, err)
+		}
+		if !resp.GetAllowed() {
+			t.Fatalf("expected %s to be allowed in OpenFGA before cleanup", tc.name)
+		}
+	}
+
 	// ── Soft-delete role: cleanup enqueued ────────────────────────────────
 	delResp, err := cli.DeleteRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.DeleteRoleRequest{
 		RoleId: roleID,
@@ -438,7 +631,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("expected NotFound after soft-delete, got %v", err)
 	}
 
-	// The cleanup row removes the assignment from OpenFGA and the mirror.
+	// The cleanup row removes user/group assignments and role grants from OpenFGA and mirrors.
 	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
 		t.Fatalf("process role cleanup: %v", err)
 	}
@@ -448,19 +641,27 @@ func TestManagement_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOperation for cleanup: %v", err)
 	}
-	if delOp.GetStatus() != "completed" {
-		t.Fatalf("expected completed cleanup, got %q", delOp.GetStatus())
+	if delOp.GetStatus() != "completed" || delOp.GetError() != "" {
+		t.Fatalf("expected completed cleanup without error, got %+v", delOp)
 	}
-	checkResp, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
-		User:     "user:u-bob",
-		Relation: "assignee",
-		Object:   "role:" + roleID,
-	}).Execute()
-	if err != nil {
-		t.Fatalf("check assignment after cleanup: %v", err)
-	}
-	if checkResp.GetAllowed() {
-		t.Fatal("expected role assignment tuple to be deleted from OpenFGA")
+	for _, tc := range []struct {
+		name, user, rel, obj string
+	}{
+		{"user assignment", "user:u-bob", "assignee", "role:" + roleID},
+		{"group assignment", "group:g-ops#member", "assignee", "role:" + roleID},
+		{"role grant", "role:" + roleID + "#assignee", "viewer", "generic-asset:doc-1"},
+	} {
+		resp, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
+			User:     tc.user,
+			Relation: tc.rel,
+			Object:   tc.obj,
+		}).Execute()
+		if err != nil {
+			t.Fatalf("post-cleanup check %s: %v", tc.name, err)
+		}
+		if resp.GetAllowed() {
+			t.Fatalf("expected %s tuple to be deleted from OpenFGA", tc.name)
+		}
 	}
 	rolesResp, err = cli.ListUserRoles(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListUserRolesRequest{
 		UserId: "u-bob",
@@ -472,7 +673,63 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("expected role links to be removed, got %+v", rolesResp.GetRoles())
 	}
 
+	// Late queued write for the soft-deleted role is converted to a compensating delete.
+	lateEnv := &messagesv1.PermissionUpdateEnvelope{
+		Version:        "1",
+		Service:        "authorization-service",
+		MessageId:      "msg-late-deleted-role",
+		IdempotencyKey: "acme:late-deleted-role",
+		Tenant:         new("acme"),
+		Operations: []*messagesv1.PermissionOperation{{
+			Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
+			Subject:  "user:u-bob",
+			Relation: "assignee",
+			Object:   "role:" + roleID,
+		}},
+	}
+	latePayload, err := proto.Marshal(lateEnv)
+	if err != nil {
+		t.Fatalf("marshal late envelope: %v", err)
+	}
+	if _, err := workRepo.InsertReturningID(ctx, permissions.WorkRow{
+		Service:        "authorization-service",
+		MessageID:      lateEnv.GetMessageId(),
+		IdempotencyKey: lateEnv.GetIdempotencyKey(),
+		Version:        "1",
+		IngestionTime:  time.Now().UTC(),
+		Payload:        latePayload,
+		Partition:      -1,
+		Offset:         -1,
+	}); err != nil {
+		t.Fatalf("insert late work row: %v", err)
+	}
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process late write compensation: %v", err)
+	}
+	lateCheck, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
+		User:     "user:u-bob",
+		Relation: "assignee",
+		Object:   "role:" + roleID,
+	}).Execute()
+	if err != nil {
+		t.Fatalf("check late write compensation: %v", err)
+	}
+	if lateCheck.GetAllowed() {
+		t.Fatal("late write must not resurrect access for a soft-deleted role")
+	}
+
 	// Deleted roles cannot be used for new assignments or removals.
+	if _, err := cli.AssignUserRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.AssignUserRoleRequest{
+		UserId: "u-bob",
+		RoleId: roleID,
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied for deleted role assignment, got %v", err)
+	}
+	if _, err := cli.ListRoleUsers(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.ListRoleUsersRequest{
+		RoleId: roleID,
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for deleted role assignees, got %v", err)
+	}
 	if _, err := cli.RemoveUserRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.RemoveRoleAssignmentRequest{
 		UserId: "u-bob",
 		RoleId: roleID,
@@ -492,6 +749,27 @@ func TestManagement_EndToEnd(t *testing.T) {
 		},
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("expected InvalidArgument for wildcard user id, got %v", err)
+	}
+
+	// Verify management and worker metrics were recorded.
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	recorded := map[string]bool{}
+	for _, f := range families {
+		recorded[f.GetName()] = true
+	}
+	for _, name := range []string{
+		"authz_management_operations_total",
+		"authz_management_operation_duration_seconds",
+		"authz_management_payload_inspection_duration_seconds",
+		"authz_worker_cleanup_batches_total",
+		"authz_worker_compensating_deletes_total",
+	} {
+		if !recorded[name] {
+			t.Errorf("expected Prometheus metric %q to be recorded", name)
+		}
 	}
 }
 

@@ -69,7 +69,7 @@ func serve(cmd *cobra.Command, args []string) error {
 
 	// Metrics registry and services
 	reg := metrics.NewRegistry()
-	services, err := integrations.InitializeServices(tracer, logger, reg)
+	services, err := integrations.InitializeServices(tracer, logger, reg, config.ServiceOptions{Management: true})
 	if err != nil {
 		logger.Error("Failed to initialize services", "error", err)
 		return fmt.Errorf("service initialization failed: %w", err)

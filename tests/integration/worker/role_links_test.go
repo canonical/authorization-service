@@ -68,7 +68,57 @@ func TestWorker_RoleLinkSync_Integration(t *testing.T) {
 	if groupCount != 1 {
 		t.Fatalf("expected 1 group_roles link, got %d", groupCount)
 	}
+	if got := countTuples(t, pool, userID, "assignee", roleObj); got != 1 {
+		t.Fatalf("expected 1 authorization_tuples row for user assignment, got %d", got)
+	}
+	if got := countTuples(t, pool, groupID+"#member", "assignee", roleObj); got != 1 {
+		t.Fatalf("expected 1 authorization_tuples row for group assignment, got %d", got)
+	}
 
+	// Idempotent duplicate assignment keeps link count at 1.
+	dupAssign := "user-assign-dup-" + suffix
+	insertReceivedRow(t, repo, serviceName, dupAssign, writeOperation(userID, "assignee", roleObj))
+	waitForStatus(t, pool, serviceName, dupAssign, "processed")
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_roles WHERE user_id = $1 AND role_id = $2`, userPart, roleUUID).Scan(&userCount); err != nil {
+		t.Fatalf("count user_roles after duplicate: %v", err)
+	}
+	if userCount != 1 {
+		t.Fatalf("expected idempotent user_roles link count 1, got %d", userCount)
+	}
+
+	// Platform role (non-UUID) and non-assignee relation must process without creating role links.
+	platformAssign := "platform-role-" + suffix
+	nonAssignee := "non-assignee-" + suffix
+	insertReceivedRow(t, repo, serviceName, platformAssign, writeOperation(userID, "assignee", "role:admin"))
+	insertReceivedRow(t, repo, serviceName, nonAssignee, writeOperation(userID, "viewer", roleObj))
+	waitForStatus(t, pool, serviceName, platformAssign, "processed")
+	waitForStatus(t, pool, serviceName, nonAssignee, "processed")
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_roles WHERE user_id = $1`, userPart).Scan(&userCount); err != nil {
+		t.Fatalf("count user_roles after negative paths: %v", err)
+	}
+	if userCount != 1 {
+		t.Fatalf("expected no extra links for platform/non-assignee tuples, got %d", userCount)
+	}
+
+	// Soft-deleted role must not create role links.
+	deletedRoleUUID := "00000000-0000-7000-8000-" + fmt.Sprintf("%012d", (time.Now().UnixNano()+1)%1e12)
+	if _, err := pool.Exec(context.Background(),
+		`INSERT INTO roles (id, tenant, name, deleted_at) VALUES ($1, '', $2, now())`, deletedRoleUUID, "deleted-role-"+suffix); err != nil {
+		t.Fatalf("insert soft-deleted role: %v", err)
+	}
+	deletedAssign := "deleted-role-assign-" + suffix
+	insertReceivedRow(t, repo, serviceName, deletedAssign, writeOperation(userID, "assignee", "role:"+deletedRoleUUID))
+	waitForStatus(t, pool, serviceName, deletedAssign, "processed")
+	var deletedCount int
+	if err := pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_roles WHERE user_id = $1 AND role_id = $2`, userPart, deletedRoleUUID).Scan(&deletedCount); err != nil {
+		t.Fatalf("count user_roles for deleted role: %v", err)
+	}
+	if deletedCount != 0 {
+		t.Fatalf("expected 0 user_roles links for soft-deleted role, got %d", deletedCount)
+	}
 	// Delete the assignments; the links must be removed.
 	userDel := "user-del-" + suffix
 	groupDel := "group-del-" + suffix
@@ -101,7 +151,12 @@ func TestWorker_RoleLinkSync_Integration(t *testing.T) {
 	if groupCount != 0 {
 		t.Fatalf("expected group_roles link removed, got %d", groupCount)
 	}
-
+	if got := countTuples(t, pool, userID, "assignee", roleObj); got != 0 {
+		t.Fatalf("expected 0 authorization_tuples rows after user delete, got %d", got)
+	}
+	if got := countTuples(t, pool, groupID+"#member", "assignee", roleObj); got != 0 {
+		t.Fatalf("expected 0 authorization_tuples rows after group delete, got %d", got)
+	}
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("worker shutdown error: %v", err)

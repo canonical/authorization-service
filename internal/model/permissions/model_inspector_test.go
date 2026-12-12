@@ -52,13 +52,18 @@ type support/feature
     define can_grant: can_administer
 `
 
-func compileTestModel(t *testing.T) *ModelInspector {
+func compileModel(t *testing.T, dsl string) *ModelInspector {
 	t.Helper()
-	parsed, err := transformer.TransformDSLToProto(testModelFGA)
+	parsed, err := transformer.TransformDSLToProto(dsl)
 	require.NoError(t, err, "failed to compile test authorization model")
 	insp, err := NewModelInspector(parsed)
 	require.NoError(t, err, "failed to build ModelInspector from test model")
 	return insp
+}
+
+func compileTestModel(t *testing.T) *ModelInspector {
+	t.Helper()
+	return compileModel(t, testModelFGA)
 }
 
 func TestModelInspector_CatalogExtraction(t *testing.T) {
@@ -144,4 +149,205 @@ func TestModelInspector_SubjectKindAssignability(t *testing.T) {
 	assert.NotContains(t, catalog, "role")
 	assert.NotContains(t, catalog, "group")
 	assert.NotContains(t, catalog, "support/group")
+}
+
+func TestModelInspector_UnrelatedTupleToUsersetIsLazy(t *testing.T) {
+	insp := compileModel(t, `
+model
+  schema 1.1
+
+type user
+
+type group
+  relations
+    define member: [user]
+
+type role
+  relations
+    define assignee: [user, group#member]
+
+type folder
+  relations
+    define viewer: [user]
+
+type document
+  relations
+    define parent: [folder]
+    define viewer: [user]
+    define inherited: viewer from parent
+    define can_grant: viewer
+`)
+
+	// The unrelated "from" relation must not prevent construction or affect
+	// relations that do not use it.
+	catalog := insp.AssignableCatalog("document")
+	require.Contains(t, catalog, "document")
+	assert.Equal(t, []string{"viewer"}, catalog["document"])
+
+	expanded, err := insp.ExpandPermissionType("document", "viewer", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"viewer"}, expanded)
+
+	expanded, err = insp.ExpandPermissionType("document", "can_grant", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"viewer"}, expanded)
+
+	// Resolving the relation that actually uses tupleToUserset fails.
+	_, err = insp.ExpandPermissionType("document", "inherited", false)
+	assert.ErrorContains(t, err, "tupleToUserset")
+
+	expanded, err = insp.ExpandPermissionTypeAll("viewer")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"viewer"}, expanded)
+
+	_, err = insp.ExpandPermissionTypeAll("inherited")
+	assert.ErrorContains(t, err, "tupleToUserset")
+}
+
+func TestModelInspector_GroupOnlyStoredRelationInConcentricExpansion(t *testing.T) {
+	insp := compileModel(t, `
+model
+  schema 1.1
+
+type user
+
+type group
+  relations
+    define member: [user]
+
+type role
+  relations
+    define assignee: [user, group#member]
+
+type document
+  relations
+    define viewer: [user, role#assignee] or editor
+    define editor: [group#member]
+    define can_grant: viewer
+`)
+
+	// editor is stored through group#member, so concentric expansion includes
+	// it even though it cannot be assigned directly to a user or role.
+	expanded, err := insp.ExpandPermissionType("document", "viewer", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"editor", "viewer"}, expanded)
+
+	expanded, err = insp.ExpandPermissionType("document", "can_grant", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"editor", "viewer"}, expanded)
+
+	// The catalog only exposes relations assignable to a user or role.
+	catalog := insp.AssignableCatalog("document")
+	require.Contains(t, catalog, "document")
+	assert.Equal(t, []string{"viewer"}, catalog["document"])
+	assert.False(t, insp.IsAssignable("document", "editor"))
+	assert.False(t, insp.IsAssignable("document", "editor", "user"))
+	assert.False(t, insp.IsAssignable("document", "editor", "role"))
+
+	expanded, err = insp.ExpandPermissionTypeAll("viewer")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"editor", "viewer"}, expanded)
+}
+
+func TestModelInspector_IntersectionRejectedForManagedExpansion(t *testing.T) {
+	insp := compileModel(t, `
+model
+  schema 1.1
+
+type user
+
+type document
+  relations
+    define viewer: [user]
+    define editor: [user]
+    define both: viewer and editor
+    define can_grant: viewer
+`)
+
+	_, err := insp.ExpandPermissionType("document", "both", false)
+	assert.ErrorContains(t, err, "intersection")
+
+	_, err = insp.ExpandPermissionTypeAll("both")
+	assert.ErrorContains(t, err, "intersection")
+
+	// An unrelated intersection does not affect supported relations.
+	expanded, err := insp.ExpandPermissionType("document", "can_grant", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"viewer"}, expanded)
+}
+
+func TestModelInspector_DifferenceRejectedForManagedExpansion(t *testing.T) {
+	insp := compileModel(t, `
+model
+  schema 1.1
+
+type user
+
+type document
+  relations
+    define viewer: [user]
+    define blocked: [user]
+    define visible: viewer but not blocked
+    define can_grant: viewer
+`)
+
+	_, err := insp.ExpandPermissionType("document", "visible", false)
+	assert.ErrorContains(t, err, "difference")
+
+	_, err = insp.ExpandPermissionTypeAll("visible")
+	assert.ErrorContains(t, err, "difference")
+
+	// An unrelated difference does not affect supported relations.
+	expanded, err := insp.ExpandPermissionType("document", "can_grant", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"viewer"}, expanded)
+}
+
+func TestModelInspector_ExpandPermissionTypeAll(t *testing.T) {
+	insp := compileTestModel(t)
+
+	tests := []struct {
+		name           string
+		permissionType string
+		want           []string
+		wantErr        bool
+	}{
+		{
+			name:           "can_grant across resource types",
+			permissionType: "can_grant",
+			want:           []string{"can_administer", "can_delete", "editor"},
+		},
+		{
+			name:           "concentric relation across resource types",
+			permissionType: "can_view",
+			want:           []string{"can_delete", "can_edit", "can_view"},
+		},
+		{
+			name:           "relation on type without can_grant",
+			permissionType: "assignee",
+			want:           []string{"assignee"},
+		},
+		{
+			name:           "group member relations across types",
+			permissionType: "member",
+			want:           []string{"member"},
+		},
+		{
+			name:           "unknown relation",
+			permissionType: "missing",
+			wantErr:        true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := insp.ExpandPermissionTypeAll(tt.permissionType)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

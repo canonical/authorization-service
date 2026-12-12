@@ -382,7 +382,7 @@ View the results by opening `coverage.html` in your browser.
   - `ListPermissions`
   - `DeletePermissions`
 - **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService`
-  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`
+  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`, `ListRoleUsers`
   - Permission catalog: `ListAvailablePermissions`
   - Direct permissions: `ListRolePermissions`, `GrantRolePermissions`, `RevokeRolePermissions`, `ListUserPermissions`, `GrantUserPermissions`, `RevokeUserPermissions`, `ListGroupPermissions` (read-only)
   - Role assignments: `ListUserRoles`, `AssignUserRole`, `RemoveUserRole`, `ListGroupRoles`, `AssignGroupRole`, `RemoveGroupRole`
@@ -394,11 +394,19 @@ View the results by opening `coverage.html` in your browser.
 
 The `RebacManagementService` is exposed over REST through the gRPC gateway. All
 endpoints authenticate an STS `Bearer` token (decoding `sts.v1.TokenClaims`:
-`sub`, `tenant_id`, `groups`), resolve an optional `tenant` scope (defaulting to
-the token's `tenant_id`), and inject ephemeral contextual `group#member` tuples
-into OpenFGA checks. Mutations return `202 Accepted` with
-`Location: /api/v1/operations/{operation_id}` for asynchronous processing through
-`permission_update_work`.
+`sub`, `tenant_id`, `groups`), resolve an optional `tenant` scope, and inject
+ephemeral contextual `group#member` tuples into OpenFGA checks. Omit `tenant` to
+use the token's `tenant_id`; supply `tenant=""` to select global scope. List
+endpoints accept `page_size` up to 100. Non-exact `permission_type` filters accept
+an optional `resource_type`; omit it to expand across all applicable resource
+types.
+
+Asynchronous mutations return `202 Accepted` with
+`Location: /api/v1/operations/{operation_id}` for processing through
+`permission_update_work`. `PUT /api/v1/roles/{role_id}` is synchronous and
+returns `200 OK`. Send `Idempotency-Key` on asynchronous mutations to replay the
+original operation safely; reusing a key with a different request returns
+`409 Conflict`.
 
 - Roles: `GET /api/v1/roles`, `GET|PUT|DELETE /api/v1/roles/{role_id}`
 - Permission catalog: `GET /api/v1/permissions`
@@ -406,7 +414,10 @@ into OpenFGA checks. Mutations return `202 Accepted` with
   - `GET|POST|DELETE /api/v1/roles/{role_id}/permissions`
   - `GET|POST|DELETE /api/v1/users/{user_id}/permissions`
   - `GET /api/v1/groups/{group_id}/permissions` (read-only)
-- Role assignments: `GET|POST|DELETE /api/v1/users/{user_id}/roles[/{role_id}]`, `GET|POST|DELETE /api/v1/groups/{group_id}/roles[/{role_id}]`
+- Role assignments:
+  - `GET /api/v1/users/{user_id}/roles`, `POST /api/v1/users/{user_id}/roles`, `DELETE /api/v1/users/{user_id}/roles/{role_id}`
+  - `GET /api/v1/groups/{group_id}/roles`, `POST /api/v1/groups/{group_id}/roles`, `DELETE /api/v1/groups/{group_id}/roles/{role_id}`
+  - `GET /api/v1/roles/{role_id}/users` lists direct user assignees
 - Operation status: `GET /api/v1/operations/{operation_id}`
 
 Permission listings are **direct-only** (stored `authorization_tuples`, no

@@ -20,6 +20,5 @@ plugins:
       - allow_merge=true
       - merge_file_name=api
       - simple_operation_ids=true
-      - disable_default_responses=true
       - preserve_rpc_order=true
       - allow_delete_body=true

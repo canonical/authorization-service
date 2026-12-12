@@ -13,9 +13,11 @@ import (
 // a fixed set of permanent-failure codes; the message ID is deliberately never
 // used as a label.
 type ProcessorRecorder struct {
-	processedTotal *prometheus.CounterVec
-	retriedTotal   *prometheus.CounterVec
-	failuresTotal  *prometheus.CounterVec
+	processedTotal         *prometheus.CounterVec
+	retriedTotal           *prometheus.CounterVec
+	failuresTotal          *prometheus.CounterVec
+	cleanupBatchesTotal    *prometheus.CounterVec
+	compensatingDeletesTot *prometheus.CounterVec
 }
 
 // NewProcessorRecorder registers the row-processing collectors on reg.
@@ -33,8 +35,16 @@ func NewProcessorRecorder(reg *prometheus.Registry) *ProcessorRecorder {
 			Name: "authz_worker_permanent_failures_total",
 			Help: "Total number of rows moved to 'failed', by service and error code.",
 		}, []string{"service", "code"}),
+		cleanupBatchesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "authz_worker_cleanup_batches_total",
+			Help: "Total number of bounded role-cleanup delete batches, by service.",
+		}, []string{"service"}),
+		compensatingDeletesTot: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "authz_worker_compensating_deletes_total",
+			Help: "Total number of writes converted to deletes for soft-deleted roles, by service.",
+		}, []string{"service"}),
 	}
-	reg.MustRegister(m.processedTotal, m.retriedTotal, m.failuresTotal)
+	reg.MustRegister(m.processedTotal, m.retriedTotal, m.failuresTotal, m.cleanupBatchesTotal, m.compensatingDeletesTot)
 	return m
 }
 
@@ -52,6 +62,16 @@ func (m *ProcessorRecorder) IncRetry(service string) {
 // dropped from the label set to avoid unbounded cardinality.
 func (m *ProcessorRecorder) IncPermanentFailure(service, _, code string) {
 	m.failuresTotal.WithLabelValues(service, code).Inc()
+}
+
+// IncCleanupBatch implements worker.Metrics.
+func (m *ProcessorRecorder) IncCleanupBatch(service string) {
+	m.cleanupBatchesTotal.WithLabelValues(service).Inc()
+}
+
+// IncCompensatingDelete implements worker.Metrics.
+func (m *ProcessorRecorder) IncCompensatingDelete(service string) {
+	m.compensatingDeletesTot.WithLabelValues(service).Inc()
 }
 
 // WorkerLoopRecorder implements worker.WorkerMetrics.

@@ -341,8 +341,12 @@ When `serve` runs with OpenFGA, Postgres, and a configured
 `OPENFGA_AUTHORIZATION_MODEL_ID`, the ReBAC management API is mounted on the REST
 gateway under `/api/v1/*` (roles, user/group role assignments, direct permission
 listings with `permission_type`/`can_grant` filtering, and `GET
-/api/v1/operations/{operation_id}`). Mutations return `202 Accepted` with a
-`Location` header for asynchronous processing. List the assignable permission
+/api/v1/operations/{operation_id}`). Asynchronous mutations return `202 Accepted`
+with a `Location` header. `PUT /api/v1/roles/{role_id}` is synchronous and returns
+`200 OK`. Send `Idempotency-Key` for safe retries. Omit `tenant` to use the token
+tenant; send `tenant=""` for global scope. List endpoints accept `page_size` up to
+100. Non-exact `permission_type` filters accept an optional `resource_type`; omit
+it to expand across all applicable resource types. List the assignable permission
 catalog with:
 
 ```bash

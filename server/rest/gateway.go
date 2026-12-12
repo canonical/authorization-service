@@ -106,15 +106,20 @@ func (g *Gateway) Shutdown(ctx context.Context) error {
 	return g.server.Shutdown(ctx)
 }
 
-// managementHeaderMatcher maps the REST credentials and idempotency header into
-// the gRPC metadata keys the management handlers read. It deliberately does
-// not forward Grpc-Metadata-* request headers, so a client cannot smuggle a
-// second authorization value alongside the real Authorization header.
+// managementHeaderMatcher maps the REST idempotency header into the gRPC
+// metadata key the management handlers read. grpc-gateway v2.30.0 already
+// forwards Authorization as "authorization", so the matcher deliberately does
+// not map it again. It also does not forward Grpc-Metadata-* request headers,
+// so a client cannot smuggle a second authorization value alongside the real
+// Authorization header.
 func managementHeaderMatcher(key string) (string, bool) {
 	canonical := http.CanonicalHeaderKey(key)
 	switch canonical {
 	case "Authorization":
-		return "authorization", true
+		// The built-in pass-through supplies "authorization". Returning false
+		// also stops DefaultHeaderMatcher from adding a second copy under the
+		// grpcgateway- prefix.
+		return "", false
 	case "Idempotency-Key":
 		return "idempotency-key", true
 	}
