@@ -68,6 +68,7 @@ type Services struct {
 	Permissions     *permissions.Service
 	ExternalAuthz   *authz.ExternalAuthzService
 	RebacManagement *management.GRPCServer
+	RuleIngestion   *rules.RuleIngestionServer
 }
 
 // Integrations holds all external service clients
@@ -345,6 +346,7 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 	services := &Services{
 		Permissions:   permissions.NewService(i.Valkey, metrics.NewPermissionsRecorder(reg), serviceLogger),
 		ExternalAuthz: extAuthz,
+		RuleIngestion: rules.NewRuleIngestionServer(i.OpenFGA, i.openFGAModelID, i.Postgres, ruleRepo, metrics.NewRuleIngestRecorder(reg), serviceLogger),
 	}
 
 	if !opts.Management {

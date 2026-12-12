@@ -82,6 +82,9 @@ func serve(cmd *cobra.Command, args []string) error {
 	if services.RebacManagement != nil {
 		grpcOpts = append(grpcOpts, grpc.WithRebacManagementService(services.RebacManagement))
 	}
+	if services.RuleIngestion != nil {
+		grpcOpts = append(grpcOpts, grpc.WithRuleIngestionService(services.RuleIngestion))
+	}
 	grpcServer, err := grpc.NewServer(
 		cfg.Server,
 		logger,

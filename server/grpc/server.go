@@ -22,6 +22,7 @@ import (
 	"github.com/canonical/authorization-service/internal/service/listen"
 	"github.com/canonical/authorization-service/internal/service/management"
 	"github.com/canonical/authorization-service/internal/service/permissions"
+	"github.com/canonical/authorization-service/internal/service/rules"
 )
 
 // Server represents the gRPC server
@@ -32,6 +33,7 @@ type Server struct {
 	externalAuthz       *authz.ExternalAuthzService
 	permissionIngestion *listen.GRPCIngestionServer
 	rebacManagement     *management.GRPCServer
+	ruleIngestion       *rules.RuleIngestionServer
 
 	logger *slog.Logger
 }
@@ -64,6 +66,13 @@ func WithPermissionIngestionService(svc *listen.GRPCIngestionServer) ServerOptio
 func WithRebacManagementService(svc *management.GRPCServer) ServerOption {
 	return func(s *Server) {
 		s.rebacManagement = svc
+	}
+}
+
+// WithRuleIngestionService sets the rule ingestion service
+func WithRuleIngestionService(svc *rules.RuleIngestionServer) ServerOption {
+	return func(s *Server) {
+		s.ruleIngestion = svc
 	}
 }
 
@@ -134,6 +143,11 @@ func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Re
 	if server.rebacManagement != nil {
 		server.rebacManagement.Register(grpcServer)
 		logger.Info("Registered ReBAC Management service")
+	}
+
+	if server.ruleIngestion != nil {
+		server.ruleIngestion.Register(grpcServer)
+		logger.Info("Registered Rule Ingestion service")
 	}
 
 	return server, nil
