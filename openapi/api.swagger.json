@@ -22,6 +22,9 @@
     },
     {
       "name": "PermissionsService"
+    },
+    {
+      "name": "RuleIngestionService"
     }
   ],
   "schemes": [
@@ -1425,9 +1428,61 @@
         }
       }
     },
+    "v1GetServiceRulesResponse": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1RouteRule"
+          }
+        }
+      }
+    },
     "v1IngestPermissionUpdateResponse": {
       "type": "object",
       "description": "IngestPermissionUpdateResponse is returned when a permission-update envelope\nhas been durably persisted or recognized as a duplicate."
+    },
+    "v1IngestServiceRulesResponse": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/definitions/v1IngestStatus"
+        },
+        "activeRevision": {
+          "type": "string"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "v1IngestStatus": {
+      "type": "string",
+      "enum": [
+        "INGEST_STATUS_UNSPECIFIED",
+        "INGEST_STATUS_VALIDATED",
+        "INGEST_STATUS_APPLIED",
+        "INGEST_STATUS_SKIPPED",
+        "INGEST_STATUS_REJECTED_SAME_REVISION"
+      ],
+      "default": "INGEST_STATUS_UNSPECIFIED"
     },
     "v1ListAvailablePermissionsResponse": {
       "type": "object",
@@ -1720,6 +1775,45 @@
           "items": {
             "type": "string"
           }
+        }
+      }
+    },
+    "v1RouteRule": {
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "match": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "tuples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "$ref": "#/definitions/v1RuleTuple"
+          }
+        }
+      }
+    },
+    "v1RuleTuple": {
+      "type": "object",
+      "properties": {
+        "userResourceType": {
+          "type": "string"
+        },
+        "permission": {
+          "type": "string"
+        },
+        "objectResourceType": {
+          "type": "string"
+        },
+        "objectResourceId": {
+          "type": "string"
         }
       }
     },
