@@ -23,11 +23,9 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/canonical/authorization-service/internal/metrics"
-)
-
-const (
-	testModelID   = "01J00000000000000000000001"
-	testModelJSON = `{"authorization_model":{"id":"01J00000000000000000000001","schema_version":"1.1","type_definitions":[{"type":"user"},{"type":"tenant","relations":{"can_edit":{"this":{}}},"metadata":{"relations":{"can_edit":{"directly_related_user_types":[{"type":"user"}]}}}}]}}`
+ @ours
+ @ours
+ @ours
 )
 
 func TestBuildServiceRegistry_Strategies(t *testing.T) {

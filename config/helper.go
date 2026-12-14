@@ -66,6 +66,7 @@ func CloneHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
 // Services holds all business logic services
 type Services struct {
 	ExternalAuthz   *authz.ExternalAuthzService
+	BatchCheck      *authz.BatchCheckService
 	RebacManagement *management.GRPCServer
 }
 
@@ -340,9 +341,11 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 	verifier := NewOIDCVerifier(context.Background(), i.jwkSetUrl)
 
 	extAuthz := authz.NewExternalAuthzService(verifier, i.STS, resourceMapper, i.OpenFGA, metrics.NewCheckRecorder(reg), serviceLogger, tracer)
+	batchCheck := authz.NewBatchCheckService(i.OpenFGA, i.openFGATimeout, metrics.NewBatchCheckRecorder(reg), serviceLogger, tracer)
 
 	services := &Services{
 		ExternalAuthz: extAuthz,
+		BatchCheck:    batchCheck,
 	}
 
 	if !opts.Management {
