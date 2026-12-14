@@ -383,8 +383,11 @@ View the results by opening `coverage.html` in your browser.
   - Operation status: `GetOperation`
 - **Permission Ingestion Service**: `authorization.service.api.v1.PermissionIngestionService`
   - `IngestPermissionUpdate`
+- **Authorization Check Service**: `authorization.service.api.v1.AuthorizationCheckService`
+  - `BatchCheck` — raw gRPC-only OpenFGA `BatchCheck` endpoint for trusted internal backends (`1..50` checks per request, up to `100` deduplicated `contextual_tuples` per check, optional `google.protobuf.Struct` condition `context`, positional results with per-item error isolation). Phase 1 relies on private-network reachability to `:9091` (not exposed over REST; no database or OpenFGA model migration required).
 - **Envoy External Authorization**: `envoy.service.auth.v3.Authorization`
   - `Check`
+- **gRPC Server Reflection**: `grpc.reflection.v1alpha.ServerReflection` / `grpc.reflection.v1.ServerReflection` is enabled unconditionally on `:9091`.
 
 ### ReBAC Management REST API (`/api/v1/*`, Port `8070`)
 
