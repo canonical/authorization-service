@@ -1,0 +1,52 @@
+// Copyright 2026 Canonical Ltd.
+// SPDX-License-Identifier: AGPL-3.0-only
+
+syntax = "proto3";
+
+package authorization.service.api.v1;
+
+option go_package = "github.com/canonical/authorization-service/api/proto/v1";
+
+import "google/protobuf/struct.proto";
+
+// AuthorizationCheckService exposes raw OpenFGA BatchCheck evaluation over gRPC
+// for trusted internal backend services.
+service AuthorizationCheckService {
+  // BatchCheck evaluates between 1 and 50 OpenFGA permission checks in a single
+  // request and returns one positional result per input check.
+  rpc BatchCheck(BatchCheckRequest) returns (BatchCheckResponse);
+}
+
+// TupleKey represents an OpenFGA tuple (user, relation, object) used as a
+// contextual tuple on a BatchCheckItem.
+message TupleKey {
+  string user = 1;
+  string relation = 2;
+  string object = 3;
+}
+
+// BatchCheckItem represents a single OpenFGA permission check within a batch.
+message BatchCheckItem {
+  string user = 1;
+  string relation = 2;
+  string object = 3;
+  repeated TupleKey contextual_tuples = 4;
+  google.protobuf.Struct context = 5;
+}
+
+// BatchCheckRequest holds between 1 and 50 permission checks to evaluate.
+message BatchCheckRequest {
+  repeated BatchCheckItem checks = 1;
+}
+
+// BatchCheckSingleResult holds the decision for a single check item in the
+// same positional order as BatchCheckRequest.checks.
+message BatchCheckSingleResult {
+  bool allowed = 1;
+  string error = 2;
+}
+
+// BatchCheckResponse returns positional results matching BatchCheckRequest.checks.
+message BatchCheckResponse {
+  repeated BatchCheckSingleResult results = 1;
+}
