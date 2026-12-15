@@ -4,16 +4,13 @@
 package authz
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -29,6 +26,7 @@ import (
 	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 	"github.com/canonical/authorization-service/internal/logging"
+	"github.com/canonical/authorization-service/internal/model/permissions"
 	"github.com/canonical/authorization-service/internal/service/rules"
 )
 
@@ -37,7 +35,6 @@ const (
 	sessionCookieNamePrefix       = sessionCookieName + "="
 	sessionCookieNamePrefixLength = len(sessionCookieNamePrefix)
 	maxContextualGroups           = 100
-	maxGroupIDLength              = 250 // "group:" (6 bytes) + 250 <= OpenFGA 256-byte object limit
 )
 
 type ExternalAuthzServiceInterface interface {
@@ -58,12 +55,11 @@ var _ ExternalAuthzServiceInterface = (*ExternalAuthzService)(nil)
 type ExternalAuthzService struct {
 	envoyAuth.UnimplementedAuthorizationServer
 
-	verifier            oidcVerifier
-	sts                 stsv1.SecurityTokenServiceClient
-	resourceMapper      rules.ResourceMapperInterface
-	fga                 openfga.OpenFGAClientInterface
-	multitenancyEnabled bool
-	metrics             Metrics
+	verifier       oidcVerifier
+	sts            stsv1.SecurityTokenServiceClient
+	resourceMapper rules.ResourceMapperInterface
+	fga            openfga.OpenFGAClientInterface
+	metrics        Metrics
 
 	logger *slog.Logger
 	tracer trace.Tracer
@@ -76,7 +72,6 @@ func NewExternalAuthzService(
 	sts stsv1.SecurityTokenServiceClient,
 	resourceMapper rules.ResourceMapperInterface,
 	fga openfga.OpenFGAClientInterface,
-	multitenancyEnabled bool,
 	metrics Metrics,
 	logger *slog.Logger,
 	tracer trace.Tracer,
@@ -85,14 +80,13 @@ func NewExternalAuthzService(
 		metrics = NoopMetrics{}
 	}
 	return &ExternalAuthzService{
-		verifier:            verifier,
-		sts:                 sts,
-		resourceMapper:      resourceMapper,
-		fga:                 fga,
-		multitenancyEnabled: multitenancyEnabled,
-		metrics:             metrics,
-		logger:              logger,
-		tracer:              tracer,
+		verifier:       verifier,
+		sts:            sts,
+		resourceMapper: resourceMapper,
+		fga:            fga,
+		metrics:        metrics,
+		logger:         logger,
+		tracer:         tracer,
 	}
 }
 
@@ -214,10 +208,7 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 		return unauthorized("issue with STS JWT"), checkOutcome{result: "deny", reason: "jwt_invalid", authType: authType}, nil
 	}
 	userIdentity := claims.GetSub()
-	tenant := ""
-	if s.multitenancyEnabled {
-		tenant = claims.GetTenantId()
-	}
+	tenant := claims.GetTenantId()
 
 	contextualTuples, err := buildGroupContextualTuples(userIdentity, claims.GetGroups())
 	if err != nil {
@@ -250,13 +241,6 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 	if matchedRule == nil {
 		s.logger.ErrorContext(ctx, "No matching rule was returned found")
 		return nil, checkOutcome{result: "error", reason: "internal_error", authType: authType, subject: userIdentity, tenant: tenant}, fmt.Errorf("no matching rule found")
-	}
-
-	if s.multitenancyEnabled {
-		if matchedRule.Tenant == nil || *matchedRule.Tenant == "" {
-			s.logger.ErrorContext(ctx, "Rule does not have an associated tenant, but multitenancy is enabled", "rule_id", matchedRule.Id)
-			return nil, checkOutcome{result: "error", reason: "internal_error", authType: authType, subject: userIdentity, tenant: tenant}, fmt.Errorf("rule %s has no tenant but multitenancy is enabled", matchedRule.Id)
-		}
 	}
 
 	// Attach contextual group tuples to each check item when present.
@@ -325,7 +309,7 @@ func (s *ExternalAuthzService) extractJWTClaims(ctx context.Context, token strin
 		// go-oidc already verified aud, iat, and exp; tolerate RFC 7519 array aud
 		// or fractional NumericDate values that strict scalar protojson rejects,
 		// while still rejecting duplicate top-level keys and non-RFC7519 errors.
-		cleaned, shouldRetry, normErr := normalizeRFC7519Claims(rawClaims)
+		cleaned, shouldRetry, normErr := stsv1.NormalizeRFC7519Claims(rawClaims)
 		if normErr != nil || !shouldRetry {
 			return nil, errors.New("invalid token claims")
 		}
@@ -356,7 +340,7 @@ func buildGroupContextualTuples(userSub string, groups []string) ([]client.Clien
 		if g == "" {
 			continue
 		}
-		if !isValidGroupID(g) {
+		if !permissions.ValidateGroupID(g) {
 			return nil, fmt.Errorf("invalid group identifier")
 		}
 		if seen == nil {
@@ -380,101 +364,6 @@ func buildGroupContextualTuples(userSub string, groups []string) ([]client.Clien
 	}
 
 	return contextual, nil
-}
-
-func isValidGroupID(id string) bool {
-	if len(id) > maxGroupIDLength || id == "*" {
-		return false
-	}
-	for _, r := range id {
-		if r == '#' || r == ':' || unicode.IsSpace(r) || unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
-}
-
-// normalizeRFC7519Claims walks the top-level JSON object strictly (rejecting
-// duplicate keys and trailing tokens) and strips only array-typed "aud" or
-// fractional/exponent "iat"/"exp" NumericDate fields so protojson can decode
-// verified RFC 7519 JWT payloads without relaxing duplicate-key rejection.
-func normalizeRFC7519Claims(rawClaims json.RawMessage) ([]byte, bool, error) {
-	dec := json.NewDecoder(bytes.NewReader(rawClaims))
-	dec.UseNumber()
-
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, false, err
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil, false, errors.New("claims must be a JSON object")
-	}
-
-	seen := make(map[string]struct{})
-	var out bytes.Buffer
-	out.WriteByte('{')
-	first := true
-	stripped := false
-
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, false, err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, false, errors.New("invalid JSON key")
-		}
-		if _, dup := seen[key]; dup {
-			return nil, false, errors.New("duplicate claim key")
-		}
-		seen[key] = struct{}{}
-
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
-			return nil, false, err
-		}
-		trimmed := bytes.TrimSpace(val)
-		if (key == "aud" && len(trimmed) > 0 && trimmed[0] == '[') ||
-			((key == "iat" || key == "exp") && isFractionalJSONNumber(trimmed)) {
-			stripped = true
-			continue
-		}
-
-		if !first {
-			out.WriteByte(',')
-		}
-		first = false
-		keyBytes, err := json.Marshal(key)
-		if err != nil {
-			return nil, false, err
-		}
-		out.Write(keyBytes)
-		out.WriteByte(':')
-		out.Write(trimmed)
-	}
-
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, false, err
-	}
-	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
-		return nil, false, errors.New("expected closing brace")
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, false, errors.New("unexpected trailing data")
-	}
-
-	out.WriteByte('}')
-	return out.Bytes(), stripped, nil
-}
-
-func isFractionalJSONNumber(raw []byte) bool {
-	if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
-		return false
-	}
-	return bytes.ContainsAny(raw, ".eE")
 }
 
 // okResponse builds a successful CheckResponse that forwards the JWT as a bearer token.

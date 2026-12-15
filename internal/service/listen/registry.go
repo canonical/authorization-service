@@ -8,11 +8,17 @@ import (
 	"io/fs"
 	"sort"
 	"strings"
+
+	"github.com/canonical/authorization-service/internal/model/permissions"
 )
 
 // TopicPrefix is prepended to a service slug to form its permission-update topic.
 // Each federated service publishes to "permissions.<slug>".
 const TopicPrefix = "permissions."
+
+// ReservedManagementSlug is reserved for ReBAC management API work rows and
+// cannot be registered as a federated ingestion service.
+const ReservedManagementSlug = permissions.ReservedManagementSlug
 
 // ServiceRegistry resolves the mapping between federated service slugs and their
 // Kafka permission-update topics. It is the single source of truth for which
@@ -44,7 +50,9 @@ func NewServiceRegistry(slugs []string) (*ServiceRegistry, error) {
 		if err := validateSlug(slug); err != nil {
 			return nil, err
 		}
-
+		if slug == ReservedManagementSlug {
+			return nil, fmt.Errorf("federated service slug %q is reserved for the management API", slug)
+		}
 		topic := TopicPrefix + slug
 		if _, exists := r.topicToService[topic]; exists {
 			return nil, fmt.Errorf("duplicate federated service slug %q", slug)
