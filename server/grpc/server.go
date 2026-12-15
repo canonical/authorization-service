@@ -116,7 +116,9 @@ func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Re
 	grpc_health_v1.RegisterHealthServer(grpcServer, healthServer)
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 
-	reflection.Register(grpcServer)
+	if cfg.Development {
+		reflection.Register(grpcServer)
+	}
 
 	if server.externalAuthz != nil {
 		server.externalAuthz.Register(grpcServer)
