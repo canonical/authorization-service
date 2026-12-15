@@ -10,9 +10,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/canonical/authorization-service/internal/integration/postgres"
 	"github.com/canonical/authorization-service/internal/model/rules"
 	"github.com/canonical/authorization-service/internal/repository"
-	"github.com/canonical/authorization-service/internal/integration/postgres"
 	ruleservice "github.com/canonical/authorization-service/internal/service/rules"
 	"github.com/canonical/authorization-service/tests/integration/suite"
 )
@@ -26,7 +26,7 @@ func newTestPostgres(t *testing.T) (*postgres.Client, *pgxpool.Pool) {
 func cleanRulesTables(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
-	_, err := pool.Exec(ctx, "TRUNCATE TABLE authorization_rule_tuple, authorization_rule, federated_service CASCADE")
+	_, err := pool.Exec(ctx, "DELETE FROM authorization_rule_tuple; DELETE FROM authorization_rule; DELETE FROM federated_service")
 	require.NoError(t, err)
 }
 
@@ -60,10 +60,10 @@ func TestSeeding_Integration_EmptyDatabase(t *testing.T) {
 		},
 	}
 
-	inserted, skipped, err := seeder.SeedService(ctx, sf)
+	res, err := seeder.SeedAll(ctx, []rules.SeedFile{sf})
 	require.NoError(t, err)
-	assert.True(t, inserted)
-	assert.False(t, skipped)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 0, res.Skipped)
 
 	// Verify database rows
 	var serviceID string
@@ -131,20 +131,20 @@ func TestSeeding_Integration_SkipOnOlderOrEqualRevision(t *testing.T) {
 	}
 
 	// 1. First seed successfully
-	inserted, skipped, err := seeder.SeedService(ctx, sfOriginal)
+	res, err := seeder.SeedAll(ctx, []rules.SeedFile{sfOriginal})
 	require.NoError(t, err)
-	assert.True(t, inserted)
-	assert.False(t, skipped)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 0, res.Skipped)
 
 	// 2. Try seeding with equal revision (should skip)
 	sfEqual := sfOriginal
 	sfEqual.Description = "Modified Rules in Same Revision"
 	sfEqual.Rules[0].Priority = 1000 // attempt to modify priority
 
-	inserted, skipped, err = seeder.SeedService(ctx, sfEqual)
+	res, err = seeder.SeedAll(ctx, []rules.SeedFile{sfEqual})
 	require.NoError(t, err)
-	assert.False(t, inserted)
-	assert.True(t, skipped)
+	assert.Equal(t, 0, res.Succeeded)
+	assert.Equal(t, 1, res.Skipped)
 
 	// Verify equal revision skipped and rules/priority did NOT change
 	var priority int
@@ -160,10 +160,10 @@ func TestSeeding_Integration_SkipOnOlderOrEqualRevision(t *testing.T) {
 	sfOlder.Revision = "2026.07.29.1"
 	sfOlder.Rules[0].Priority = 999
 
-	inserted, skipped, err = seeder.SeedService(ctx, sfOlder)
+	res, err = seeder.SeedAll(ctx, []rules.SeedFile{sfOlder})
 	require.NoError(t, err)
-	assert.False(t, inserted)
-	assert.True(t, skipped)
+	assert.Equal(t, 0, res.Succeeded)
+	assert.Equal(t, 1, res.Skipped)
 
 	// Verify older revision skipped and rules/priority did NOT change
 	err = pool.QueryRow(ctx, `
@@ -205,10 +205,10 @@ func TestSeeding_Integration_UpgradeOnNewerRevision(t *testing.T) {
 	}
 
 	// 1. Seed v1
-	inserted, skipped, err := seeder.SeedService(ctx, sfV1)
+	res, err := seeder.SeedAll(ctx, []rules.SeedFile{sfV1})
 	require.NoError(t, err)
-	assert.True(t, inserted)
-	assert.False(t, skipped)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 0, res.Skipped)
 
 	// 2. Seed newer v2
 	sfV2 := rules.SeedFile{
@@ -233,10 +233,10 @@ func TestSeeding_Integration_UpgradeOnNewerRevision(t *testing.T) {
 		},
 	}
 
-	inserted, skipped, err = seeder.SeedService(ctx, sfV2)
+	res, err = seeder.SeedAll(ctx, []rules.SeedFile{sfV2})
 	require.NoError(t, err)
-	assert.True(t, inserted)
-	assert.False(t, skipped)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 0, res.Skipped)
 
 	// 3. Verify old rules and tuples are completely replaced
 	var count int
@@ -290,10 +290,10 @@ func TestSeeding_Integration_ValidationErrorRollback(t *testing.T) {
 	}
 
 	// 1. Seed valid file
-	inserted, skipped, err := seeder.SeedService(ctx, sfValid)
+	res, err := seeder.SeedAll(ctx, []rules.SeedFile{sfValid})
 	require.NoError(t, err)
-	assert.True(t, inserted)
-	assert.False(t, skipped)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 0, res.Skipped)
 
 	// 2. Seed a newer revision but with validation failure (e.g. empty service name)
 	sfInvalid := rules.SeedFile{
@@ -304,7 +304,7 @@ func TestSeeding_Integration_ValidationErrorRollback(t *testing.T) {
 		Rules:       sfValid.Rules,
 	}
 
-	_, _, err = seeder.SeedService(ctx, sfInvalid)
+	_, err = seeder.SeedAll(ctx, []rules.SeedFile{sfInvalid})
 	assert.Error(t, err)
 
 	// 3. Verify original database state remains unchanged
@@ -316,4 +316,322 @@ func TestSeeding_Integration_ValidationErrorRollback(t *testing.T) {
 	`, sfValid.Service).Scan(&revision)
 	require.NoError(t, err)
 	assert.Equal(t, "1.0", revision)
+}
+
+func TestSeeding_Integration_BackfillRoleTypeMappings_And_ClearOnOmit(t *testing.T) {
+	ctx := context.Background()
+	client, pool := newTestPostgres(t)
+	cleanRulesTables(t, pool)
+
+	repo := repository.NewPostgresRuleRepository(client, nil)
+	seeder := ruleservice.NewRuleSeeder(client, repo)
+
+	sfV1 := rules.SeedFile{
+		Version:     "1",
+		Service:     "svc-backfill",
+		Revision:    "1.0.0",
+		Description: "Service with backfill mappings",
+		Rules: []rules.SeedRule{
+			{
+				Method:   "GET",
+				Match:    "/api/v1/contracts/{id}",
+				Priority: 100,
+				Tuples: []rules.SeedTuple{
+					{
+						UserResourceType:   "user",
+						Permission:         "can_view",
+						ObjectResourceType: "svc-backfill/contract",
+						ObjectResourceId:   "{id}",
+					},
+				},
+			},
+		},
+		Backfill: []rules.SeedBackfill{
+			{
+				ObjectResourceType: "svc-backfill/contract",
+				RoleTypes: map[string][]string{
+					"admin":  {"can_delete"},
+					"editor": {"can_edit"},
+					"viewer": {"can_view"},
+				},
+			},
+		},
+	}
+
+	res, err := seeder.SeedAll(ctx, []rules.SeedFile{sfV1})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 0, res.Skipped)
+
+	rows, err := pool.Query(ctx, `
+		SELECT rt.slug, rtm.object_resource_type, rtm.relation, rtm.revision
+		FROM role_type_mappings rtm
+		JOIN role_types rt ON rt.id = rtm.role_type_id
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE fs.slug = $1
+		ORDER BY rt.slug, rtm.relation
+	`, "svc-backfill")
+	require.NoError(t, err)
+	defer rows.Close()
+
+	got := make(map[string]string)
+	for rows.Next() {
+		var slug, objType, rel, rev string
+		require.NoError(t, rows.Scan(&slug, &objType, &rel, &rev))
+		assert.Equal(t, "svc-backfill/contract", objType)
+		assert.Equal(t, "1.0.0", rev)
+		got[slug] = rel
+	}
+	require.NoError(t, rows.Err())
+	assert.Equal(t, map[string]string{
+		"admin":  "can_delete",
+		"editor": "can_edit",
+		"viewer": "can_view",
+	}, got)
+
+	// Upgrade revision without backfill block clears prior role_type_mappings.
+	sfV2 := sfV1
+	sfV2.Revision = "2.0.0"
+	sfV2.Backfill = nil
+
+	res, err = seeder.SeedAll(ctx, []rules.SeedFile{sfV2})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 0, res.Skipped)
+
+	var remaining int
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM role_type_mappings rtm
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE fs.slug = $1
+	`, "svc-backfill").Scan(&remaining)
+	require.NoError(t, err)
+	assert.Equal(t, 0, remaining)
+
+	// Re-seed v3.0.0 with backfill, then simulate a dynamic route-only update
+	// advancing authorization_rule to 5.0.0 while role_type_mappings remains at 3.0.0.
+	sfV3 := sfV1
+	sfV3.Revision = "3.0.0"
+	res, err = seeder.SeedAll(ctx, []rules.SeedFile{sfV3})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 0, res.Skipped)
+
+	_, err = pool.Exec(ctx, `
+		UPDATE authorization_rule
+		SET revision = '5.0.0'
+		WHERE service_id = (SELECT id FROM federated_service WHERE slug = $1)
+	`, "svc-backfill")
+	require.NoError(t, err)
+
+	// Seeding v4.0.0 updates role_type_mappings to 4.0.0 without clobbering 5.0.0 rules.
+	sfV4 := sfV1
+	sfV4.Revision = "4.0.0"
+	sfV4.Backfill = []rules.SeedBackfill{
+		{
+			ObjectResourceType: "svc-backfill/contract",
+			RoleTypes: map[string][]string{
+				"admin": {"can_delete"},
+			},
+		},
+	}
+	res, err = seeder.SeedAll(ctx, []rules.SeedFile{sfV4})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 0, res.Skipped)
+
+	var ruleRev, backfillRev string
+	err = pool.QueryRow(ctx, `
+		SELECT ar.revision FROM authorization_rule ar
+		JOIN federated_service fs ON fs.id = ar.service_id
+		WHERE fs.slug = $1 LIMIT 1
+	`, "svc-backfill").Scan(&ruleRev)
+	require.NoError(t, err)
+	assert.Equal(t, "5.0.0", ruleRev)
+
+	err = pool.QueryRow(ctx, `
+		SELECT rtm.revision FROM role_type_mappings rtm
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE fs.slug = $1 LIMIT 1
+	`, "svc-backfill").Scan(&backfillRev)
+	require.NoError(t, err)
+	assert.Equal(t, "4.0.0", backfillRev)
+}
+
+func TestSeeding_Integration_DuplicateBackfillOwnerRejected(t *testing.T) {
+	ctx := context.Background()
+	client, pool := newTestPostgres(t)
+	cleanRulesTables(t, pool)
+
+	repo := repository.NewPostgresRuleRepository(client, nil)
+	seeder := ruleservice.NewRuleSeeder(client, repo)
+
+	mkSvc := func(slug, rev, match string, bf []rules.SeedBackfill) rules.SeedFile {
+		return rules.SeedFile{
+			Version:     "1",
+			Service:     slug,
+			Revision:    rev,
+			Description: "Service " + slug,
+			Rules: []rules.SeedRule{
+				{
+					Method:   "GET",
+					Match:    match,
+					Priority: 100,
+					Tuples: []rules.SeedTuple{
+						{
+							UserResourceType:   "user",
+							Permission:         "can_view",
+							ObjectResourceType: "generic-asset",
+							ObjectResourceId:   "global",
+						},
+					},
+				},
+			},
+			Backfill: bf,
+		}
+	}
+
+	// Step 1: svc-a at 1.0.0 (no backfill) and svc-b at 2.0.0 (owns generic-asset).
+	res, err := seeder.SeedAll(ctx, []rules.SeedFile{
+		mkSvc("svc-a", "1.0.0", "/api/v1/a", nil),
+		mkSvc("svc-b", "2.0.0", "/api/v1/b", []rules.SeedBackfill{
+			{
+				ObjectResourceType: "generic-asset",
+				RoleTypes:          map[string][]string{"admin": {"can_delete"}},
+			},
+		}),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.Succeeded)
+
+	// Step 2: svc-b stays at an older/skipped revision (so DB keeps its
+	// generic-asset mapping) while svc-a advances to 2.0.0 claiming generic-asset
+	// with a disjoint triple. Pass 3 VerifyBackfillOwnership MUST fail and roll
+	// back svc-a's updated rules as well.
+	_, err = seeder.SeedAll(ctx, []rules.SeedFile{
+		mkSvc("svc-a", "2.0.0", "/api/v2/a", []rules.SeedBackfill{
+			{
+				ObjectResourceType: "generic-asset",
+				RoleTypes:          map[string][]string{"viewer": {"can_view"}},
+			},
+		}),
+		mkSvc("svc-b", "1.0.0", "/api/v1/b", nil),
+	})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "claimed by multiple services")
+
+	// Verify svc-a rules stayed at 1.0.0 (/api/v1/a) and svc-b kept generic-asset.
+	var svcARev, svcARegex string
+	err = pool.QueryRow(ctx, `
+		SELECT ar.revision, ar.path_regex
+		FROM authorization_rule ar
+		JOIN federated_service fs ON fs.id = ar.service_id
+		WHERE fs.slug = 'svc-a'
+	`).Scan(&svcARev, &svcARegex)
+	require.NoError(t, err)
+	assert.Equal(t, "1.0.0", svcARev)
+	assert.Equal(t, "^/api/v1/a$", svcARegex)
+
+	var ownerMappings int
+	err = pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM role_type_mappings rtm
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE fs.slug = 'svc-b' AND rtm.object_resource_type = 'generic-asset'
+	`).Scan(&ownerMappings)
+	require.NoError(t, err)
+	assert.Equal(t, 1, ownerMappings)
+}
+
+func TestSeeding_Integration_SeedAll_HandoverAndPrune(t *testing.T) {
+	ctx := context.Background()
+	client, pool := newTestPostgres(t)
+	cleanRulesTables(t, pool)
+
+	repo := repository.NewPostgresRuleRepository(client, nil)
+	seeder := ruleservice.NewRuleSeeder(client, repo)
+
+	mkService := func(slug, rev string, bf []rules.SeedBackfill) rules.SeedFile {
+		return rules.SeedFile{
+			Version:     "1",
+			Service:     slug,
+			Revision:    rev,
+			Description: "Service " + slug,
+			Rules: []rules.SeedRule{
+				{
+					Method:   "GET",
+					Match:    "/api/v0/" + slug + "/{id}",
+					Priority: 100,
+					Tuples: []rules.SeedTuple{
+						{
+							UserResourceType:   "user",
+							Permission:         "can_view",
+							ObjectResourceType: "generic-asset",
+							ObjectResourceId:   "{id}",
+						},
+					},
+				},
+			},
+			Backfill: bf,
+		}
+	}
+
+	// Step 1: svc-b initially owns generic-asset.
+	res, err := seeder.SeedAll(ctx, []rules.SeedFile{
+		mkService("svc-a", "1.0.0", nil),
+		mkService("svc-b", "1.0.0", []rules.SeedBackfill{
+			{
+				ObjectResourceType: "generic-asset",
+				RoleTypes:          map[string][]string{"admin": {"can_delete"}, "viewer": {"can_view"}},
+			},
+		}),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.Succeeded)
+
+	// Step 2: Hand over generic-asset from svc-b -> svc-a (alphabetically earlier!)
+	// in a single atomic SeedAll transaction.
+	res, err = seeder.SeedAll(ctx, []rules.SeedFile{
+		mkService("svc-a", "2.0.0", []rules.SeedBackfill{
+			{
+				ObjectResourceType: "generic-asset",
+				RoleTypes:          map[string][]string{"admin": {"can_delete"}, "viewer": {"can_view"}},
+			},
+		}),
+		mkService("svc-b", "2.0.0", nil),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.Succeeded)
+
+	var ownerSlug string
+	err = pool.QueryRow(ctx, `
+		SELECT DISTINCT fs.slug
+		FROM role_type_mappings rtm
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE rtm.object_resource_type = 'generic-asset'
+	`).Scan(&ownerSlug)
+	require.NoError(t, err)
+	assert.Equal(t, "svc-a", ownerSlug)
+
+	// Step 3: Remove svc-a from the embedded catalog and let svc-c claim generic-asset.
+	res, err = seeder.SeedAll(ctx, []rules.SeedFile{
+		mkService("svc-b", "2.0.0", nil),
+		mkService("svc-c", "1.0.0", []rules.SeedBackfill{
+			{
+				ObjectResourceType: "generic-asset",
+				RoleTypes:          map[string][]string{"admin": {"can_delete"}},
+			},
+		}),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Succeeded)
+	assert.Equal(t, 1, res.Skipped)
+
+	err = pool.QueryRow(ctx, `
+		SELECT DISTINCT fs.slug
+		FROM role_type_mappings rtm
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		WHERE rtm.object_resource_type = 'generic-asset'
+	`).Scan(&ownerSlug)
+	require.NoError(t, err)
+	assert.Equal(t, "svc-c", ownerSlug)
 }
