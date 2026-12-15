@@ -94,7 +94,7 @@ func TestWorker_UnconditionedWrites_Integration(t *testing.T) {
 	}{
 		{"role-user-" + suffix, directUserID, "assignee", roleID},
 		{"role-group-" + suffix, groupID + "#member", "assignee", roleID},
-		{"asset-role-" + suffix, roleID + "#assignee", "editor", assetID},
+		{"asset-role-" + suffix, roleID + "#assignee", "can_edit", assetID},
 	}
 	for _, op := range ops {
 		insertReceivedRow(t, repo, serviceName, op.idem, writeOperation(op.subj, op.rel, op.obj))
@@ -129,7 +129,7 @@ func TestWorker_UnconditionedWrites_Integration(t *testing.T) {
 	// 1. Direct role assignee resolves.
 	directResp, err := fgaClient.Check(ctx).Body(client.ClientCheckRequest{
 		User:     directUserID,
-		Relation: "editor",
+		Relation: "can_edit",
 		Object:   assetID,
 	}).Execute()
 	if err != nil {
@@ -142,7 +142,7 @@ func TestWorker_UnconditionedWrites_Integration(t *testing.T) {
 	// 2. Group-only user resolves solely via contextual (groupUserID, member, groupID).
 	withoutCtxResp, err := fgaClient.Check(ctx).Body(client.ClientCheckRequest{
 		User:     groupUserID,
-		Relation: "editor",
+		Relation: "can_edit",
 		Object:   assetID,
 	}).Execute()
 	if err != nil {
@@ -154,7 +154,7 @@ func TestWorker_UnconditionedWrites_Integration(t *testing.T) {
 
 	withCtxResp, err := fgaClient.Check(ctx).Body(client.ClientCheckRequest{
 		User:     groupUserID,
-		Relation: "editor",
+		Relation: "can_edit",
 		Object:   assetID,
 		ContextualTuples: []client.ClientContextualTupleKey{
 			{User: groupUserID, Relation: "member", Object: groupID},
@@ -170,7 +170,7 @@ func TestWorker_UnconditionedWrites_Integration(t *testing.T) {
 	// 3. Unassigned user is denied.
 	deniedResp, err := fgaClient.Check(ctx).Body(client.ClientCheckRequest{
 		User:     deniedUserID,
-		Relation: "editor",
+		Relation: "can_edit",
 		Object:   assetID,
 	}).Execute()
 	if err != nil {

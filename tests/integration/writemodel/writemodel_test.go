@@ -181,4 +181,31 @@ func TestWriteModel_Integration(t *testing.T) {
 	if conditions := model.GetConditions(); len(conditions) != 0 {
 		t.Errorf("expected no conditions in the compiled model, got %v", conditions)
 	}
+
+	// Verify generic-asset uses standardized can_delete/can_edit/can_view and no
+	// model type defines a synthetic can_grant relation.
+	var sawGenericAsset bool
+	for _, td := range model.GetTypeDefinitions() {
+		typeName := td.GetType()
+		relations := td.GetRelations()
+		if _, exists := relations["can_grant"]; exists {
+			t.Errorf("type %q must not define synthetic can_grant relation", typeName)
+		}
+		if typeName == "generic-asset" {
+			sawGenericAsset = true
+			for _, relName := range []string{"can_delete", "can_edit", "can_view"} {
+				if _, ok := relations[relName]; !ok {
+					t.Errorf("generic-asset missing standardized relation %q", relName)
+				}
+			}
+			for _, oldRel := range []string{"viewer", "editor"} {
+				if _, ok := relations[oldRel]; ok {
+					t.Errorf("generic-asset must not define legacy relation %q", oldRel)
+				}
+			}
+		}
+	}
+	if !sawGenericAsset {
+		t.Errorf("expected generic-asset type in compiled model")
+	}
 }

@@ -40,7 +40,7 @@ sequenceDiagram
 ### 1. OpenFGA Container
 - A temporary, real OpenFGA docker container is spawned.
 - The compiled modular authorization model is uploaded to a temporary test store.
-- Relationship tuples `(user:alice, assignee, role:r1)`, `(group:g-eng#member, assignee, role:r-eng)`, and `(role:r-eng#assignee, editor, generic-asset:doc-1)` are persisted in OpenFGA without conditions.
+- Relationship tuples `(user:alice, assignee, role:r1)`, `(group:g-eng#member, assignee, role:r-eng)`, and `(role:r-eng#assignee, can_edit, generic-asset:doc-1)` are persisted in OpenFGA without conditions.
 
 ### 2. Local gRPC Server
 - Authorization-service's `ExternalAuthzService` is instantiated on the host machine.
