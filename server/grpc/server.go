@@ -27,7 +27,7 @@ import (
 type Server struct {
 	grpcServer          *grpc.Server
 	listener            net.Listener
-externalAuthz       *authz.ExternalAuthzService
+	externalAuthz       *authz.ExternalAuthzService
 	batchCheck          *authz.BatchCheckService
 	permissionIngestion *listen.GRPCIngestionServer
 	rebacManagement     *management.GRPCServer
@@ -116,9 +116,7 @@ func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Re
 	grpc_health_v1.RegisterHealthServer(grpcServer, healthServer)
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 
-	if cfg.Development {
-		reflection.Register(grpcServer)
-	}
+	reflection.Register(grpcServer)
 
 	if server.externalAuthz != nil {
 		server.externalAuthz.Register(grpcServer)
