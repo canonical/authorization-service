@@ -6,12 +6,13 @@ package rules
 import "gopkg.in/yaml.v3"
 
 type SeedFile struct {
-	Version     string     `yaml:"version"`
-	Service     string     `yaml:"service"`
-	Revision    string     `yaml:"revision"`
-	Description string     `yaml:"description"`
-	Rules       []SeedRule `yaml:"rules"`
-	FilePath    string     `yaml:"-"`
+	Version     string         `yaml:"version"`
+	Service     string         `yaml:"service"`
+	Revision    string         `yaml:"revision"`
+	Description string         `yaml:"description"`
+	Rules       []SeedRule     `yaml:"rules"`
+	Backfill    []SeedBackfill `yaml:"backfill"`
+	FilePath    string         `yaml:"-"`
 }
 
 type SeedRule struct {
@@ -26,6 +27,17 @@ type SeedTuple struct {
 	Permission         string `yaml:"permission"`
 	ObjectResourceType string `yaml:"objectResourceType"`
 	ObjectResourceId   string `yaml:"objectResourceId"`
+}
+
+type SeedBackfill struct {
+	ObjectResourceType string              `yaml:"objectResourceType"`
+	RoleTypes          map[string][]string `yaml:"roleTypes"`
+}
+
+type CompiledBackfillMapping struct {
+	ObjectResourceType string
+	RoleTypeSlug       string
+	Relation           string
 }
 
 type CompiledRuleWithTuples struct {
@@ -78,6 +90,34 @@ func (t *SeedTuple) UnmarshalYAML(value *yaml.Node) error {
 		t.ObjectResourceId = raw.ObjectResourceId
 	} else {
 		t.ObjectResourceId = raw.ObjectResourceId_
+	}
+
+	return nil
+}
+
+// UnmarshalYAML implements custom unmarshaling to support both camelCase and snake_case keys in YAML files.
+func (b *SeedBackfill) UnmarshalYAML(value *yaml.Node) error {
+	type rawBackfill struct {
+		ObjectResourceType  string              `yaml:"objectResourceType"`
+		ObjectResourceType_ string              `yaml:"object_resource_type"`
+		RoleTypes           map[string][]string `yaml:"roleTypes"`
+		RoleTypes_          map[string][]string `yaml:"role_types"`
+	}
+	var raw rawBackfill
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+
+	if raw.ObjectResourceType != "" {
+		b.ObjectResourceType = raw.ObjectResourceType
+	} else {
+		b.ObjectResourceType = raw.ObjectResourceType_
+	}
+
+	if raw.RoleTypes != nil {
+		b.RoleTypes = raw.RoleTypes
+	} else {
+		b.RoleTypes = raw.RoleTypes_
 	}
 
 	return nil

@@ -4,12 +4,22 @@
 package permissions
 
 import (
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/google/uuid"
 )
+
+// BuiltinRoleTypes lists the sorted built-in role_type slugs seeded by migration
+// 00005 and materialized as tenant system roles. Callers must not mutate it.
+var BuiltinRoleTypes = []string{"admin", "editor", "viewer"}
+
+// IsBuiltinRoleType reports whether slug is one of BuiltinRoleTypes.
+func IsBuiltinRoleType(slug string) bool {
+	return slices.Contains(BuiltinRoleTypes, slug)
+}
 
 // Role is a tenant-scoped named grouping managed by the ReBAC management API.
 // DeletedAt soft-deletes the role so reads exclude it immediately while
@@ -20,6 +30,8 @@ type Role struct {
 	Tenant      string
 	Name        string
 	Description string
+	IsSystem    bool
+	RoleTypes   []string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 	DeletedAt   *time.Time
@@ -91,6 +103,40 @@ type PermissionItem struct {
 // whitespace, and control characters).
 func ValidateUserID(id string) bool {
 	return ValidateGroupID(id) && !strings.ContainsRune(id, '@')
+}
+
+// RoleType describes a built-in or service-defined role template and its
+// seeded resource permission rules.
+type RoleType struct {
+	ID          string
+	Slug        string
+	Service     string
+	Description string
+	IsBuiltin   bool
+	Rules       []RoleTypeRule
+}
+
+// RoleTypeRule maps one object resource type to the relations granted by a
+// role type.
+type RoleTypeRule struct {
+	ObjectResourceType string
+	Relations          []string
+}
+
+// ResourceRecord represents a tracked resource in authorization_resources.
+type ResourceRecord struct {
+	SeqID      int64
+	Tenant     string
+	Service    string
+	ObjectType string
+	ObjectID   string
+}
+
+// BackfillTupleGrant is a role-to-relation grant resolved from role_types and
+// role_type_mappings for resource creation backfill.
+type BackfillTupleGrant struct {
+	RoleID   string
+	Relation string
 }
 
 // ValidateGroupID reports whether id is a syntactically valid OpenFGA group
