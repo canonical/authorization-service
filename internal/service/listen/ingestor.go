@@ -58,6 +58,8 @@ type Metrics interface {
 	// ObserveIngestDuration records the time taken to handle a single message,
 	// from decode through persistence.
 	ObserveIngestDuration(service string, duration time.Duration)
+	// IncResourceEvent records an ingested resource lifecycle event ("created" or "deleted").
+	IncResourceEvent(service, op string)
 }
 
 // NoopMetrics is a Metrics implementation that records nothing.
@@ -67,6 +69,7 @@ func (NoopMetrics) IncIngested(string)                          {}
 func (NoopMetrics) IncDuplicate(string)                         {}
 func (NoopMetrics) IncPermanentFailure(string, string, string)  {}
 func (NoopMetrics) ObserveIngestDuration(string, time.Duration) {}
+func (NoopMetrics) IncResourceEvent(string, string)             {}
 
 // IngestionService implements Ingestor: it resolves the source service from the
 // topic, decodes and validates the protobuf envelope, and appends a 'received'
@@ -185,6 +188,7 @@ func (s *IngestionService) persist(
 		chunk.Operations = ops[start:end]
 		key := env.GetIdempotencyKey()
 		if start > 0 {
+			chunk.ResourceEvents = nil
 			key = fmt.Sprintf("%s#%d", key, start/maxOperationsPerWorkRow+1)
 		}
 		chunk.IdempotencyKey = key
@@ -273,6 +277,14 @@ func (s *IngestionService) recordPersistResult(ctx context.Context, slug string,
 			"service", slug, "message_id", env.GetMessageId(), "idempotency_key", env.GetIdempotencyKey(),
 			"correlation_id", env.GetCorrelationId())
 		s.metrics.IncIngested(slug)
+		for _, ev := range env.GetResourceEvents() {
+			switch ev.GetOp() {
+			case messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED:
+				s.metrics.IncResourceEvent(slug, "created")
+			case messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED:
+				s.metrics.IncResourceEvent(slug, "deleted")
+			}
+		}
 	case duplicate:
 		s.logger.DebugContext(ctx, "Duplicate permission update ignored",
 			"service", slug, "message_id", env.GetMessageId(), "idempotency_key", env.GetIdempotencyKey(),
