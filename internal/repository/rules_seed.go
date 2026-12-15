@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -105,38 +104,16 @@ func (r *PostgresRuleRepository) ReplaceServiceRules(ctx context.Context, tx pgx
 	return nil
 }
 
-// ReplaceBackfillMappings atomically replaces all role_type_mappings rows for a service.
-func (r *PostgresRuleRepository) ReplaceBackfillMappings(ctx context.Context, tx pgx.Tx, serviceID, revision string, mappings []rules.CompiledBackfillMapping) error {
-	if len(mappings) > 0 {
-		objectTypes := make([]string, 0, len(mappings))
-		for _, m := range mappings {
-			if !slices.Contains(objectTypes, m.ObjectResourceType) {
-				objectTypes = append(objectTypes, m.ObjectResourceType)
-			}
-		}
-		slices.Sort(objectTypes)
-
-		var conflictType, conflictOwner string
-		err := tx.QueryRow(ctx, `
-			SELECT rtm.object_resource_type, fs.slug
-			FROM role_type_mappings rtm
-			JOIN federated_service fs ON fs.id = rtm.service_id
-			WHERE rtm.object_resource_type = ANY($1) AND rtm.service_id <> $2
-			ORDER BY rtm.object_resource_type ASC
-			LIMIT 1
-		`, objectTypes, serviceID).Scan(&conflictType, &conflictOwner)
-		if err == nil {
-			return fmt.Errorf("backfill objectResourceType %q is already owned by service %q", conflictType, conflictOwner)
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("failed to check backfill ownership: %w", err)
-		}
-	}
-
+// DeleteBackfillMappings removes all role_type_mappings rows owned by serviceID.
+func (r *PostgresRuleRepository) DeleteBackfillMappings(ctx context.Context, tx pgx.Tx, serviceID string) error {
 	if _, err := tx.Exec(ctx, "DELETE FROM role_type_mappings WHERE service_id = $1", serviceID); err != nil {
 		return fmt.Errorf("failed to delete existing role_type_mappings: %w", err)
 	}
+	return nil
+}
 
+// InsertBackfillMappings inserts compiled role_type_mappings rows for serviceID.
+func (r *PostgresRuleRepository) InsertBackfillMappings(ctx context.Context, tx pgx.Tx, serviceID, revision string, mappings []rules.CompiledBackfillMapping) error {
 	for _, m := range mappings {
 		id, err := uuid.NewV7()
 		if err != nil {
@@ -155,6 +132,43 @@ func (r *PostgresRuleRepository) ReplaceBackfillMappings(ctx context.Context, tx
 			return fmt.Errorf("role_type slug %q not found", m.RoleTypeSlug)
 		}
 	}
-
 	return nil
+}
+
+// PruneBackfillMappingsExcept deletes role_type_mappings for any service whose
+// ID is not in keepServiceIDs (used when reconciling the full embedded catalog).
+func (r *PostgresRuleRepository) PruneBackfillMappingsExcept(ctx context.Context, tx pgx.Tx, keepServiceIDs []string) error {
+	if len(keepServiceIDs) == 0 {
+		if _, err := tx.Exec(ctx, "DELETE FROM role_type_mappings"); err != nil {
+			return fmt.Errorf("failed to prune role_type_mappings: %w", err)
+		}
+		return nil
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM role_type_mappings WHERE NOT (service_id = ANY($1))", keepServiceIDs); err != nil {
+		return fmt.Errorf("failed to prune role_type_mappings for removed services: %w", err)
+	}
+	return nil
+}
+
+// VerifyBackfillOwnership enforces that every object_resource_type in
+// role_type_mappings is owned by at most one service.
+func (r *PostgresRuleRepository) VerifyBackfillOwnership(ctx context.Context, tx pgx.Tx) error {
+	var conflictType string
+	var owners []string
+	err := tx.QueryRow(ctx, `
+		SELECT rtm.object_resource_type, array_agg(DISTINCT fs.slug ORDER BY fs.slug)
+		FROM role_type_mappings rtm
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		GROUP BY rtm.object_resource_type
+		HAVING count(DISTINCT rtm.service_id) > 1
+		ORDER BY rtm.object_resource_type ASC
+		LIMIT 1
+	`).Scan(&conflictType, &owners)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to verify backfill ownership: %w", err)
+	}
+	return fmt.Errorf("backfill objectResourceType %q is claimed by multiple services: %v", conflictType, owners)
 }

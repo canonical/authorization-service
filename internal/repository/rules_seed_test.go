@@ -56,110 +56,71 @@ func TestPostgresRuleRepository_GetCurrentBackfillRevision(t *testing.T) {
 	})
 }
 
-func TestPostgresRuleRepository_ReplaceBackfillMappings_Success(t *testing.T) {
-	mockDB, pool := setupMocks(t)
-	repo := NewPostgresRuleRepository(mockDB, nil)
-
-	pool.ExpectBegin()
-	pool.ExpectQuery("SELECT rtm.object_resource_type, fs.slug").
-		WithArgs([]string{"svc-x/contract"}, "svc-1").
-		WillReturnError(pgx.ErrNoRows)
-	pool.ExpectExec("DELETE FROM role_type_mappings WHERE service_id = \\$1").
-		WithArgs("svc-1").
-		WillReturnResult(pgxmock.NewResult("DELETE", 2))
-	pool.ExpectExec("INSERT INTO role_type_mappings").
-		WithArgs(pgxmock.AnyArg(), "svc-1", "rev-2", "svc-x/contract", "can_delete", "admin").
-		WillReturnResult(pgxmock.NewResult("INSERT", 1))
-	pool.ExpectExec("INSERT INTO role_type_mappings").
-		WithArgs(pgxmock.AnyArg(), "svc-1", "rev-2", "svc-x/contract", "can_edit", "editor").
-		WillReturnResult(pgxmock.NewResult("INSERT", 1))
-
-	tx, err := pool.Begin(context.Background())
-	require.NoError(t, err)
-
-	mappings := []rules.CompiledBackfillMapping{
-		{ObjectResourceType: "svc-x/contract", RoleTypeSlug: "admin", Relation: "can_delete"},
-		{ObjectResourceType: "svc-x/contract", RoleTypeSlug: "editor", Relation: "can_edit"},
-	}
-
-	require.NoError(t, repo.ReplaceBackfillMappings(context.Background(), tx, "svc-1", "rev-2", mappings))
-	require.NoError(t, pool.ExpectationsWereMet())
-}
-
-func TestPostgresRuleRepository_ReplaceBackfillMappings_EmptyClearsExisting(t *testing.T) {
-	mockDB, pool := setupMocks(t)
-	repo := NewPostgresRuleRepository(mockDB, nil)
-
-	pool.ExpectBegin()
-	pool.ExpectExec("DELETE FROM role_type_mappings WHERE service_id = \\$1").
-		WithArgs("svc-1").
-		WillReturnResult(pgxmock.NewResult("DELETE", 1))
-
-	tx, err := pool.Begin(context.Background())
-	require.NoError(t, err)
-
-	require.NoError(t, repo.ReplaceBackfillMappings(context.Background(), tx, "svc-1", "rev-2", nil))
-	require.NoError(t, pool.ExpectationsWereMet())
-}
-
-func TestPostgresRuleRepository_ReplaceBackfillMappings_UnknownSlugErrors(t *testing.T) {
-	mockDB, pool := setupMocks(t)
-	repo := NewPostgresRuleRepository(mockDB, nil)
-
-	pool.ExpectBegin()
-	pool.ExpectQuery("SELECT rtm.object_resource_type, fs.slug").
-		WithArgs([]string{"svc-x/contract"}, "svc-1").
-		WillReturnError(pgx.ErrNoRows)
-	pool.ExpectExec("DELETE FROM role_type_mappings WHERE service_id = \\$1").
-		WithArgs("svc-1").
-		WillReturnResult(pgxmock.NewResult("DELETE", 0))
-	pool.ExpectExec("INSERT INTO role_type_mappings").
-		WithArgs(pgxmock.AnyArg(), "svc-1", "rev-2", "svc-x/contract", "can_view", "unknown").
-		WillReturnResult(pgxmock.NewResult("INSERT", 0))
-
-	tx, err := pool.Begin(context.Background())
-	require.NoError(t, err)
-
-	err = repo.ReplaceBackfillMappings(context.Background(), tx, "svc-1", "rev-2", []rules.CompiledBackfillMapping{
-		{ObjectResourceType: "svc-x/contract", RoleTypeSlug: "unknown", Relation: "can_view"},
-	})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "role_type slug \"unknown\" not found")
-	require.NoError(t, pool.ExpectationsWereMet())
-}
-
-func TestPostgresRuleRepository_ReplaceBackfillMappings_OwnerConflictErrors(t *testing.T) {
-	t.Run("disjoint triple owned by another service", func(t *testing.T) {
+func TestPostgresRuleRepository_DeleteAndInsertBackfillMappings(t *testing.T) {
+	t.Run("delete clears existing mappings", func(t *testing.T) {
 		mockDB, pool := setupMocks(t)
 		repo := NewPostgresRuleRepository(mockDB, nil)
 
 		pool.ExpectBegin()
-		pool.ExpectQuery("SELECT rtm.object_resource_type, fs.slug").
-			WithArgs([]string{"generic-asset"}, "svc-2").
-			WillReturnRows(pgxmock.NewRows([]string{"object_resource_type", "slug"}).AddRow("generic-asset", "asset-service"))
+		pool.ExpectExec("DELETE FROM role_type_mappings WHERE service_id = \\$1").
+			WithArgs("svc-1").
+			WillReturnResult(pgxmock.NewResult("DELETE", 2))
 
 		tx, err := pool.Begin(context.Background())
 		require.NoError(t, err)
 
-		err = repo.ReplaceBackfillMappings(context.Background(), tx, "svc-2", "rev-1", []rules.CompiledBackfillMapping{
-			{ObjectResourceType: "generic-asset", RoleTypeSlug: "viewer", Relation: "can_view"},
-		})
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "already owned by service \"asset-service\"")
+		require.NoError(t, repo.DeleteBackfillMappings(context.Background(), tx, "svc-1"))
 		require.NoError(t, pool.ExpectationsWereMet())
 	})
 
-	t.Run("unique constraint violation on insert", func(t *testing.T) {
+	t.Run("insert writes all mappings", func(t *testing.T) {
 		mockDB, pool := setupMocks(t)
 		repo := NewPostgresRuleRepository(mockDB, nil)
 
 		pool.ExpectBegin()
-		pool.ExpectQuery("SELECT rtm.object_resource_type, fs.slug").
-			WithArgs([]string{"generic-asset"}, "svc-2").
-			WillReturnError(pgx.ErrNoRows)
-		pool.ExpectExec("DELETE FROM role_type_mappings WHERE service_id = \\$1").
-			WithArgs("svc-2").
-			WillReturnResult(pgxmock.NewResult("DELETE", 0))
+		pool.ExpectExec("INSERT INTO role_type_mappings").
+			WithArgs(pgxmock.AnyArg(), "svc-1", "rev-2", "svc-x/contract", "can_delete", "admin").
+			WillReturnResult(pgxmock.NewResult("INSERT", 1))
+		pool.ExpectExec("INSERT INTO role_type_mappings").
+			WithArgs(pgxmock.AnyArg(), "svc-1", "rev-2", "svc-x/contract", "can_edit", "editor").
+			WillReturnResult(pgxmock.NewResult("INSERT", 1))
+
+		tx, err := pool.Begin(context.Background())
+		require.NoError(t, err)
+
+		mappings := []rules.CompiledBackfillMapping{
+			{ObjectResourceType: "svc-x/contract", RoleTypeSlug: "admin", Relation: "can_delete"},
+			{ObjectResourceType: "svc-x/contract", RoleTypeSlug: "editor", Relation: "can_edit"},
+		}
+		require.NoError(t, repo.InsertBackfillMappings(context.Background(), tx, "svc-1", "rev-2", mappings))
+		require.NoError(t, pool.ExpectationsWereMet())
+	})
+
+	t.Run("insert rejects unknown role_type slug", func(t *testing.T) {
+		mockDB, pool := setupMocks(t)
+		repo := NewPostgresRuleRepository(mockDB, nil)
+
+		pool.ExpectBegin()
+		pool.ExpectExec("INSERT INTO role_type_mappings").
+			WithArgs(pgxmock.AnyArg(), "svc-1", "rev-2", "svc-x/contract", "can_view", "unknown").
+			WillReturnResult(pgxmock.NewResult("INSERT", 0))
+
+		tx, err := pool.Begin(context.Background())
+		require.NoError(t, err)
+
+		err = repo.InsertBackfillMappings(context.Background(), tx, "svc-1", "rev-2", []rules.CompiledBackfillMapping{
+			{ObjectResourceType: "svc-x/contract", RoleTypeSlug: "unknown", Relation: "can_view"},
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "role_type slug \"unknown\" not found")
+		require.NoError(t, pool.ExpectationsWereMet())
+	})
+
+	t.Run("insert surfaces unique constraint violation", func(t *testing.T) {
+		mockDB, pool := setupMocks(t)
+		repo := NewPostgresRuleRepository(mockDB, nil)
+
+		pool.ExpectBegin()
 		pool.ExpectExec("INSERT INTO role_type_mappings").
 			WithArgs(pgxmock.AnyArg(), "svc-2", "rev-1", "generic-asset", "can_delete", "admin").
 			WillReturnError(&pgconn.PgError{
@@ -170,13 +131,48 @@ func TestPostgresRuleRepository_ReplaceBackfillMappings_OwnerConflictErrors(t *t
 		tx, err := pool.Begin(context.Background())
 		require.NoError(t, err)
 
-		err = repo.ReplaceBackfillMappings(context.Background(), tx, "svc-2", "rev-1", []rules.CompiledBackfillMapping{
+		err = repo.InsertBackfillMappings(context.Background(), tx, "svc-2", "rev-1", []rules.CompiledBackfillMapping{
 			{ObjectResourceType: "generic-asset", RoleTypeSlug: "admin", Relation: "can_delete"},
 		})
 		require.Error(t, err)
 		var pgErr *pgconn.PgError
 		require.True(t, errors.As(err, &pgErr))
 		require.Equal(t, pgUniqueViolation, pgErr.Code)
+		require.NoError(t, pool.ExpectationsWereMet())
+	})
+}
+
+func TestPostgresRuleRepository_PruneAndVerifyBackfillOwnership(t *testing.T) {
+	t.Run("prunes removed services", func(t *testing.T) {
+		mockDB, pool := setupMocks(t)
+		repo := NewPostgresRuleRepository(mockDB, nil)
+
+		pool.ExpectBegin()
+		pool.ExpectExec("DELETE FROM role_type_mappings WHERE NOT \\(service_id = ANY\\(\\$1\\)\\)").
+			WithArgs([]string{"svc-1", "svc-2"}).
+			WillReturnResult(pgxmock.NewResult("DELETE", 2))
+
+		tx, err := pool.Begin(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, repo.PruneBackfillMappingsExcept(context.Background(), tx, []string{"svc-1", "svc-2"}))
+		require.NoError(t, pool.ExpectationsWereMet())
+	})
+
+	t.Run("verify ownership reports conflicting services", func(t *testing.T) {
+		mockDB, pool := setupMocks(t)
+		repo := NewPostgresRuleRepository(mockDB, nil)
+
+		pool.ExpectBegin()
+		pool.ExpectQuery("HAVING count\\(DISTINCT rtm\\.service_id\\) > 1").
+			WillReturnRows(pgxmock.NewRows([]string{"object_resource_type", "owners"}).
+				AddRow("generic-asset", []string{"svc-a", "svc-b"}))
+
+		tx, err := pool.Begin(context.Background())
+		require.NoError(t, err)
+		err = repo.VerifyBackfillOwnership(context.Background(), tx)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "generic-asset")
+		require.Contains(t, err.Error(), "svc-a")
 		require.NoError(t, pool.ExpectationsWereMet())
 	})
 }
