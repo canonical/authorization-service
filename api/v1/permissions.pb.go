@@ -11,6 +11,7 @@ package v1
 
 import (
 	_ "google.golang.org/genproto/googleapis/api/annotations"
+	_ "google.golang.org/genproto/googleapis/api/visibility"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	structpb "google.golang.org/protobuf/types/known/structpb"
@@ -471,7 +472,7 @@ var File_v1_permissions_proto protoreflect.FileDescriptor
 
 const file_v1_permissions_proto_rawDesc = "" +
 	"\n" +
-	"\x14v1/permissions.proto\x12\x1cauthorization.service.api.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xb3\x01\n" +
+	"\x14v1/permissions.proto\x12\x1cauthorization.service.api.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x1bgoogle/api/visibility.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xb3\x01\n" +
 	"\x1aRegisterPermissionsRequest\x12\x1d\n" +
 	"\n" +
 	"service_id\x18\x01 \x01(\tR\tserviceId\x12!\n" +
@@ -503,12 +504,13 @@ const file_v1_permissions_proto_rawDesc = "" +
 	"\n" +
 	"service_id\x18\x01 \x01(\tR\tserviceId\"5\n" +
 	"\x19DeletePermissionsResponse\x12\x18\n" +
-	"\asuccess\x18\x01 \x01(\bR\asuccess2\xa8\x05\n" +
-	"\x12PermissionsService\x12\xa6\x01\n" +
-	"\x13RegisterPermissions\x128.authorization.service.api.v1.RegisterPermissionsRequest\x1a9.authorization.service.api.v1.RegisterPermissionsResponse\"\x1a\x82\xd3\xe4\x93\x02\x14:\x01*\"\x0f/v1/permissions\x12\xa1\x01\n" +
-	"\x0eGetPermissions\x123.authorization.service.api.v1.GetPermissionsRequest\x1a4.authorization.service.api.v1.GetPermissionsResponse\"$\x82\xd3\xe4\x93\x02\x1e\x12\x1c/v1/permissions/{service_id}\x12\x97\x01\n" +
-	"\x0fListPermissions\x124.authorization.service.api.v1.ListPermissionsRequest\x1a5.authorization.service.api.v1.ListPermissionsResponse\"\x17\x82\xd3\xe4\x93\x02\x11\x12\x0f/v1/permissions\x12\xaa\x01\n" +
-	"\x11DeletePermissions\x126.authorization.service.api.v1.DeletePermissionsRequest\x1a7.authorization.service.api.v1.DeletePermissionsResponse\"$\x82\xd3\xe4\x93\x02\x1e*\x1c/v1/permissions/{service_id}B\x80\x02\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess2\xb7\x04\n" +
+	"\x12PermissionsService\x12\x8a\x01\n" +
+	"\x13RegisterPermissions\x128.authorization.service.api.v1.RegisterPermissionsRequest\x1a9.authorization.service.api.v1.RegisterPermissionsResponse\x12{\n" +
+	"\x0eGetPermissions\x123.authorization.service.api.v1.GetPermissionsRequest\x1a4.authorization.service.api.v1.GetPermissionsResponse\x12~\n" +
+	"\x0fListPermissions\x124.authorization.service.api.v1.ListPermissionsRequest\x1a5.authorization.service.api.v1.ListPermissionsResponse\x12\x84\x01\n" +
+	"\x11DeletePermissions\x126.authorization.service.api.v1.DeletePermissionsRequest\x1a7.authorization.service.api.v1.DeletePermissionsResponse\x1a\x10\xfa\xd2\xe4\x93\x02\n" +
+	"\x12\bINTERNALB\x80\x02\n" +
 	" com.authorization.service.api.v1B\x10PermissionsProtoP\x01Z7github.com/canonical/authorization-service/api/proto/v1\xa2\x02\x03ASA\xaa\x02\x1cAuthorization.Service.Api.V1\xca\x02\x1cAuthorization\\Service\\Api\\V1\xe2\x02(Authorization\\Service\\Api\\V1\\GPBMetadata\xea\x02\x1fAuthorization::Service::Api::V1b\x06proto3"
 
 var (

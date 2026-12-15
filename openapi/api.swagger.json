@@ -108,14 +108,6 @@
       },
       "type": "object"
     },
-    "protobufNullValue": {
-      "default": "NULL_VALUE",
-      "description": "`NullValue` is a singleton enumeration to represent the null value for the\n`Value` type union.\n\nThe JSON representation for `NullValue` is JSON `null`.\n\n - NULL_VALUE: Null value.",
-      "enum": [
-        "NULL_VALUE"
-      ],
-      "type": "string"
-    },
     "rpcStatus": {
       "properties": {
         "code": {
@@ -150,14 +142,6 @@
       },
       "type": "object"
     },
-    "v1DeletePermissionsResponse": {
-      "properties": {
-        "success": {
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
     "v1GetOperationResponse": {
       "properties": {
         "createdAt": {
@@ -182,37 +166,12 @@
       },
       "type": "object"
     },
-    "v1GetPermissionsResponse": {
-      "properties": {
-        "permissions": {
-          "type": "object"
-        },
-        "registeredAt": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "serviceId": {
-          "type": "string"
-        },
-        "serviceName": {
-          "type": "string"
-        },
-        "version": {
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
     "v1GetRoleResponse": {
       "properties": {
         "role": {
           "$ref": "#/definitions/v1Role"
         }
       },
-      "type": "object"
-    },
-    "v1IngestPermissionUpdateResponse": {
-      "description": "IngestPermissionUpdateResponse is returned when a permission-update envelope\nhas been durably persisted or recognized as a duplicate.",
       "type": "object"
     },
     "v1ListAvailablePermissionsResponse": {
@@ -235,21 +194,6 @@
         "permissions": {
           "items": {
             "$ref": "#/definitions/v1PermissionGrant",
-            "type": "object"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
-    },
-    "v1ListPermissionsResponse": {
-      "properties": {
-        "nextPageToken": {
-          "type": "string"
-        },
-        "permissions": {
-          "items": {
-            "$ref": "#/definitions/v1GetPermissionsResponse",
             "type": "object"
           },
           "type": "array"
@@ -332,68 +276,6 @@
         },
         "resourceType": {
           "title": "OpenFGA object type such as svc-x/contract",
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
-    "v1PermissionOp": {
-      "default": "PERMISSION_OP_UNSPECIFIED",
-      "description": "- PERMISSION_OP_UNSPECIFIED: Zero value to notice when an operation wasn't explicitly set",
-      "enum": [
-        "PERMISSION_OP_UNSPECIFIED",
-        "PERMISSION_OP_WRITE",
-        "PERMISSION_OP_DELETE"
-      ],
-      "title": "Enum for operation types; includes unspecified zero value",
-      "type": "string"
-    },
-    "v1PermissionOperation": {
-      "properties": {
-        "object": {
-          "title": "\"type:id\" e.g. \"invoice:inv-1\"",
-          "type": "string"
-        },
-        "op": {
-          "$ref": "#/definitions/v1PermissionOp",
-          "description": "write, delete, replace, ..."
-        },
-        "relation": {
-          "title": "relation name e.g. \"viewer\", \"owner\"",
-          "type": "string"
-        },
-        "subject": {
-          "title": "\"type:id\" e.g. \"user:u2\"",
-          "type": "string"
-        }
-      },
-      "title": "Single operation that maps to one or more OpenFGA tuple writes/deletes",
-      "type": "object"
-    },
-    "v1RegisterPermissionsRequest": {
-      "properties": {
-        "permissions": {
-          "type": "object"
-        },
-        "serviceId": {
-          "type": "string"
-        },
-        "serviceName": {
-          "type": "string"
-        },
-        "version": {
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
-    "v1RegisterPermissionsResponse": {
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "registeredAt": {
-          "format": "date-time",
           "type": "string"
         }
       },
@@ -1486,141 +1368,6 @@
           "RebacManagementService"
         ]
       }
-    },
-    "/v1/permissions": {
-      "get": {
-        "operationId": "ListPermissions",
-        "parameters": [
-          {
-            "format": "int32",
-            "in": "query",
-            "name": "pageSize",
-            "required": false,
-            "type": "integer"
-          },
-          {
-            "in": "query",
-            "name": "pageToken",
-            "required": false,
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "A successful response.",
-            "schema": {
-              "$ref": "#/definitions/v1ListPermissionsResponse"
-            }
-          },
-          "default": {
-            "description": "An unexpected error response.",
-            "schema": {
-              "$ref": "#/definitions/rpcStatus"
-            }
-          }
-        },
-        "summary": "ListPermissions lists all registered permissions",
-        "tags": [
-          "PermissionsService"
-        ]
-      },
-      "post": {
-        "operationId": "RegisterPermissions",
-        "parameters": [
-          {
-            "in": "body",
-            "name": "body",
-            "required": true,
-            "schema": {
-              "$ref": "#/definitions/v1RegisterPermissionsRequest"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "A successful response.",
-            "schema": {
-              "$ref": "#/definitions/v1RegisterPermissionsResponse"
-            }
-          },
-          "default": {
-            "description": "An unexpected error response.",
-            "schema": {
-              "$ref": "#/definitions/rpcStatus"
-            }
-          }
-        },
-        "summary": "RegisterPermissions registers or updates permissions for a service",
-        "tags": [
-          "PermissionsService"
-        ]
-      }
-    },
-    "/v1/permissions/{serviceId}": {
-      "delete": {
-        "operationId": "DeletePermissions",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "serviceId",
-            "required": true,
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "A successful response.",
-            "schema": {
-              "$ref": "#/definitions/v1DeletePermissionsResponse"
-            }
-          },
-          "default": {
-            "description": "An unexpected error response.",
-            "schema": {
-              "$ref": "#/definitions/rpcStatus"
-            }
-          }
-        },
-        "summary": "DeletePermissions removes permissions for a service",
-        "tags": [
-          "PermissionsService"
-        ]
-      },
-      "get": {
-        "operationId": "GetPermissions",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "serviceId",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "in": "query",
-            "name": "version",
-            "required": false,
-            "type": "string"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "A successful response.",
-            "schema": {
-              "$ref": "#/definitions/v1GetPermissionsResponse"
-            }
-          },
-          "default": {
-            "description": "An unexpected error response.",
-            "schema": {
-              "$ref": "#/definitions/rpcStatus"
-            }
-          }
-        },
-        "summary": "GetPermissions retrieves permissions for a service",
-        "tags": [
-          "PermissionsService"
-        ]
-      }
     }
   },
   "produces": [
@@ -1645,13 +1392,8 @@
   "swagger": "2.0",
   "tags": [
     {
+      "description": "RebacManagementService exposes domain-level ReBAC management over gRPC and\nthe REST gateway (/api/v1/*). All endpoints authenticate an STS Bearer JWT,\nresolve an optional tenant scope, and authorize payloads before queueing\nasynchronous permission-update work.",
       "name": "RebacManagementService"
-    },
-    {
-      "name": "PermissionIngestionService"
-    },
-    {
-      "name": "PermissionsService"
     }
   ]
 }

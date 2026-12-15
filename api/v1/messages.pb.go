@@ -10,6 +10,7 @@
 package v1
 
 import (
+	_ "google.golang.org/genproto/googleapis/api/visibility"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -295,7 +296,7 @@ var File_v1_messages_proto protoreflect.FileDescriptor
 
 const file_v1_messages_proto_rawDesc = "" +
 	"\n" +
-	"\x11v1/messages.proto\x12\x1cauthorization.service.api.v1\x1a\x1fgoogle/protobuf/timestamp.proto\" \n" +
+	"\x11v1/messages.proto\x12\x1cauthorization.service.api.v1\x1a\x1bgoogle/api/visibility.proto\x1a\x1fgoogle/protobuf/timestamp.proto\" \n" +
 	"\x1eIngestPermissionUpdateResponse\"\xce\x03\n" +
 	"\x18PermissionUpdateEnvelope\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x18\n" +
@@ -321,9 +322,10 @@ const file_v1_messages_proto_rawDesc = "" +
 	"\fPermissionOp\x12\x1d\n" +
 	"\x19PERMISSION_OP_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13PERMISSION_OP_WRITE\x10\x01\x12\x18\n" +
-	"\x14PERMISSION_OP_DELETE\x10\x022\xad\x01\n" +
+	"\x14PERMISSION_OP_DELETE\x10\x022\xbf\x01\n" +
 	"\x1aPermissionIngestionService\x12\x8e\x01\n" +
-	"\x16IngestPermissionUpdate\x126.authorization.service.api.v1.PermissionUpdateEnvelope\x1a<.authorization.service.api.v1.IngestPermissionUpdateResponseB\xfd\x01\n" +
+	"\x16IngestPermissionUpdate\x126.authorization.service.api.v1.PermissionUpdateEnvelope\x1a<.authorization.service.api.v1.IngestPermissionUpdateResponse\x1a\x10\xfa\xd2\xe4\x93\x02\n" +
+	"\x12\bINTERNALB\xfd\x01\n" +
 	" com.authorization.service.api.v1B\rMessagesProtoP\x01Z7github.com/canonical/authorization-service/api/proto/v1\xa2\x02\x03ASA\xaa\x02\x1cAuthorization.Service.Api.V1\xca\x02\x1cAuthorization\\Service\\Api\\V1\xe2\x02(Authorization\\Service\\Api\\V1\\GPBMetadata\xea\x02\x1fAuthorization::Service::Api::V1b\x06proto3"
 
 var (
