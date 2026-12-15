@@ -3,10 +3,12 @@ module storage
 # Objects: bucketManagement.
 type storage/feature
   relations
-    define can_access: [user, role#assignee, group#member]
+    define can_edit: [user, role#assignee, group#member]
+    define can_access: [user, role#assignee, group#member] or can_edit
 
 # Objects: bucket ids, which are the consumer partner ids. Callers are services
 # (user:<client_id>), so access is per bucket rather than per object.
 type storage/bucket
   relations
-    define can_access: [user, role#assignee]
+    define can_edit: [user, role#assignee]
+    define can_access: [user, role#assignee] or can_edit
