@@ -33,7 +33,23 @@ func (s stubServerConfig) GetHTTPAddress() string {
 
 type fakeManagementServer struct {
 	messagesv1.UnimplementedRebacManagementServiceServer
-	metadata chan metadata.MD
+	metadata     chan metadata.MD
+	listCalls    int
+	gotRoleSlugs []string
+}
+
+func (f *fakeManagementServer) ListRoleTypes(_ context.Context, _ *messagesv1.ListRoleTypesRequest) (*messagesv1.ListRoleTypesResponse, error) {
+	f.listCalls++
+	return &messagesv1.ListRoleTypesResponse{
+		RoleTypes: []*messagesv1.RoleType{{Slug: "admin", IsBuiltin: true}},
+	}, nil
+}
+
+func (f *fakeManagementServer) GetRoleType(_ context.Context, req *messagesv1.GetRoleTypeRequest) (*messagesv1.GetRoleTypeResponse, error) {
+	f.gotRoleSlugs = append(f.gotRoleSlugs, req.GetSlug())
+	return &messagesv1.GetRoleTypeResponse{
+		RoleType: &messagesv1.RoleType{Slug: req.GetSlug()},
+	}, nil
 }
 
 func (f *fakeManagementServer) DeleteRole(ctx context.Context, _ *messagesv1.DeleteRoleRequest) (*messagesv1.MutationAccepted, error) {
@@ -245,4 +261,34 @@ func TestNewGateway_BatchCheckNotExposed(t *testing.T) {
 	gw.server.Handler.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestGateway_RoleTypesRouting(t *testing.T) {
+	logger, _ := testutil.CapturingLogger(t)
+	gw, err := NewGateway(stubServerConfig{addr: "127.0.0.1:0"}, metrics.NewRegistry(), logger)
+	require.NoError(t, err)
+
+	fake := &fakeManagementServer{metadata: make(chan metadata.MD, 1)}
+	require.NoError(t, messagesv1.RegisterRebacManagementServiceHandlerServer(context.Background(), gw.mux, fake))
+
+	ts := httptest.NewServer(gw.server.Handler)
+	defer ts.Close()
+
+	// List endpoint must hit ListRoleTypes, not GetRoleType(slug="").
+	listResp, err := ts.Client().Get(ts.URL + "/api/v1/role-types")
+	require.NoError(t, err)
+	defer func() { _ = listResp.Body.Close() }()
+	assert.Equal(t, http.StatusOK, listResp.StatusCode)
+	assert.Equal(t, 1, fake.listCalls)
+	assert.Empty(t, fake.gotRoleSlugs)
+
+	// Built-in slug and GCP-style service-scoped slug both hit GetRoleType.
+	for _, slug := range []string{"admin", "support.approver"} {
+		resp, err := ts.Client().Get(ts.URL + "/api/v1/role-types/" + slug)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	}
+	assert.Equal(t, 1, fake.listCalls)
+	assert.Equal(t, []string{"admin", "support.approver"}, fake.gotRoleSlugs)
 }
