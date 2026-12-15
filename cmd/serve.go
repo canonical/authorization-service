@@ -76,7 +76,6 @@ func serve(cmd *cobra.Command, args []string) error {
 	}
 	// Start gRPC server with functional options
 	grpcOpts := []grpc.ServerOption{
-		grpc.WithPermissionsService(services.Permissions),
 		grpc.WithExternalAuthz(services.ExternalAuthz),
 	}
 	if services.RebacManagement != nil {

@@ -34,7 +34,6 @@ import (
 	"github.com/canonical/authorization-service/internal/service/authz"
 	"github.com/canonical/authorization-service/internal/service/listen"
 	"github.com/canonical/authorization-service/internal/service/management"
-	"github.com/canonical/authorization-service/internal/service/permissions"
 	"github.com/canonical/authorization-service/internal/service/rules"
 )
 
@@ -66,7 +65,6 @@ func CloneHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
 
 // Services holds all business logic services
 type Services struct {
-	Permissions     *permissions.Service
 	ExternalAuthz   *authz.ExternalAuthzService
 	RebacManagement *management.GRPCServer
 }
@@ -344,7 +342,6 @@ func (i *Integrations) InitializeServices(tracer trace.Tracer, serviceLogger *sl
 	extAuthz := authz.NewExternalAuthzService(verifier, i.STS, resourceMapper, i.OpenFGA, metrics.NewCheckRecorder(reg), serviceLogger, tracer)
 
 	services := &Services{
-		Permissions:   permissions.NewService(i.Valkey, metrics.NewPermissionsRecorder(reg), serviceLogger),
 		ExternalAuthz: extAuthz,
 	}
 

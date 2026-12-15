@@ -15,7 +15,7 @@ This file describes the architecture, coding conventions, OpenSpec alignment req
 - **`server/`**: gRPC server (`server/grpc/`) and `grpc-gateway` REST server (`server/rest/`), middleware, and health/metrics endpoints.
 - **`internal/service/`**: Domain and application services:
   - `authz`: Envoy `ext_authz` server, session cookie and Bearer token authentication, OpenFGA batch checks.
-  - `permissions`: Permission registration and work-item queueing.
+  - `management`: ReBAC management API (`RebacManagementService`) for roles, role assignments, direct permissions, and operation status.
   - `rules`: Route rule compilation, candidate matching, and dynamic OpenFGA tuple resolution.
   - `listen`: Permission-update ingestion and validation via Kafka in `platform` mode, gRPC (`PermissionIngestionService`) in `standalone` mode, or both in `hybrid` mode.
   - `worker`: Asynchronous outbox/queue processor and stale-work reaper.

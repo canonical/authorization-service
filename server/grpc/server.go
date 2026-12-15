@@ -21,14 +21,12 @@ import (
 	"github.com/canonical/authorization-service/internal/service/authz"
 	"github.com/canonical/authorization-service/internal/service/listen"
 	"github.com/canonical/authorization-service/internal/service/management"
-	"github.com/canonical/authorization-service/internal/service/permissions"
 )
 
 // Server represents the gRPC server
 type Server struct {
 	grpcServer          *grpc.Server
 	listener            net.Listener
-	permissionsService  *permissions.Service
 	externalAuthz       *authz.ExternalAuthzService
 	permissionIngestion *listen.GRPCIngestionServer
 	rebacManagement     *management.GRPCServer
@@ -38,13 +36,6 @@ type Server struct {
 
 // ServerOption is a functional option for configuring the Server
 type ServerOption func(*Server)
-
-// WithPermissionsService sets the permissions service
-func WithPermissionsService(svc *permissions.Service) ServerOption {
-	return func(s *Server) {
-		s.permissionsService = svc
-	}
-}
 
 // WithExternalAuthz sets the external authorization service
 func WithExternalAuthz(svc *authz.ExternalAuthzService) ServerOption {
