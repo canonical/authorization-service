@@ -120,12 +120,19 @@ Before starting the `serve` process, you **must** run the following setup CLI se
    ```
    Ensures required Kafka topics (e.g. `permissions.<slug>`) exist for federated services.
 
-4. **Seed Route Permission Rules (`seed`):**
+4. **Seed Route Permission Rules & Role-Type Mappings (`seed`):**
    ```bash
    POSTGRES_PASSWORD=password ./bin/app seed --db-port 5433 --db-user authorization-service
    ```
-   Parses embedded route YAML specifications and seeds route authorization rules into PostgreSQL.
+   Parses embedded route YAML specifications, seeds route authorization rules and `role_type_mappings` into PostgreSQL, and ensures global built-in system roles (`admin`, `editor`, `viewer`).
 
+5. **Replay Resource Backfill Mappings (`backfill`)** *(Optional - for existing resources after updating `rules.yaml` `backfill` blocks)*:
+   ```bash
+   POSTGRES_PASSWORD=password ./bin/app backfill --db-port 5433 --db-user authorization-service --service <service-slug>
+   ```
+   Streams tracked resources from `authorization_resources` and enqueues chunked `CREATED` backfill work rows for `worker`.
+
+> **Migration & Rollout Order**: Run `migrate up` (including `00004_rebac_management_schema.sql` and `00005_resource_event_backfiller.sql`), publish the OpenFGA model (`authz write-model`), run `seed`, then deploy `serve`, `listen`, and `worker`.
 #### Step 4: Launching Service Components
 Once bootstrapping is complete, you can launch the logical components. Because `serve`, `listen`, and `worker` all bind their HTTP / `/healthz` listener to `HTTP_PORT` (default `8070`), pass distinct `--http-port` values (and `METRICS_PORT` if `METRICS_ENABLED=true`) when running multiple components concurrently on the same host:
 
@@ -335,14 +342,14 @@ curl -i http://localhost:8071/healthz
 curl -i http://localhost:8072/healthz
 ```
 
-### ReBAC Management API
+### Verify ReBAC Management REST Endpoints
 
 When `serve` runs with OpenFGA, Postgres, and a configured
 `OPENFGA_AUTHORIZATION_MODEL_ID` (leaving the model ID unset leaves the
 management service unmounted and `/api/v1/*` returns `501 Unimplemented`), the
 ReBAC management API is mounted on the REST gateway under `/api/v1/*` (roles,
-user/group role assignments, direct permission listings with concentric
-`permission_type` / `can_edit` filtering, and `GET
+role types, user/group role assignments, direct permission listings with
+concentric `permission_type` / `can_edit` filtering, and `GET
 /api/v1/operations/{operation_id}`). Asynchronous mutations return `202 Accepted`
 with a `Location` header (appending `?tenant={tenant}` when overriding the token
 `tenant_id`). `PUT /api/v1/roles/{role_id}` is synchronous and returns `200 OK`.
@@ -353,11 +360,22 @@ Non-exact `permission_type` filters accept an optional `resource_type`; omit it
 to expand across all applicable resource types. Core types (`user`, `group`,
 `role`, `service`) are excluded from `/permissions` and rejected on `POST`/`DELETE`
 under `/api/v1/{roles,users}/{id}/permissions` (use `/roles` and `/groups`).
-List the assignable permission catalog with:
+List the assignable permission and role-type catalogs with:
 
 ```bash
-curl -s http://localhost:8070/api/v1/permissions \
-  -H "Authorization: Bearer <sts-token>"
+# List assignable permissions catalog
+curl -H "Authorization: Bearer $STS_JWT" http://localhost:8070/api/v1/permissions
+
+# List built-in role types and seeded resource mappings
+curl -H "Authorization: Bearer $STS_JWT" http://localhost:8070/api/v1/role-types
+
+# Create/update a custom role (synchronous, returns 200 OK with the role)
+curl -X PUT -H "Authorization: Bearer $STS_JWT" -H "Content-Type: application/json" \
+  -d '{"name":"billing-viewer","description":"Read billing"}' \
+  http://localhost:8070/api/v1/roles/01950000-0000-7000-8000-000000000001
+
+# Queue an asynchronous mutation (e.g. DELETE /api/v1/roles/{id} or permission grant -> 202 + Location) and poll it
+curl -H "Authorization: Bearer $STS_JWT" http://localhost:8070/api/v1/operations/<operation_id>
 ```
 
 ---
