@@ -11,12 +11,11 @@ A production-grade gRPC and REST API service for managing authorization and perm
 
 ## Overview
 The Authorization Service (codename Authorization-service) is designed to provide:
-1. **Permission Management**: Register and manage service permissions via a versioned gRPC API
-2. **Authorization Decisions**: Perform authorization decisions using OpenFGA
+1. **Authorization Decisions**: Perform authorization decisions using OpenFGA
+2. **ReBAC Management**: Manage roles, role assignments, and direct resource permissions via gRPC and REST (`/api/v1/*`)
 3. **Envoy Integration**: Implements Envoy's standard External Authorization API (v3) for use with Istio or other service meshes
-4. **Caching**: Uses Valkey for high-performance authorization decision caching
-5. **Ingestion Pipeline**: Highly scalable, async Kafka-based permission-update event ingestion
-6. **Token Validation**: Integrates with the Secure Token Service (STS) for token validation
+4. **Ingestion Pipeline**: Highly scalable, async Kafka and gRPC permission-update event ingestion
+5. **Token Validation**: Integrates with the Secure Token Service (STS) for token validation
 
 ## Architecture
 ```mermaid
@@ -29,11 +28,11 @@ graph TB
     subgraph authz["Authorization Service"]
         REST["REST API Gateway<br/>:8070"]
         GRPC["gRPC Server<br/>:9091"]
-        PERMS["Permissions<br/>Service"]
         AUTHZ["Authorization<br/>Service"]
+        MGMT["ReBAC Management<br/>Service"]
         REST -->|Transcode| GRPC
-        GRPC --> PERMS
         GRPC -->|External AuthZ| AUTHZ
+        GRPC -->|Management API| MGMT
     end
     subgraph integrations["Integrations"]
         FGA["OpenFGA<br/>Fine-Grained<br/>Authorization"]
@@ -45,12 +44,12 @@ graph TB
     subgraph external["External Services"]
         ISTIO["Istio Service Mesh"]
     end
-    A -->|Register Permissions| GRPC
+    A -->|Permission Updates| GRPC
     B -->|External AuthZ Check| GRPC
-    C -->|REST Health Checks| REST
-    PERMS --> VALKEY
+    C -->|REST API & Health| REST
+    MGMT --> FGA
+    MGMT --> POSTGRES
     AUTHZ --> FGA
-    AUTHZ --> VALKEY
     AUTHZ --> STS
     ISTIO -->|Authorization Requests| GRPC
     KAFKA -->|Permission Updates| GRPC
@@ -376,17 +375,14 @@ View the results by opening `coverage.html` in your browser.
 ## API Endpoints
 
 ### gRPC Service Endpoints (Port `9091`)
-- **Permissions Management Service**: `authorization.service.api.v1.PermissionsService`
-  - `RegisterPermissions`
-  - `GetPermissions`
-  - `ListPermissions`
-  - `DeletePermissions`
 - **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService`
   - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`, `ListRoleUsers`
   - Permission catalog: `ListAvailablePermissions`
   - Direct permissions: `ListRolePermissions`, `GrantRolePermissions`, `RevokeRolePermissions`, `ListUserPermissions`, `GrantUserPermissions`, `RevokeUserPermissions`, `ListGroupPermissions` (read-only)
   - Role assignments: `ListUserRoles`, `AssignUserRole`, `RemoveUserRole`, `ListGroupRoles`, `AssignGroupRole`, `RemoveGroupRole`
   - Operation status: `GetOperation`
+- **Permission Ingestion Service**: `authorization.service.api.v1.PermissionIngestionService`
+  - `IngestPermissionUpdate`
 - **Envoy External Authorization**: `envoy.service.auth.v3.Authorization`
   - `Check`
 
@@ -463,7 +459,6 @@ the permissions they hold):
 
 ### HTTP & Health Check Endpoints (Default Port `8070`)
 - `GET /healthz` - Liveness/readiness health check exposed across `serve`, `listen`, and `worker` via `internal/health` (returning `200 OK` with `Content-Type: application/json` and body `{"status":"SERVING"}`).
-*Note: The `/v1/permissions` routes are defined in proto definitions but are currently comment-disabled in `gateway.go` and require direct gRPC client calls.*
 
 ---
 
