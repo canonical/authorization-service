@@ -35,6 +35,10 @@ parts:
 
       export CGO_ENABLED=0
 
+      export GOTOOLCHAIN=auto
+
+      go version
+
       make build
 
       install -D -m755 ./bin/app

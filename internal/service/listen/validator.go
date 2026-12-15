@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	"github.com/canonical/authorization-service/internal/model/permissions"
 )
 
 // Validator validates a decoded PermissionUpdateEnvelope against the ingestion
@@ -61,10 +62,20 @@ func validateOperation(op *messagesv1.PermissionOperation) error {
 	if err := validateSubjectTypeID(op.GetSubject()); err != nil {
 		return fmt.Errorf("subject: %w", err)
 	}
-	if err := validateTypeID(op.GetObject()); err != nil {
+	if err := validateObjectTypeID(op.GetObject()); err != nil {
 		return fmt.Errorf("object: %w", err)
 	}
 	return nil
+}
+
+// validateObjectTypeID checks a value has the "type:id" shape with non-empty parts
+// and rejects persisted writes targeting the core "group" type (core group
+// memberships are ephemeral contextual tuples derived from STS TokenClaims.groups).
+func validateObjectTypeID(v string) error {
+	if err := validateTypeID(v); err != nil {
+		return err
+	}
+	return permissions.ValidatePersistedObject(v)
 }
 
 // validateSubjectTypeID checks a value has the "type:id" or "type:id#relation" shape with non-empty parts.

@@ -5,6 +5,8 @@ package authz
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -19,10 +21,12 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 	"github.com/canonical/authorization-service/internal/logging"
+	"github.com/canonical/authorization-service/internal/model/permissions"
 	"github.com/canonical/authorization-service/internal/service/rules"
 )
 
@@ -30,6 +34,7 @@ const (
 	sessionCookieName             = "session_id"
 	sessionCookieNamePrefix       = sessionCookieName + "="
 	sessionCookieNamePrefixLength = len(sessionCookieNamePrefix)
+	maxContextualGroups           = 100
 )
 
 type ExternalAuthzServiceInterface interface {
@@ -50,12 +55,11 @@ var _ ExternalAuthzServiceInterface = (*ExternalAuthzService)(nil)
 type ExternalAuthzService struct {
 	envoyAuth.UnimplementedAuthorizationServer
 
-	verifier            oidcVerifier
-	sts                 stsv1.SecurityTokenServiceClient
-	resourceMapper      rules.ResourceMapperInterface
-	fga                 openfga.OpenFGAClientInterface
-	multitenancyEnabled bool
-	metrics             Metrics
+	verifier       oidcVerifier
+	sts            stsv1.SecurityTokenServiceClient
+	resourceMapper rules.ResourceMapperInterface
+	fga            openfga.OpenFGAClientInterface
+	metrics        Metrics
 
 	logger *slog.Logger
 	tracer trace.Tracer
@@ -68,7 +72,6 @@ func NewExternalAuthzService(
 	sts stsv1.SecurityTokenServiceClient,
 	resourceMapper rules.ResourceMapperInterface,
 	fga openfga.OpenFGAClientInterface,
-	multitenancyEnabled bool,
 	metrics Metrics,
 	logger *slog.Logger,
 	tracer trace.Tracer,
@@ -77,14 +80,13 @@ func NewExternalAuthzService(
 		metrics = NoopMetrics{}
 	}
 	return &ExternalAuthzService{
-		verifier:            verifier,
-		sts:                 sts,
-		resourceMapper:      resourceMapper,
-		fga:                 fga,
-		multitenancyEnabled: multitenancyEnabled,
-		metrics:             metrics,
-		logger:              logger,
-		tracer:              tracer,
+		verifier:       verifier,
+		sts:            sts,
+		resourceMapper: resourceMapper,
+		fga:            fga,
+		metrics:        metrics,
+		logger:         logger,
+		tracer:         tracer,
 	}
 }
 
@@ -200,53 +202,52 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 	}
 
 	claims, err := s.extractJWTClaims(ctx, exchangeResp.GetAccessToken())
-	if err != nil || claims.Sub == "" {
-		s.logger.Debug("Failed to extract claims from JWT", "error", err)
+	if err != nil {
+		s.logger.DebugContext(ctx, "Failed to extract claims from JWT", "error", err)
 		// If there is no explicit subject, we can't perform an authz check.
 		return unauthorized("issue with STS JWT"), checkOutcome{result: "deny", reason: "jwt_invalid", authType: authType}, nil
 	}
-	userIdentity := claims.Sub
+	userIdentity := claims.GetSub()
+	tenant := claims.GetTenantId()
 
-	tenant := ""
-	if s.multitenancyEnabled {
-		tenant = claims.Org
+	contextualTuples, err := buildGroupContextualTuples(userIdentity, claims.GetGroups())
+	if err != nil {
+		s.logger.WarnContext(ctx, "Invalid groups claim in STS JWT", "subject", userIdentity, "tenant", tenant, "error", err)
+		return forbidden("invalid groups claim"), checkOutcome{
+			result:   "deny",
+			reason:   "invalid_groups_claim",
+			authType: authType,
+			subject:  userIdentity,
+			tenant:   tenant,
+		}, nil
 	}
 
 	mapStart := time.Now()
 	tuples, matchedRule, err := s.resourceMapper.Map(ctx, userIdentity, method, path)
 	s.metrics.ObserveResourceMap(time.Since(mapStart))
 	if err != nil {
-		s.logger.Error("Failed to map resource", "method", method, "path", path, "error", err)
+		s.logger.ErrorContext(ctx, "Failed to map resource", "method", method, "path", path, "error", err)
 		return forbidden("internal error during authorization"), checkOutcome{result: "error", reason: "internal_error", authType: authType, subject: userIdentity, tenant: tenant}, nil
 	}
 
 	// No matching rule found — forbidden (if istio invoked the extAuthz then rules must be present, or something is wrong)
 	if len(tuples) == 0 {
-		s.logger.Debug("No authorization rule matched", "method", method, "path", path)
+		s.logger.DebugContext(ctx, "No authorization rule matched", "method", method, "path", path)
 		return forbidden(fmt.Sprintf("No authorization rule matched method %s path %s", method, path)), checkOutcome{result: "deny", reason: "no_rule_matched", authType: authType, subject: userIdentity, tenant: tenant}, nil
 	}
 
 	// if no matched rule then return an error, if it's going through Authorization-service then it needs a rule.
 	// Public endpoints must be ALLOWed via AuthorizationPolicy
 	if matchedRule == nil {
-		s.logger.Error("No matching rule was returned found")
+		s.logger.ErrorContext(ctx, "No matching rule was returned found")
 		return nil, checkOutcome{result: "error", reason: "internal_error", authType: authType, subject: userIdentity, tenant: tenant}, fmt.Errorf("no matching rule found")
 	}
 
-	if s.multitenancyEnabled {
-		if matchedRule.Tenant == nil || *matchedRule.Tenant == "" {
-			s.logger.Error("Rule does not have an associated tenant, but multitenancy is enabled", "rule_id", matchedRule.Id)
-			return nil, checkOutcome{result: "error", reason: "internal_error", authType: authType, subject: userIdentity, tenant: tenant}, fmt.Errorf("rule %s has no tenant but multitenancy is enabled", matchedRule.Id)
+	// Attach contextual group tuples to each check item when present.
+	if len(contextualTuples) > 0 {
+		for i := range tuples {
+			tuples[i].ContextualTuples = contextualTuples
 		}
-	}
-
-	// Always populate check context for each tuple
-	for i := range tuples {
-		checkCtx := map[string]interface{}{
-			"tenant_enabled": s.multitenancyEnabled,
-			"user_tenant":    claims.Org,
-		}
-		tuples[i].Context = &checkCtx
 	}
 
 	// [4] Query OpenFGA.
@@ -259,22 +260,21 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 		Execute()
 	s.metrics.ObserveOpenFGACheck(time.Since(fgaStart))
 	if err != nil {
-		s.logger.Error("OpenFGA check failed", "error", err)
+		s.logger.ErrorContext(ctx, "OpenFGA check failed", "error", err)
 		return forbidden("authorization check failed"), checkOutcome{result: "error", reason: "openfga_error", authType: authType, subject: userIdentity, tenant: tenant}, nil
 	}
 
 	results, ok := batchCheckResp.GetResultOk()
 	if !ok {
-		s.logger.Error("OpenFGA check failed, batch check result is not OK")
+		s.logger.ErrorContext(ctx, "OpenFGA check failed, batch check result is not OK")
 		return forbidden("access denied"), checkOutcome{result: "error", reason: "openfga_error", authType: authType, subject: userIdentity, tenant: tenant}, nil
 	}
 
 	for _, result := range *results {
 		if result.HasError() {
-			s.logger.Error("OpenFGA check failed", "error", result.GetError())
+			s.logger.ErrorContext(ctx, "OpenFGA check failed", "error", result.GetError())
 			return forbidden(fmt.Sprintf("access denied for user %s", userIdentity)), checkOutcome{result: "error", reason: "openfga_error", authType: authType, subject: userIdentity, tenant: tenant}, nil
 		}
-
 		allowed, ok := result.GetAllowedOk()
 		if !ok {
 			s.logger.Debug("Access denied for user", "user", userIdentity, "error", result.GetError())
@@ -290,29 +290,80 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 	return okResponse(exchangeResp.AccessToken), checkOutcome{result: "allow", reason: "ok", authType: authType, subject: userIdentity, tenant: tenant}, nil
 }
 
-type tokenClaims struct {
-	Sub string `json:"sub"`
-	Org string `json:"org"`
-}
-
-// extractJWTClaims validates the JWT using the OIDC key set and returns the claims
-func (s *ExternalAuthzService) extractJWTClaims(ctx context.Context, token string) (*tokenClaims, error) {
+// extractJWTClaims validates the JWT using the OIDC key set and returns the normalized TokenClaims.
+func (s *ExternalAuthzService) extractJWTClaims(ctx context.Context, token string) (*stsv1.TokenClaims, error) {
 	// Verify and parse the token
 	idToken, err := s.verifier.Verify(ctx, token)
 	if err != nil {
 		return nil, fmt.Errorf("failed to verify token: %w", err)
 	}
 
-	var claims tokenClaims
-	if err := idToken.Claims(&claims); err != nil {
+	var rawClaims json.RawMessage
+	if err := idToken.Claims(&rawClaims); err != nil {
 		return nil, fmt.Errorf("failed to extract claims: %w", err)
 	}
 
-	if claims.Sub == "" {
+	var claims stsv1.TokenClaims
+	unmarshalOpts := protojson.UnmarshalOptions{DiscardUnknown: true}
+	if err := unmarshalOpts.Unmarshal(rawClaims, &claims); err != nil {
+		// go-oidc already verified aud, iat, and exp; tolerate RFC 7519 array aud
+		// or fractional NumericDate values that strict scalar protojson rejects,
+		// while still rejecting duplicate top-level keys and non-RFC7519 errors.
+		cleaned, shouldRetry, normErr := stsv1.NormalizeRFC7519Claims(rawClaims)
+		if normErr != nil || !shouldRetry {
+			return nil, errors.New("invalid token claims")
+		}
+		if err2 := unmarshalOpts.Unmarshal(cleaned, &claims); err2 != nil {
+			return nil, errors.New("invalid token claims")
+		}
+	}
+
+	if claims.GetSub() == "" {
 		return nil, fmt.Errorf("token does not contain a 'sub' claim")
 	}
 
 	return &claims, nil
+}
+
+func buildGroupContextualTuples(userSub string, groups []string) ([]client.ClientContextualTupleKey, error) {
+	if len(groups) == 0 {
+		return nil, nil
+	}
+
+	var (
+		user       string
+		seen       map[string]struct{}
+		contextual []client.ClientContextualTupleKey
+	)
+
+	for _, g := range groups {
+		if g == "" {
+			continue
+		}
+		if !permissions.ValidateGroupID(g) {
+			return nil, fmt.Errorf("invalid group identifier")
+		}
+		if seen == nil {
+			capHint := min(len(groups), maxContextualGroups)
+			user = "user:" + userSub
+			seen = make(map[string]struct{}, capHint)
+			contextual = make([]client.ClientContextualTupleKey, 0, capHint)
+		}
+		if _, exists := seen[g]; exists {
+			continue
+		}
+		if len(contextual) >= maxContextualGroups {
+			return nil, fmt.Errorf("group count exceeds maximum of %d", maxContextualGroups)
+		}
+		seen[g] = struct{}{}
+		contextual = append(contextual, client.ClientContextualTupleKey{
+			User:     user,
+			Relation: "member",
+			Object:   "group:" + g,
+		})
+	}
+
+	return contextual, nil
 }
 
 // okResponse builds a successful CheckResponse that forwards the JWT as a bearer token.

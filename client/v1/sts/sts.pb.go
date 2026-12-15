@@ -275,9 +275,9 @@ const file_v1_sts_sts_proto_rawDesc = "" +
 	"\x14SecurityTokenService\x12D\n" +
 	"\x0fExchangeSession\x12\x17.sts.v1.ExchangeRequest\x1a\x18.sts.v1.ExchangeResponse\x12G\n" +
 	"\rExchangeToken\x12\x1c.sts.v1.ExchangeTokenRequest\x1a\x18.sts.v1.ExchangeResponse\x12K\n" +
-	"\x12RevokeUserSessions\x12\x19.sts.v1.RevokeUserRequest\x1a\x1a.sts.v1.RevokeUserResponseB\x8e\x01\n" +
+	"\x12RevokeUserSessions\x12\x19.sts.v1.RevokeUserRequest\x1a\x1a.sts.v1.RevokeUserResponseB\x8f\x01\n" +
 	"\n" +
-	"com.sts.v1B\bStsProtoP\x01Z=github.com/canonical/authorization-service/api/proto/v1;stsv1\xa2\x02\x03SXX\xaa\x02\x06Sts.V1\xca\x02\x06Sts\\V1\xe2\x02\x12Sts\\V1\\GPBMetadata\xea\x02\aSts::V1b\x06proto3"
+	"com.sts.v1B\bStsProtoP\x01Z>github.com/canonical/authorization-service/client/v1/sts;stsv1\xa2\x02\x03SXX\xaa\x02\x06Sts.V1\xca\x02\x06Sts\\V1\xe2\x02\x12Sts\\V1\\GPBMetadata\xea\x02\aSts::V1b\x06proto3"
 
 var (
 	file_v1_sts_sts_proto_rawDescOnce sync.Once

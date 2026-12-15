@@ -11,12 +11,11 @@ A production-grade gRPC and REST API service for managing authorization and perm
 
 ## Overview
 The Authorization Service (codename Authorization-service) is designed to provide:
-1. **Permission Management**: Register and manage service permissions via a versioned gRPC API
-2. **Authorization Decisions**: Perform authorization decisions using OpenFGA
+1. **Authorization Decisions**: Perform authorization decisions using OpenFGA
+2. **ReBAC Management**: Manage roles, role assignments, and direct resource permissions via gRPC and REST (`/api/v1/*`)
 3. **Envoy Integration**: Implements Envoy's standard External Authorization API (v3) for use with Istio or other service meshes
-4. **Caching**: Uses Valkey for high-performance authorization decision caching
-5. **Ingestion Pipeline**: Highly scalable, async Kafka-based permission-update event ingestion
-6. **Token Validation**: Integrates with the Secure Token Service (STS) for token validation
+4. **Ingestion Pipeline**: Highly scalable, async Kafka and gRPC permission-update event ingestion
+5. **Token Validation**: Integrates with the Secure Token Service (STS) for token validation
 
 ## Architecture
 ```mermaid
@@ -29,11 +28,11 @@ graph TB
     subgraph authz["Authorization Service"]
         REST["REST API Gateway<br/>:8070"]
         GRPC["gRPC Server<br/>:9091"]
-        PERMS["Permissions<br/>Service"]
         AUTHZ["Authorization<br/>Service"]
+        MGMT["ReBAC Management<br/>Service"]
         REST -->|Transcode| GRPC
-        GRPC --> PERMS
         GRPC -->|External AuthZ| AUTHZ
+        GRPC -->|Management API| MGMT
     end
     subgraph integrations["Integrations"]
         FGA["OpenFGA<br/>Fine-Grained<br/>Authorization"]
@@ -45,12 +44,12 @@ graph TB
     subgraph external["External Services"]
         ISTIO["Istio Service Mesh"]
     end
-    A -->|Register Permissions| GRPC
+    A -->|Permission Updates| GRPC
     B -->|External AuthZ Check| GRPC
-    C -->|REST Health Checks| REST
-    PERMS --> VALKEY
+    C -->|REST API & Health| REST
+    MGMT --> FGA
+    MGMT --> POSTGRES
     AUTHZ --> FGA
-    AUTHZ --> VALKEY
     AUTHZ --> STS
     ISTIO -->|Authorization Requests| GRPC
     KAFKA -->|Permission Updates| GRPC
@@ -214,6 +213,7 @@ Provides utilities for checking permissions and writing models to OpenFGA direct
   ```bash
   ./bin/app authz write-model <store-id>
   ```
+  Publish updated authorization models with `authz write-model` before rolling out `serve` and `worker` instances configured with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
 
 ### `version` - Show Version
 ```bash
@@ -375,17 +375,92 @@ View the results by opening `coverage.html` in your browser.
 ## API Endpoints
 
 ### gRPC Service Endpoints (Port `9091`)
-- **Permissions Management Service**: `authorization.service.api.v1.PermissionsService`
-  - `RegisterPermissions`
-  - `GetPermissions`
-  - `ListPermissions`
-  - `DeletePermissions`
+- **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService`
+  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`, `ListRoleUsers`
+  - Permission catalog: `ListAvailablePermissions`
+  - Direct permissions: `ListRolePermissions`, `GrantRolePermissions`, `RevokeRolePermissions`, `ListUserPermissions`, `GrantUserPermissions`, `RevokeUserPermissions`, `ListGroupPermissions` (read-only)
+  - Role assignments: `ListUserRoles`, `AssignUserRole`, `RemoveUserRole`, `ListGroupRoles`, `AssignGroupRole`, `RemoveGroupRole`
+  - Operation status: `GetOperation`
+- **Permission Ingestion Service**: `authorization.service.api.v1.PermissionIngestionService`
+  - `IngestPermissionUpdate`
+- **Authorization Check Service**: `authorization.service.api.v1.AuthorizationCheckService`
+  - `BatchCheck` — raw gRPC-only OpenFGA `BatchCheck` endpoint for internal backend search filtering (`1..50` checks per request, `subject`/`relation`/`object` tuples, up to `100` deduplicated `contextual_tuples` per check, positional results with per-item `error` and `error_code`). Access currently relies on private-network reachability to `:9091` (not exposed over REST; no database or OpenFGA model migration required). Follow-ups: caller authentication and object-type scoping ([#171](https://github.com/canonical/authorization-service/issues/171)), caller `contextual_tuples` restrictions ([#172](https://github.com/canonical/authorization-service/issues/172)), and condition `context` support ([#173](https://github.com/canonical/authorization-service/issues/173)).
 - **Envoy External Authorization**: `envoy.service.auth.v3.Authorization`
   - `Check`
 
+### ReBAC Management REST API (`/api/v1/*`, Port `8070`)
+
+The `RebacManagementService` is exposed over REST through the gRPC gateway. All
+endpoints authenticate an STS `Bearer` token (decoding `sts.v1.TokenClaims`:
+`sub`, `tenant_id`, `groups`), resolve an optional `tenant` scope, and inject
+ephemeral contextual `group#member` tuples into OpenFGA checks. Omit `tenant` to
+use the token's `tenant_id`; supply `tenant=""` to select global scope. List
+endpoints accept `page_size` up to 100. Non-exact `permission_type` filters accept
+an optional `resource_type`; omit it to expand across all applicable resource
+types.
+
+Asynchronous mutations return `202 Accepted` with
+`Location: /api/v1/operations/{operation_id}` (appending `?tenant={tenant}` when
+targeting a tenant or global scope other than the caller token's `tenant_id`)
+for processing through `permission_update_work`. `PUT /api/v1/roles/{role_id}`
+is synchronous and returns `200 OK`. Send `Idempotency-Key` (max 255 bytes, no
+control characters; scoped per caller, RPC, and target tenant) on asynchronous
+mutations to replay the original operation safely after authorization succeeds;
+reusing a key with a different request returns `409 Conflict`.
+- Roles: `GET /api/v1/roles`, `GET|PUT|DELETE /api/v1/roles/{role_id}`
+- Permission catalog: `GET /api/v1/permissions`
+- Direct permissions (keyset-paginated, `resource_type`/`resource_id`/`permission_type`/`exact` filters):
+  - `GET|POST|DELETE /api/v1/roles/{role_id}/permissions`
+  - `GET|POST|DELETE /api/v1/users/{user_id}/permissions`
+  - `GET /api/v1/groups/{group_id}/permissions` (read-only)
+- Role assignments:
+  - `GET /api/v1/users/{user_id}/roles`, `POST /api/v1/users/{user_id}/roles`, `DELETE /api/v1/users/{user_id}/roles/{role_id}`
+  - `GET /api/v1/groups/{group_id}/roles`, `POST /api/v1/groups/{group_id}/roles`, `DELETE /api/v1/groups/{group_id}/roles/{role_id}`
+  - `GET /api/v1/roles/{role_id}/users` lists direct user assignees
+- Operation status: `GET /api/v1/operations/{operation_id}`
+
+Permission listings are **direct-only** (stored `authorization_tuples`, no
+server-side role/group expansion); clients compose effective views from the
+`/roles` links plus the direct permission endpoints. The generated OpenAPI v2/v3
+specs live in `openapi/` (`api.swagger.json`, `api.yaml`).
+
+#### Authorization Model: `can_edit` Baseline, Attenuation & Type Eligibility
+
+Management resource permission checks use `can_edit` as the baseline grantable
+floor combined with **caller attenuation** (callers can grant or revoke at most
+the permissions they hold):
+
+- **Hierarchical `can_edit` floor + attenuation**: Standard manageable resource
+  types define `can_edit` as the baseline floor, with other relations layered
+  concentrically above or below it per resource business logic (for example,
+  `can_delete -> can_edit -> can_view` on `tenant` and `generic-asset`).
+  - Callers holding only below-baseline access (e.g. `can_view`) are denied
+    (`403 Forbidden`) when granting or revoking permissions.
+  - Callers holding `can_edit` can grant or revoke `can_edit` and implied lower
+    permissions (`can_view`), but cannot escalate to higher-priority permissions
+    they do not hold (`can_delete`, or e.g. a higher-priority `can_export`).
+  - Independent side relations (neither implying nor implied by `can_edit`)
+    require both `can_edit` and the requested relation.
+  - `GET /api/v1/users/{user_id}/permissions?permission_type=can_edit` (with or
+    without `resource_type`) finds grantable direct permissions across all
+    standardized resource types.
+  - Direct user permission mutations (`POST`/`DELETE /api/v1/users/{user_id}/permissions`)
+    also enforce tenant read access (`can_view` on `tenant:{tenant}`, or
+    `assignee` on `role:admin` when `tenant == ""`), and `POST` checks that
+    the target user holds `can_view` on `tenant:{tenant}` when `tenant != ""` (`#160`).
+- **Core primitive isolation**: Core primitives (`user`, `group`, `role`,
+  `service`) are excluded from `GET /api/v1/permissions` and rejected with
+  `400 Bad Request` on `POST` and `DELETE` under `/api/v1/{roles,users}/{id}/permissions`;
+  manage role and group access via `/api/v1/roles`, `/api/v1/users/{user_id}/roles`,
+  and `/api/v1/groups/{group_id}/roles`.
+- **Temporary `*/group` & standardization roadmap**: Federated types lacking
+  `can_edit` (such as `support/feature`) are excluded until migrated (`#162`,
+  `#163`), except scoped `<service>/group` (`*/group`, e.g. `support/group`)
+  types, which remain temporarily assignable via `/api/v1/*/permissions` (checking
+  the requested relation directly) until `#153` standardizes first-class groups.
+
 ### HTTP & Health Check Endpoints (Default Port `8070`)
 - `GET /healthz` - Liveness/readiness health check exposed across `serve`, `listen`, and `worker` via `internal/health` (returning `200 OK` with `Content-Type: application/json` and body `{"status":"SERVING"}`).
-*Note: The `/v1/permissions` routes are defined in proto definitions but are currently comment-disabled in `gateway.go` and require direct gRPC client calls.*
 
 ---
 
@@ -399,15 +474,15 @@ The service supports two distinct credential mechanisms:
 
 1. **User Session Authentication**:
    - **Credential**: `Cookie: session_id=<cookie_value>`.
-   - **Flow**: The session cookie is exchanged with the Secure Token Service (STS) via `ExchangeSession`. The returned STS JWT is verified against `ext_authz_service.jwk_set_url`.
-   - **Identity Mapping**: The user subject (`sub`) is extracted from the internal STS JWT and mapped to OpenFGA tuple subject `user:<user_id>`.
+   - **Flow**: `serve` exchanges the session cookie with the Secure Token Service (STS) via `ExchangeSession`, verifies the returned ES256 JWT against `ext_authz_service.jwk_set_url`, and decodes `sts.v1.TokenClaims` (`sub`, `tenant_id`, `groups`) with `DiscardUnknown: true`.
+   - **Identity & Contextual Group Mapping**: `serve` maps `sub` to `user:<user_id>`, skips empty entries, injects each validated deduplicated `groups` entry (`canonical/hook-service#458` / `IAM-2505` tracks emitting tenant-scoped group UUIDs from `hook-service`, and `#156` tracks strict UUID enforcement in `serve`) as an ephemeral contextual tuple `(user:<user_id>, member, group:<group_id>)`, and rejects malformed group IDs or more than 100 unique groups fail-closed (`403` / `invalid_groups_claim`, logged at `Warn` with `subject`/`tenant` and raw values redacted) before calling OpenFGA. Sessions that omit `groups` (such as Ubuntu One OpenID 2.0 or deployments without `hook-service`) authorize solely via `user:<user_id>`.
    - **Downstream Header**: On successful evaluation, Envoy's `OkHttpResponse` injects `Authorization: Bearer <sts_jwt>`.
 
 2. **Machine-to-Machine (M2M) Authentication**:
    - **Credential**: `Authorization: Bearer <token>` (case-insensitive header extraction).
-   - **Flow**: The raw bearer token is forwarded directly to the Secure Token Service (STS) via `ExchangeToken` without edge signature or issuer verification in Authorization Service. STS validates the token against its upstream identity provider (e.g., Ory Hydra) and returns an internal STS JWT.
-   - **Internal Verification**: The returned STS JWT is cryptographically verified against the local STS JWKS endpoint (`ext_authz_service.jwk_set_url`).
-   - **Zero-Bypass Policy Evaluation**: The machine client ID (`sub`) is extracted from the internal STS JWT and evaluated directly in OpenFGA as `user:<client_id>`. Machine identities share the exact same relationship model and policy checks as human users without any bypass or shortcut.
+   - **Flow**: `serve` forwards the raw bearer token directly to STS via `ExchangeToken` without edge signature or issuer verification. STS validates the token against its upstream identity provider (e.g., Ory Hydra) and returns an internal STS JWT.
+   - **Internal Verification**: `serve` verifies the returned STS JWT against `ext_authz_service.jwk_set_url` and decodes `sts.v1.TokenClaims`.
+   - **Zero-Bypass Policy Evaluation**: `serve` extracts the machine client ID (`sub`) and evaluates OpenFGA checks directly as `user:<client_id>` without any bypass or shortcut. If the machine `TokenClaims` carries `groups`, `serve` applies the same validation and contextual `(user:<client_id>, member, group:<group_id>)` tuple injection as for user sessions.
    - **Downstream Header**: Envoy's `OkHttpResponse` injects the minted internal STS token as `Authorization: Bearer <sts_jwt>`, giving downstream services a uniform token format regardless of caller type.
 
 ### Strict Mutual Exclusivity (Option B)

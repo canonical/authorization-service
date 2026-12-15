@@ -20,7 +20,7 @@ Ensure the following tools are installed on your host machine before starting:
 The Authorization Service is composed of three decoupled logical components, all built into the same binary (`bin/app`) and controllable via CLI subcommands:
 
 1. **Authorization Server (`serve`)**:
-   The primary API server running the gRPC server (port `9091`) and REST gateway (port `8070`, including `GET /healthz`). It manages service permissions, handles authorization decisions via OpenFGA/Valkey, and integrates with Envoy / Istio external authorization.
+   The primary API server running the gRPC server (port `9091`) and REST gateway (port `8070`, including `/api/v1/*` and `GET /healthz`). It serves the ReBAC management API, handles authorization decisions via OpenFGA, and integrates with Envoy / Istio external authorization.
    
 2. **Kafka Event Listener (`listen`)**:
    A background consumer process that subscribes to Kafka topics (`permissions.<service-slug>`). It listens for asynchronous permission update events emitted by federated services and persists them into the PostgreSQL work queue for durable processing. It also exposes `GET /healthz` on the configured HTTP server address (`<SERVER_HOST>:<HTTP_PORT>`, default `0.0.0.0:8070`).
@@ -333,6 +333,31 @@ curl -i http://localhost:8070/healthz
 # If running listen and worker locally on custom HTTP ports:
 curl -i http://localhost:8071/healthz
 curl -i http://localhost:8072/healthz
+```
+
+### ReBAC Management API
+
+When `serve` runs with OpenFGA, Postgres, and a configured
+`OPENFGA_AUTHORIZATION_MODEL_ID` (leaving the model ID unset leaves the
+management service unmounted and `/api/v1/*` returns `501 Unimplemented`), the
+ReBAC management API is mounted on the REST gateway under `/api/v1/*` (roles,
+user/group role assignments, direct permission listings with concentric
+`permission_type` / `can_edit` filtering, and `GET
+/api/v1/operations/{operation_id}`). Asynchronous mutations return `202 Accepted`
+with a `Location` header (appending `?tenant={tenant}` when overriding the token
+`tenant_id`). `PUT /api/v1/roles/{role_id}` is synchronous and returns `200 OK`.
+Send `Idempotency-Key` (max 255 bytes, no control characters; scoped per caller,
+RPC, and tenant) for safe retries. Omit `tenant` to use the token tenant; send
+`tenant=""` for global scope. List endpoints accept `page_size` up to 100.
+Non-exact `permission_type` filters accept an optional `resource_type`; omit it
+to expand across all applicable resource types. Core types (`user`, `group`,
+`role`, `service`) are excluded from `/permissions` and rejected on `POST`/`DELETE`
+under `/api/v1/{roles,users}/{id}/permissions` (use `/roles` and `/groups`).
+List the assignable permission catalog with:
+
+```bash
+curl -s http://localhost:8070/api/v1/permissions \
+  -H "Authorization: Bearer <sts-token>"
 ```
 
 ---

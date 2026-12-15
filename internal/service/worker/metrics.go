@@ -15,6 +15,11 @@ type Metrics interface {
 	IncRetry(service string)
 	// IncPermanentFailure records a row moved to 'failed', by service and code.
 	IncPermanentFailure(service, messageID, code string)
+	// IncCleanupBatch records one bounded role-cleanup delete batch.
+	IncCleanupBatch(service string)
+	// IncCompensatingDelete records a write converted to a delete because its
+	// target role was soft-deleted.
+	IncCompensatingDelete(service string)
 }
 
 // WorkerMetrics is the observability seam for the Worker's batch-claim loop. A
@@ -45,6 +50,8 @@ type NoopMetrics struct{}
 func (NoopMetrics) IncProcessed(string)                        {}
 func (NoopMetrics) IncRetry(string)                            {}
 func (NoopMetrics) IncPermanentFailure(string, string, string) {}
+func (NoopMetrics) IncCleanupBatch(string)                     {}
+func (NoopMetrics) IncCompensatingDelete(string)               {}
 func (NoopMetrics) ObserveBatchClaimed(int)                    {}
 func (NoopMetrics) ObserveRowDuration(time.Duration)           {}
 func (NoopMetrics) ObserveReclaim(int64, time.Duration)        {}

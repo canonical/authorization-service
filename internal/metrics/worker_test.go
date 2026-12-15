@@ -19,6 +19,8 @@ func TestProcessorRecorder(t *testing.T) {
 	m.IncProcessed("dummy")
 	m.IncRetry("dummy")
 	m.IncPermanentFailure("dummy", "msg-id-ignored", "decode_failed")
+	m.IncCleanupBatch("authorization-service")
+	m.IncCompensatingDelete("authorization-service")
 
 	if got := testutil.ToFloat64(m.processedTotal.WithLabelValues("dummy")); got != 1 {
 		t.Errorf("processedTotal{dummy} = %v, want 1", got)
@@ -28,6 +30,32 @@ func TestProcessorRecorder(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(m.failuresTotal.WithLabelValues("dummy", "decode_failed")); got != 1 {
 		t.Errorf("failuresTotal{dummy,decode_failed} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.cleanupBatchesTotal.WithLabelValues("authorization-service")); got != 1 {
+		t.Errorf("cleanupBatchesTotal{authorization-service} = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(m.compensatingDeletesTot.WithLabelValues("authorization-service")); got != 1 {
+		t.Errorf("compensatingDeletesTot{authorization-service} = %v, want 1", got)
+	}
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	found := map[string]bool{}
+	for _, f := range families {
+		found[f.GetName()] = true
+	}
+	for _, name := range []string{
+		"authz_worker_processed_total",
+		"authz_worker_retried_total",
+		"authz_worker_permanent_failures_total",
+		"authz_worker_cleanup_batches_total",
+		"authz_worker_compensating_deletes_total",
+	} {
+		if !found[name] {
+			t.Errorf("expected metric %q to be registered on reg", name)
+		}
 	}
 }
 

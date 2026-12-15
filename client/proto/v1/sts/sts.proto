@@ -7,7 +7,7 @@ package sts.v1;
 
 import "google/protobuf/timestamp.proto";
 
-option go_package = "github.com/canonical/authorization-service/api/proto/v1;stsv1";
+option go_package = "github.com/canonical/authorization-service/client/v1/sts;stsv1";
 
 // SecurityTokenService defines the interface for the Session Service (Janus).
 service SecurityTokenService {
