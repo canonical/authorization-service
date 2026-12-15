@@ -7,15 +7,14 @@ package check
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
-	openfga "github.com/openfga/go-sdk"
 	"github.com/openfga/go-sdk/client"
-	"github.com/openfga/language/pkg/go/transformer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -24,10 +23,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	reflectionpb "google.golang.org/grpc/reflection/grpc_reflection_v1alpha"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/types/known/structpb"
 
 	v1 "github.com/canonical/authorization-service/api/v1"
 	cmdauthz "github.com/canonical/authorization-service/cmd/authz"
@@ -107,20 +103,20 @@ func TestBatchCheck_Integration(t *testing.T) {
 		resp, err := checkClient.BatchCheck(ctx, &v1.BatchCheckRequest{
 			Checks: []*v1.BatchCheckItem{
 				// 0: direct allow
-				{User: "user:u-alice", Relation: "viewer", Object: "generic-asset:doc-1"},
+				{Subject: "user:u-alice", Relation: "viewer", Object: "generic-asset:doc-1"},
 				// 1: denied
-				{User: "user:u-alice", Relation: "editor", Object: "generic-asset:doc-1"},
+				{Subject: "user:u-alice", Relation: "editor", Object: "generic-asset:doc-1"},
 				// 2: allowed via contextual user -> group#member -> role#assignee -> generic-asset:doc-2
 				{
-					User:     "user:u-bob",
+					Subject:  "user:u-bob",
 					Relation: "editor",
 					Object:   "generic-asset:doc-2",
 					ContextualTuples: []*v1.TupleKey{
-						{User: "user:u-bob", Relation: "member", Object: "group:g-eng"},
+						{Subject: "user:u-bob", Relation: "member", Object: "group:g-eng"},
 					},
 				},
 				// 3: invalid relation triggers per-item OpenFGA error isolated without failing batch
-				{User: "user:u-alice", Relation: "nonexistent_rel", Object: "generic-asset:doc-1"},
+				{Subject: "user:u-alice", Relation: "nonexistent_rel", Object: "generic-asset:doc-1"},
 			},
 		})
 		require.NoError(t, err)
@@ -128,26 +124,30 @@ func TestBatchCheck_Integration(t *testing.T) {
 
 		assert.True(t, resp.GetResults()[0].GetAllowed())
 		assert.Empty(t, resp.GetResults()[0].GetError())
+		assert.Equal(t, v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNSPECIFIED, resp.GetResults()[0].GetErrorCode())
 
 		assert.False(t, resp.GetResults()[1].GetAllowed())
 		assert.Empty(t, resp.GetResults()[1].GetError())
+		assert.Equal(t, v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNSPECIFIED, resp.GetResults()[1].GetErrorCode())
 
 		assert.True(t, resp.GetResults()[2].GetAllowed())
 		assert.Empty(t, resp.GetResults()[2].GetError())
+		assert.Equal(t, v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNSPECIFIED, resp.GetResults()[2].GetErrorCode())
 
 		assert.False(t, resp.GetResults()[3].GetAllowed())
 		assert.NotEmpty(t, resp.GetResults()[3].GetError())
+		assert.Equal(t, v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_INPUT_ERROR, resp.GetResults()[3].GetErrorCode())
 	})
 
 	t.Run("50-check boundary succeeds and 51 checks fails InvalidArgument", func(t *testing.T) {
-		checks50 := make([]*v1.BatchCheckItem, authz.MaxBatchCheckItems)
+		checks50 := make([]*v1.BatchCheckItem, 50)
 		for i := range checks50 {
 			obj := "generic-asset:doc-1"
 			if i%2 == 1 {
 				obj = "generic-asset:doc-other"
 			}
 			checks50[i] = &v1.BatchCheckItem{
-				User:     "user:u-alice",
+				Subject:  "user:u-alice",
 				Relation: "viewer",
 				Object:   obj,
 			}
@@ -155,14 +155,15 @@ func TestBatchCheck_Integration(t *testing.T) {
 
 		resp, err := checkClient.BatchCheck(ctx, &v1.BatchCheckRequest{Checks: checks50})
 		require.NoError(t, err)
-		require.Len(t, resp.GetResults(), authz.MaxBatchCheckItems)
+		require.Len(t, resp.GetResults(), 50)
 		for i, res := range resp.GetResults() {
 			assert.Equal(t, i%2 == 0, res.GetAllowed())
 			assert.Empty(t, res.GetError())
+			assert.Equal(t, v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNSPECIFIED, res.GetErrorCode())
 		}
 
 		checks51 := append(checks50, &v1.BatchCheckItem{
-			User:     "user:u-alice",
+			Subject:  "user:u-alice",
 			Relation: "viewer",
 			Object:   "generic-asset:doc-1",
 		})
@@ -171,119 +172,75 @@ func TestBatchCheck_Integration(t *testing.T) {
 		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 	})
 
-	t.Run("reflection enabled unconditionally when Development is false", func(t *testing.T) {
-		reflClient := reflectionpb.NewServerReflectionClient(conn)
-		stream, err := reflClient.ServerReflectionInfo(ctx)
-		require.NoError(t, err)
+	t.Run("OpenFGA unreachable fails closed with Unavailable via real SDK", func(t *testing.T) {
+		closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		unreachableAddr := closedSrv.URL
+		closedSrv.Close()
 
-		require.NoError(t, stream.Send(&reflectionpb.ServerReflectionRequest{
-			MessageRequest: &reflectionpb.ServerReflectionRequest_ListServices{
-				ListServices: "",
-			},
-		}))
-		resp, err := stream.Recv()
-		require.NoError(t, err)
-
-		var names []string
-		for _, s := range resp.GetListServicesResponse().GetService() {
-			names = append(names, s.GetName())
-		}
-		assert.Contains(t, names, "authorization.service.api.v1.AuthorizationCheckService")
-		assert.Contains(t, names, "envoy.service.auth.v3.Authorization")
-	})
-
-	t.Run("condition context evaluation against conditioned OpenFGA model", func(t *testing.T) {
-		condStore, err := fgaClient.CreateStore(ctx).Body(client.ClientCreateStoreRequest{Name: "batch-check-cond-store"}).Execute()
-		require.NoError(t, err)
-
-		condClient, err := client.NewSdkClient(&client.ClientConfiguration{
-			ApiUrl:  fgaAddr,
-			StoreId: condStore.GetId(),
+		unreachableFGA, err := client.NewSdkClient(&client.ClientConfiguration{
+			ApiUrl:  unreachableAddr,
+			StoreId: storeID,
 		})
 		require.NoError(t, err)
 
-		const condDSL = `model
-  schema 1.1
-
-type user
-
-type document
-  relations
-    define viewer: [user with email_domain_match]
-
-condition email_domain_match(user_email: string, allowed_domain: string) {
-  user_email.endsWith("@" + allowed_domain)
-}
-`
-		protoModel, err := transformer.TransformDSLToProto(condDSL)
-		require.NoError(t, err)
-
-		rawModel, err := protojson.Marshal(protoModel)
-		require.NoError(t, err)
-
-		var writeModelReq client.ClientWriteAuthorizationModelRequest
-		require.NoError(t, json.Unmarshal(rawModel, &writeModelReq))
-
-		modelResp, err := condClient.WriteAuthorizationModel(ctx).Body(writeModelReq).Execute()
-		require.NoError(t, err)
-		condClient.SetAuthorizationModelId(modelResp.GetAuthorizationModelId())
-
-		_, err = condClient.Write(ctx).Body(client.ClientWriteRequest{
-			Writes: []client.ClientTupleKey{
-				{
-					User:     "user:u-alice",
-					Relation: "viewer",
-					Object:   "document:doc-cond",
-					Condition: &openfga.RelationshipCondition{
-						Name:    "email_domain_match",
-						Context: &map[string]any{"allowed_domain": "canonical.com"},
-					},
-				},
-			},
-		}).Execute()
-		require.NoError(t, err)
-
-		condReg := metrics.NewRegistry()
-		condSvc := authz.NewBatchCheckService(condClient, 10*time.Second, metrics.NewBatchCheckRecorder(condReg), suite.TestLogger, noop.NewTracerProvider().Tracer("test"))
-		condSrv, err := grpcserver.NewServer(
+		unreachReg := metrics.NewRegistry()
+		unreachSvc := authz.NewBatchCheckService(unreachableFGA, 2*time.Second, metrics.NewBatchCheckRecorder(unreachReg), suite.TestLogger, noop.NewTracerProvider().Tracer("test"))
+		unreachSrv, err := grpcserver.NewServer(
 			&config.ServerConfig{Host: "127.0.0.1", GRPCPort: 0, Development: false},
 			suite.TestLogger,
-			condReg,
-			grpcserver.WithBatchCheckService(condSvc),
+			unreachReg,
+			grpcserver.WithBatchCheckService(unreachSvc),
 		)
 		require.NoError(t, err)
-		go func() { _ = condSrv.Start() }()
-		defer condSrv.Stop()
+		go func() { _ = unreachSrv.Start() }()
+		defer unreachSrv.Stop()
 
-		condConn, err := grpc.NewClient(condSrv.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		unreachConn, err := grpc.NewClient(unreachSrv.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 		require.NoError(t, err)
-		defer func() { _ = condConn.Close() }()
+		defer func() { _ = unreachConn.Close() }()
 
-		condCheckClient := v1.NewAuthorizationCheckServiceClient(condConn)
+		_, err = v1.NewAuthorizationCheckServiceClient(unreachConn).BatchCheck(ctx, &v1.BatchCheckRequest{
+			Checks: []*v1.BatchCheckItem{{Subject: "user:u-alice", Relation: "viewer", Object: "generic-asset:doc-1"}},
+		})
+		require.Error(t, err)
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+	})
 
-		allowCtx, err := structpb.NewStruct(map[string]any{"user_email": "alice@canonical.com"})
-		require.NoError(t, err)
-		denyCtx, err := structpb.NewStruct(map[string]any{"user_email": "alice@example.org"})
-		require.NoError(t, err)
+	t.Run("OpenFGA timeout fails closed with DeadlineExceeded via real SDK", func(t *testing.T) {
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-r.Context().Done():
+			}
+		}))
+		defer slowSrv.Close()
 
-		resp, err := condCheckClient.BatchCheck(ctx, &v1.BatchCheckRequest{
-			Checks: []*v1.BatchCheckItem{
-				{User: "user:u-alice", Relation: "viewer", Object: "document:doc-cond", Context: allowCtx},
-				{User: "user:u-alice", Relation: "viewer", Object: "document:doc-cond", Context: denyCtx},
-				// Missing required condition parameter yields isolated per-item error
-				{User: "user:u-alice", Relation: "viewer", Object: "document:doc-cond"},
-			},
+		slowFGA, err := client.NewSdkClient(&client.ClientConfiguration{
+			ApiUrl:  slowSrv.URL,
+			StoreId: storeID,
 		})
 		require.NoError(t, err)
-		require.Len(t, resp.GetResults(), 3)
 
-		assert.True(t, resp.GetResults()[0].GetAllowed())
-		assert.Empty(t, resp.GetResults()[0].GetError())
+		timeoutReg := metrics.NewRegistry()
+		timeoutSvc := authz.NewBatchCheckService(slowFGA, 30*time.Millisecond, metrics.NewBatchCheckRecorder(timeoutReg), suite.TestLogger, noop.NewTracerProvider().Tracer("test"))
+		timeoutSrv, err := grpcserver.NewServer(
+			&config.ServerConfig{Host: "127.0.0.1", GRPCPort: 0, Development: false},
+			suite.TestLogger,
+			timeoutReg,
+			grpcserver.WithBatchCheckService(timeoutSvc),
+		)
+		require.NoError(t, err)
+		go func() { _ = timeoutSrv.Start() }()
+		defer timeoutSrv.Stop()
 
-		assert.False(t, resp.GetResults()[1].GetAllowed())
-		assert.Empty(t, resp.GetResults()[1].GetError())
+		timeoutConn, err := grpc.NewClient(timeoutSrv.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		defer func() { _ = timeoutConn.Close() }()
 
-		assert.False(t, resp.GetResults()[2].GetAllowed())
-		assert.NotEmpty(t, resp.GetResults()[2].GetError())
+		_, err = v1.NewAuthorizationCheckServiceClient(timeoutConn).BatchCheck(ctx, &v1.BatchCheckRequest{
+			Checks: []*v1.BatchCheckItem{{Subject: "user:u-alice", Relation: "viewer", Object: "generic-asset:doc-1"}},
+		})
+		require.Error(t, err)
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	})
 }
