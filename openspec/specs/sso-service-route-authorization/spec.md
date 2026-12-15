@@ -6,7 +6,7 @@ This capability states which permission each route of the SSO service's manageme
 A connection belongs to one tenant. So the permission on that tenant decides. This is `can_edit` on the tenant in the path. The platform-admin routes need the admin role of the platform (`assignee` of `role:admin`). For that, the model does not need a type of its own for connections, or tuples that the SSO service writes. The browser pages of a sign-in and the gRPC services are not behind external authorization.
 ## Requirements
 ### Requirement: Tenant-admin routes require edit permission on the tenant in the path
-The Authorization Service SHALL allow a request to a tenant-admin route of the SSO service only when the caller has `can_edit` on `tenant:{tenant_id}`. Here `{tenant_id}` is the tenant that the request path names. The tenant-admin routes are:
+The Authorization Service SHALL allow a request to these tenant-admin routes of the SSO service only when the caller has `can_edit` on the tenant in the path (`tenant:{tenant_id}`):
 
 - `GET` and `POST /api/v0/sso/tenants/{tenant_id}/connections`
 - `GET`, `PATCH` and `DELETE /api/v0/sso/tenants/{tenant_id}/connections/{connection_id}`
