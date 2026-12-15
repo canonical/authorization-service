@@ -137,7 +137,7 @@ The service SHALL expose `GET /api/v1/roles`, `GET /api/v1/roles/{role_id}`, `PU
 - **THEN** `serve` rejects the request with HTTP `409 Conflict` / gRPC `AlreadyExists`
 
 #### Scenario: Allowing identical role names in different tenants
-- **WHEN** tenant `A` and tenant `B` each create a role named `editor` with distinct UUIDs
+- **WHEN** tenant `A` and tenant `B` each create a custom role named `support-agent` with distinct UUIDs
 - **THEN** `serve` stores both roles without conflict and `GET /api/v1/roles` for each tenant returns only that tenant's roles using cursor pagination
 
 #### Scenario: Denying role mutation by unauthorized caller
