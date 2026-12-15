@@ -2,7 +2,7 @@
 
 ## Context
 
-`cmd/serve.go` exposes `PermissionsService` and `envoy.service.auth.v3.Authorization` (`ExternalAuthzService`) on `:9091`. Internal services building filtered lists need to evaluate up to 50 OpenFGA tuples in one call without passing through Envoy HTTP rule mapping ([#145](https://github.com/canonical/authorization-service/issues/145)). `internal/integration/openfga/interfaces.go` already exposes `OpenFGAClientInterface.BatchCheck`.
+`cmd/serve.go` exposes `RebacManagementService` and `envoy.service.auth.v3.Authorization` (`ExternalAuthzService`) on `:9091`. Internal services building filtered lists need to evaluate up to 50 OpenFGA tuples in one call without passing through Envoy HTTP rule mapping ([#145](https://github.com/canonical/authorization-service/issues/145)). `internal/integration/openfga/interfaces.go` already exposes `OpenFGAClientInterface.BatchCheck`.
 
 ## Goals / Non-Goals
 
@@ -36,7 +36,7 @@ flowchart LR
 ### 1. New Service `AuthorizationCheckService` in `api/proto/v1/check.proto`
 - **Choice:** Define `service AuthorizationCheckService { rpc BatchCheck(BatchCheckRequest) returns (BatchCheckResponse); }` in `api/proto/v1/check.proto` (`package authorization.service.api.v1`, `option go_package = "github.com/canonical/authorization-service/api/proto/v1";`, rewritten by `buf.gen.yaml` managed mode to `api/v1`) without `google.api.http` annotations.
 - **Naming:** Use `subject` (rather than `user`) on `TupleKey` and `BatchCheckItem` to match `PermissionOperation.subject` in `api/proto/v1/messages.proto`.
-- **Rationale:** Keeps the Envoy contract untouched, avoids overloading `PermissionsService` (Valkey metadata caching), and keeps `BatchCheck` gRPC-only. `buf.gen.yaml` sets `generate_unbound_methods=true`, so `check.pb.gw.go` is generated, while `server/rest/gateway.go` does not register it and returns `404`.
+- **Rationale:** Keeps the Envoy contract untouched, separates raw OpenFGA checks from `RebacManagementService` (RBAC/ReBAC authoring), and keeps `BatchCheck` gRPC-only. Without `google.api.http` annotations or `generate_unbound_methods`, `buf` generates no grpc-gateway handler and `server/rest/gateway.go` returns `404`.
 
 ### 2. Positional Response with Internal Correlation IDs and `BatchCheckErrorCode`
 - **Choice:** `BatchCheckRequest` carries `repeated BatchCheckItem checks = 1` (`subject`, `relation`, `object`, `repeated TupleKey contextual_tuples`). `BatchCheckResponse` returns `repeated BatchCheckSingleResult results = 1` (`bool allowed`, `string error`, `BatchCheckErrorCode error_code`) in the exact order of `request.checks`. Internally, `BatchCheckService` sets OpenFGA `CorrelationId` to `"0"`, `"1"`, ..., `strconv.Itoa(i)` and maps `openfga.CheckError` to `INPUT_ERROR`, `INTERNAL_ERROR`, or `UNKNOWN`.

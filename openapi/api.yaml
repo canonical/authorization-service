@@ -1049,6 +1049,10 @@ security:
     - Bearer: []
 tags:
     - description: |-
+        AuthorizationCheckService exposes raw OpenFGA BatchCheck evaluation over gRPC
+        for trusted internal backend services.
+      name: AuthorizationCheckService
+    - description: |-
         RebacManagementService exposes domain-level ReBAC management over gRPC and
         the REST gateway (/api/v1/*). All endpoints authenticate an STS Bearer JWT,
         resolve an optional tenant scope, and authorize payloads before queueing

@@ -71,15 +71,15 @@ func TestBatchCheck_Integration(t *testing.T) {
 
 	_, err = fgaClient.Write(ctx).Body(client.ClientWriteRequest{
 		Writes: []client.ClientTupleKey{
-			{User: "user:u-alice", Relation: "viewer", Object: "generic-asset:doc-1"},
+			{User: "user:u-alice", Relation: "can_view", Object: "generic-asset:doc-1"},
 			{User: "group:g-eng#member", Relation: "assignee", Object: "role:r-eng"},
-			{User: "role:r-eng#assignee", Relation: "editor", Object: "generic-asset:doc-2"},
+			{User: "role:r-eng#assignee", Relation: "can_edit", Object: "generic-asset:doc-2"},
 		},
 	}).Execute()
 	require.NoError(t, err)
 
 	reg := metrics.NewRegistry()
-	extAuthz := authz.NewExternalAuthzService(nil, nil, nil, fgaClient, false, nil, suite.TestLogger, noop.NewTracerProvider().Tracer("test"))
+	extAuthz := authz.NewExternalAuthzService(nil, nil, nil, fgaClient, nil, suite.TestLogger, noop.NewTracerProvider().Tracer("test"))
 	batchSvc := authz.NewBatchCheckService(fgaClient, 10*time.Second, metrics.NewBatchCheckRecorder(reg), suite.TestLogger, noop.NewTracerProvider().Tracer("test"))
 
 	srv, err := grpcserver.NewServer(
@@ -103,13 +103,13 @@ func TestBatchCheck_Integration(t *testing.T) {
 		resp, err := checkClient.BatchCheck(ctx, &v1.BatchCheckRequest{
 			Checks: []*v1.BatchCheckItem{
 				// 0: direct allow
-				{Subject: "user:u-alice", Relation: "viewer", Object: "generic-asset:doc-1"},
+				{Subject: "user:u-alice", Relation: "can_view", Object: "generic-asset:doc-1"},
 				// 1: denied
-				{Subject: "user:u-alice", Relation: "editor", Object: "generic-asset:doc-1"},
+				{Subject: "user:u-alice", Relation: "can_edit", Object: "generic-asset:doc-1"},
 				// 2: allowed via contextual user -> group#member -> role#assignee -> generic-asset:doc-2
 				{
 					Subject:  "user:u-bob",
-					Relation: "editor",
+					Relation: "can_edit",
 					Object:   "generic-asset:doc-2",
 					ContextualTuples: []*v1.TupleKey{
 						{Subject: "user:u-bob", Relation: "member", Object: "group:g-eng"},
@@ -148,7 +148,7 @@ func TestBatchCheck_Integration(t *testing.T) {
 			}
 			checks50[i] = &v1.BatchCheckItem{
 				Subject:  "user:u-alice",
-				Relation: "viewer",
+				Relation: "can_view",
 				Object:   obj,
 			}
 		}
@@ -164,7 +164,7 @@ func TestBatchCheck_Integration(t *testing.T) {
 
 		checks51 := append(checks50, &v1.BatchCheckItem{
 			Subject:  "user:u-alice",
-			Relation: "viewer",
+			Relation: "can_view",
 			Object:   "generic-asset:doc-1",
 		})
 		_, err = checkClient.BatchCheck(ctx, &v1.BatchCheckRequest{Checks: checks51})
@@ -200,7 +200,7 @@ func TestBatchCheck_Integration(t *testing.T) {
 		defer func() { _ = unreachConn.Close() }()
 
 		_, err = v1.NewAuthorizationCheckServiceClient(unreachConn).BatchCheck(ctx, &v1.BatchCheckRequest{
-			Checks: []*v1.BatchCheckItem{{Subject: "user:u-alice", Relation: "viewer", Object: "generic-asset:doc-1"}},
+			Checks: []*v1.BatchCheckItem{{Subject: "user:u-alice", Relation: "can_view", Object: "generic-asset:doc-1"}},
 		})
 		require.Error(t, err)
 		assert.Equal(t, codes.Unavailable, status.Code(err))
@@ -238,7 +238,7 @@ func TestBatchCheck_Integration(t *testing.T) {
 		defer func() { _ = timeoutConn.Close() }()
 
 		_, err = v1.NewAuthorizationCheckServiceClient(timeoutConn).BatchCheck(ctx, &v1.BatchCheckRequest{
-			Checks: []*v1.BatchCheckItem{{Subject: "user:u-alice", Relation: "viewer", Object: "generic-asset:doc-1"}},
+			Checks: []*v1.BatchCheckItem{{Subject: "user:u-alice", Relation: "can_view", Object: "generic-asset:doc-1"}},
 		})
 		require.Error(t, err)
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
