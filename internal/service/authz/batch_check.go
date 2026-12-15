@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	openfga "github.com/openfga/go-sdk"
 	"github.com/openfga/go-sdk/client"
@@ -27,10 +28,14 @@ import (
 )
 
 const (
-	// MaxBatchCheckItems is OpenFGA's maximum number of checks per BatchCheck call.
+	// MaxBatchCheckItems is our per-request limit on checks in a single BatchCheck call.
 	MaxBatchCheckItems = 50
 	// MaxBatchCheckContextualTuples is OpenFGA's maximum number of contextual tuples per check item.
 	MaxBatchCheckContextualTuples = 100
+
+	maxSubjectBytes  = 512
+	maxObjectBytes   = 256
+	maxRelationChars = 50
 
 	defaultBatchCheckTimeout = 10 * time.Second
 )
@@ -39,17 +44,6 @@ const (
 type BatchCheckFGAClient interface {
 	BatchCheck(ctx context.Context) client.SdkClientBatchCheckRequestInterface
 }
-
-// BatchCheckMetrics is the observability seam for AuthorizationCheckService.BatchCheck.
-type BatchCheckMetrics interface {
-	RecordBatchCheck(result string, itemCount int, duration time.Duration)
-}
-
-// NoopBatchCheckMetrics is a BatchCheckMetrics implementation that records nothing.
-type NoopBatchCheckMetrics struct{}
-
-// RecordBatchCheck implements BatchCheckMetrics as a no-op.
-func (NoopBatchCheckMetrics) RecordBatchCheck(string, int, time.Duration) {}
 
 // BatchCheckServiceInterface defines the contract exposed by BatchCheckService.
 type BatchCheckServiceInterface interface {
@@ -116,27 +110,22 @@ func (s *BatchCheckService) BatchCheck(ctx context.Context, req *v1.BatchCheckRe
 	ctx, span := s.tracer.Start(ctx, "authz.BatchCheckService.BatchCheck")
 	defer span.End()
 
-	start := time.Now()
-
 	checks := req.GetChecks()
 	if len(checks) == 0 {
-		s.metrics.RecordBatchCheck("invalid_argument", 0, time.Since(start))
 		return nil, status.Errorf(codes.InvalidArgument, "checks must contain between 1 and %d items", MaxBatchCheckItems)
 	}
 	if len(checks) > MaxBatchCheckItems {
-		s.metrics.RecordBatchCheck("invalid_argument", len(checks), time.Since(start))
 		return nil, status.Errorf(codes.InvalidArgument, "checks count %d exceeds maximum of %d", len(checks), MaxBatchCheckItems)
 	}
 
 	fgaChecks, err := buildFGABatchCheckItems(checks)
 	if err != nil {
-		s.metrics.RecordBatchCheck("invalid_argument", len(checks), time.Since(start))
 		s.logger.DebugContext(ctx, "Rejected invalid BatchCheck request", "check_count", len(checks), "error", err)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	if s.fga == nil {
-		s.metrics.RecordBatchCheck("openfga_error", len(checks), time.Since(start))
+		s.metrics.IncBackendError("openfga_error")
 		s.logger.ErrorContext(ctx, "OpenFGA client is nil in BatchCheckService")
 		return nil, status.Error(codes.Internal, "authorization backend is not configured")
 	}
@@ -144,76 +133,105 @@ func (s *BatchCheckService) BatchCheck(ctx context.Context, req *v1.BatchCheckRe
 	fgaCtx, cancel := context.WithTimeout(ctx, s.fgaTimeout)
 	defer cancel()
 
+	fgaStart := time.Now()
 	resp, err := s.fga.
 		BatchCheck(fgaCtx).
 		Body(client.ClientBatchCheckRequest{Checks: fgaChecks}).
 		Execute()
+	s.metrics.ObserveOpenFGACheck(time.Since(fgaStart))
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(fgaCtx.Err(), context.DeadlineExceeded) {
-			s.metrics.RecordBatchCheck("timeout", len(checks), time.Since(start))
+			s.metrics.IncBackendError("timeout")
 			s.logger.WarnContext(ctx, "OpenFGA BatchCheck timed out", "check_count", len(checks), "error", err)
 			return nil, status.Error(codes.DeadlineExceeded, "authorization check timed out")
 		}
 		if errors.Is(err, context.Canceled) {
-			s.metrics.RecordBatchCheck("openfga_error", len(checks), time.Since(start))
-			s.logger.WarnContext(ctx, "OpenFGA BatchCheck canceled", "check_count", len(checks), "error", err)
+			s.metrics.IncBackendError("canceled")
+			s.logger.DebugContext(ctx, "OpenFGA BatchCheck canceled", "check_count", len(checks), "error", err)
 			return nil, status.Error(codes.Canceled, "authorization check canceled")
 		}
-		s.metrics.RecordBatchCheck("openfga_error", len(checks), time.Since(start))
+		var validationErr openfga.FgaApiValidationError
+		if errors.As(err, &validationErr) {
+			s.metrics.IncBackendError("invalid_argument")
+			s.logger.WarnContext(ctx, "OpenFGA BatchCheck rejected invalid input", "check_count", len(checks), "error", err)
+			return nil, status.Error(codes.InvalidArgument, "invalid authorization check input")
+		}
+		s.metrics.IncBackendError("openfga_error")
 		s.logger.ErrorContext(ctx, "OpenFGA BatchCheck failed", "check_count", len(checks), "error", err)
 		return nil, status.Error(codes.Unavailable, "authorization backend unavailable")
 	}
 
 	if resp == nil {
-		s.metrics.RecordBatchCheck("openfga_error", len(checks), time.Since(start))
+		s.metrics.IncBackendError("openfga_error")
 		s.logger.ErrorContext(ctx, "OpenFGA BatchCheck returned nil response", "check_count", len(checks))
 		return nil, status.Error(codes.Internal, "authorization backend returned no results")
 	}
 
 	resultsMap, ok := resp.GetResultOk()
 	if !ok || resultsMap == nil {
-		s.metrics.RecordBatchCheck("openfga_error", len(checks), time.Since(start))
+		s.metrics.IncBackendError("openfga_error")
 		s.logger.ErrorContext(ctx, "OpenFGA BatchCheck returned empty result map", "check_count", len(checks))
 		return nil, status.Error(codes.Internal, "authorization backend returned no results")
 	}
 
+	var allowedCount, deniedCount, errCount int
 	results := make([]*v1.BatchCheckSingleResult, len(checks))
 	for i := range checks {
 		itemRes, exists := (*resultsMap)[strconv.Itoa(i)]
 		if !exists {
+			errCount++
+			s.logger.WarnContext(ctx, "OpenFGA BatchCheck item missing result", "index", i)
 			results[i] = &v1.BatchCheckSingleResult{
-				Allowed: false,
-				Error:   "missing result from authorization backend",
+				Allowed:   false,
+				Error:     "missing result from authorization backend",
+				ErrorCode: v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNKNOWN,
 			}
 			continue
 		}
 		if itemRes.HasError() {
+			errCount++
+			msg, errCode := formatOpenFGACheckError(itemRes.GetError())
+			s.logger.WarnContext(ctx, "OpenFGA BatchCheck item returned error", "index", i, "error_code", errCode.String(), "error", msg)
 			results[i] = &v1.BatchCheckSingleResult{
-				Allowed: false,
-				Error:   formatOpenFGACheckError(itemRes.GetError()),
+				Allowed:   false,
+				Error:     msg,
+				ErrorCode: errCode,
 			}
 			continue
 		}
 		allowed, ok := itemRes.GetAllowedOk()
 		if !ok || allowed == nil {
+			errCount++
+			s.logger.WarnContext(ctx, "OpenFGA BatchCheck item missing decision", "index", i)
 			results[i] = &v1.BatchCheckSingleResult{
-				Allowed: false,
-				Error:   "missing decision from authorization backend",
+				Allowed:   false,
+				Error:     "missing decision from authorization backend",
+				ErrorCode: v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNKNOWN,
 			}
 			continue
+		}
+		if *allowed {
+			allowedCount++
+		} else {
+			deniedCount++
 		}
 		results[i] = &v1.BatchCheckSingleResult{
 			Allowed: *allowed,
 		}
 	}
 
-	s.metrics.RecordBatchCheck("ok", len(checks), time.Since(start))
-	s.logger.DebugContext(ctx, "BatchCheck completed", "check_count", len(checks))
+	s.metrics.RecordBatchItems(allowedCount, deniedCount, errCount)
+	s.logger.DebugContext(ctx, "BatchCheck completed",
+		"check_count", len(checks),
+		"allowed_count", allowedCount,
+		"denied_count", deniedCount,
+		"error_count", errCount,
+	)
 	return &v1.BatchCheckResponse{Results: results}, nil
 }
 
 type contextualTupleKey struct {
-	user     string
+	subject  string
 	relation string
 	object   string
 }
@@ -224,8 +242,8 @@ func buildFGABatchCheckItems(checks []*v1.BatchCheckItem) ([]client.ClientBatchC
 		if check == nil {
 			return nil, fmt.Errorf("checks[%d] must not be nil", i)
 		}
-		if err := validateCheckSubject(check.GetUser()); err != nil {
-			return nil, fmt.Errorf("checks[%d].user: %w", i, err)
+		if err := validateCheckSubject(check.GetSubject()); err != nil {
+			return nil, fmt.Errorf("checks[%d].subject: %w", i, err)
 		}
 		if err := validateCheckRelation(check.GetRelation()); err != nil {
 			return nil, fmt.Errorf("checks[%d].relation: %w", i, err)
@@ -239,19 +257,12 @@ func buildFGABatchCheckItems(checks []*v1.BatchCheckItem) ([]client.ClientBatchC
 			return nil, err
 		}
 
-		var checkCtx *map[string]any
-		if st := check.GetContext(); st != nil && len(st.GetFields()) > 0 {
-			m := st.AsMap()
-			checkCtx = &m
-		}
-
 		items[i] = client.ClientBatchCheckItem{
-			User:             check.GetUser(),
+			User:             check.GetSubject(),
 			Relation:         check.GetRelation(),
 			Object:           check.GetObject(),
 			CorrelationId:    strconv.Itoa(i),
 			ContextualTuples: contextual,
-			Context:          checkCtx,
 		}
 	}
 	return items, nil
@@ -270,12 +281,12 @@ func buildCheckContextualTuples(checkIdx int, raw []*v1.TupleKey) ([]client.Clie
 		if tuple == nil {
 			return nil, fmt.Errorf("checks[%d].contextual_tuples[%d] must not be nil", checkIdx, j)
 		}
-		user := tuple.GetUser()
+		subject := tuple.GetSubject()
 		relation := tuple.GetRelation()
 		object := tuple.GetObject()
 
-		if err := validateCheckSubject(user); err != nil {
-			return nil, fmt.Errorf("checks[%d].contextual_tuples[%d].user: %w", checkIdx, j, err)
+		if err := validateCheckSubject(subject); err != nil {
+			return nil, fmt.Errorf("checks[%d].contextual_tuples[%d].subject: %w", checkIdx, j, err)
 		}
 		if err := validateCheckRelation(relation); err != nil {
 			return nil, fmt.Errorf("checks[%d].contextual_tuples[%d].relation: %w", checkIdx, j, err)
@@ -284,7 +295,7 @@ func buildCheckContextualTuples(checkIdx int, raw []*v1.TupleKey) ([]client.Clie
 			return nil, fmt.Errorf("checks[%d].contextual_tuples[%d].object: %w", checkIdx, j, err)
 		}
 
-		key := contextualTupleKey{user: user, relation: relation, object: object}
+		key := contextualTupleKey{subject: subject, relation: relation, object: object}
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -293,7 +304,7 @@ func buildCheckContextualTuples(checkIdx int, raw []*v1.TupleKey) ([]client.Clie
 		}
 		seen[key] = struct{}{}
 		contextual = append(contextual, client.ClientContextualTupleKey{
-			User:     user,
+			User:     subject,
 			Relation: relation,
 			Object:   object,
 		})
@@ -303,12 +314,14 @@ func buildCheckContextualTuples(checkIdx int, raw []*v1.TupleKey) ([]client.Clie
 }
 
 func validateCheckSubject(v string) error {
-	if v == "" || hasSpaceOrControl(v) {
-		return fmt.Errorf("%q is not in \"type:id\" or \"type:id#relation\" form", v)
+	if v == "" || len(v) > maxSubjectBytes || hasSpaceOrControl(v) {
+		return fmt.Errorf("%q must be a non-empty \"type:id\" or \"type:id#relation\" up to %d bytes", v, maxSubjectBytes)
 	}
 	base, rel, hasRel := strings.Cut(v, "#")
-	if hasRel && (rel == "" || strings.ContainsAny(rel, ":#")) {
-		return fmt.Errorf("%q has an invalid userset relation", v)
+	if hasRel {
+		if err := validateCheckRelation(rel); err != nil {
+			return fmt.Errorf("%q has an invalid userset relation: %w", v, err)
+		}
 	}
 	typ, id, ok := strings.Cut(base, ":")
 	if !ok || typ == "" || id == "" || strings.Contains(typ, "#") {
@@ -318,15 +331,15 @@ func validateCheckSubject(v string) error {
 }
 
 func validateCheckRelation(v string) error {
-	if v == "" || hasSpaceOrControl(v) || strings.ContainsAny(v, ":#") {
-		return fmt.Errorf("%q must be a non-empty relation name", v)
+	if v == "" || utf8.RuneCountInString(v) > maxRelationChars || hasSpaceOrControl(v) || strings.ContainsAny(v, ":#@") {
+		return fmt.Errorf("%q must be a non-empty relation name up to %d characters without ':', '#', or '@'", v, maxRelationChars)
 	}
 	return nil
 }
 
 func validateCheckObject(v string) error {
-	if v == "" || hasSpaceOrControl(v) || strings.Contains(v, "#") {
-		return fmt.Errorf("%q is not in \"type:id\" form", v)
+	if v == "" || len(v) > maxObjectBytes || hasSpaceOrControl(v) || strings.Contains(v, "#") {
+		return fmt.Errorf("%q must be a non-empty \"type:id\" up to %d bytes", v, maxObjectBytes)
 	}
 	typ, id, ok := strings.Cut(v, ":")
 	if !ok || typ == "" || id == "" {
@@ -344,15 +357,22 @@ func hasSpaceOrControl(s string) bool {
 	return false
 }
 
-func formatOpenFGACheckError(err openfga.CheckError) string {
+func formatOpenFGACheckError(err openfga.CheckError) (string, v1.BatchCheckErrorCode) {
+	code := v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNKNOWN
+	if err.HasInputError() {
+		code = v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_INPUT_ERROR
+	} else if err.HasInternalError() {
+		code = v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_INTERNAL_ERROR
+	}
+
 	if msg := err.GetMessage(); msg != "" {
-		return msg
+		return msg, code
 	}
 	if err.HasInputError() {
-		return fmt.Sprintf("input error: %s", err.GetInputError())
+		return fmt.Sprintf("input error: %s", err.GetInputError()), code
 	}
 	if err.HasInternalError() {
-		return fmt.Sprintf("internal error: %s", err.GetInternalError())
+		return fmt.Sprintf("internal error: %s", err.GetInternalError()), code
 	}
-	return "unknown OpenFGA check error"
+	return "unknown OpenFGA check error", code
 }

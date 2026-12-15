@@ -11,32 +11,47 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
-func TestBatchCheckRecorder_RecordBatchCheck(t *testing.T) {
+func TestBatchCheckRecorder(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	m := NewBatchCheckRecorder(reg)
 
-	m.RecordBatchCheck("ok", 12, 50*time.Millisecond)
-	m.RecordBatchCheck("invalid_argument", 51, 2*time.Millisecond)
-	m.RecordBatchCheck("openfga_error", 5, 25*time.Millisecond)
-	m.RecordBatchCheck("timeout", 3, 100*time.Millisecond)
+	m.ObserveOpenFGACheck(40 * time.Millisecond)
+	m.ObserveOpenFGACheck(60 * time.Millisecond)
 
-	for _, res := range []string{"ok", "invalid_argument", "openfga_error", "timeout"} {
-		if got := testutil.ToFloat64(m.requestsTotal.WithLabelValues(res)); got != 1 {
-			t.Errorf("requestsTotal{%s} = %v, want 1", res, got)
-		}
+	fgaSnap := histogramSnapshot(t, m.openFGACheckTime)
+	if fgaSnap.GetSampleCount() != 2 {
+		t.Errorf("openFGACheckTime sample count = %d, want 2", fgaSnap.GetSampleCount())
 	}
 
-	durSnap := histogramSnapshot(t, m.duration)
-	if durSnap.GetSampleCount() != 4 {
-		t.Errorf("duration sample count = %d, want 4", durSnap.GetSampleCount())
-	}
+	m.RecordBatchItems(3, 2, 1)
+	m.RecordBatchItems(1, 0, 0)
 
-	// Only executed batches (excluding invalid_argument) are recorded in items histogram.
 	itemsSnap := histogramSnapshot(t, m.items)
-	if itemsSnap.GetSampleCount() != 3 {
-		t.Errorf("items sample count = %d, want 3", itemsSnap.GetSampleCount())
+	if itemsSnap.GetSampleCount() != 2 {
+		t.Errorf("items sample count = %d, want 2", itemsSnap.GetSampleCount())
 	}
-	if got, want := itemsSnap.GetSampleSum(), float64(12+5+3); got != want {
+	if got, want := itemsSnap.GetSampleSum(), float64(7); got != want {
 		t.Errorf("items sample sum = %v, want %v", got, want)
+	}
+
+	if got := testutil.ToFloat64(m.itemsTotal.WithLabelValues("allowed")); got != 4 {
+		t.Errorf("itemsTotal{allowed} = %v, want 4", got)
+	}
+	if got := testutil.ToFloat64(m.itemsTotal.WithLabelValues("denied")); got != 2 {
+		t.Errorf("itemsTotal{denied} = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(m.itemsTotal.WithLabelValues("error")); got != 1 {
+		t.Errorf("itemsTotal{error} = %v, want 1", got)
+	}
+
+	m.IncBackendError("timeout")
+	m.IncBackendError("canceled")
+	m.IncBackendError("invalid_argument")
+	m.IncBackendError("openfga_error")
+
+	for _, reason := range []string{"timeout", "canceled", "invalid_argument", "openfga_error"} {
+		if got := testutil.ToFloat64(m.backendErrorsTotal.WithLabelValues(reason)); got != 1 {
+			t.Errorf("backendErrorsTotal{%s} = %v, want 1", reason, got)
+		}
 	}
 }

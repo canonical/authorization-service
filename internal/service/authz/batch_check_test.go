@@ -1,15 +1,16 @@
 // Copyright 2026 Canonical Ltd.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//go:generate mockgen -source=./batch_check.go -destination=mocks/mock_batch_check.go -package=authz BatchCheckFGAClient,BatchCheckMetrics
-
 package authz
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,7 +23,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/structpb"
 
 	v1 "github.com/canonical/authorization-service/api/v1"
 	authz "github.com/canonical/authorization-service/internal/service/authz/mocks"
@@ -32,7 +32,7 @@ func TestBatchCheckService_Register(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
-	svc := NewBatchCheckService(authz.NewMockBatchCheckFGAClient(ctrl), 5*time.Second, nil, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
+	svc := NewBatchCheckService(authz.NewMockOpenFGAClientInterface(ctrl), 5*time.Second, nil, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 	srv := grpc.NewServer()
 	svc.Register(srv)
 
@@ -41,307 +41,342 @@ func TestBatchCheckService_Register(t *testing.T) {
 	assert.True(t, ok, "AuthorizationCheckService must be registered")
 }
 
-func TestBatchCheckService_HappyPathAndPositionalReassembly(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockFGA := authz.NewMockBatchCheckFGAClient(ctrl)
-	mockMetrics := authz.NewMockBatchCheckMetrics(ctrl)
-
-	resultMap := map[string]openfga.BatchCheckSingleResult{
-		"2": {Allowed: boolPtr(true)},
-		"0": {Allowed: boolPtr(true)},
-		"1": {Allowed: boolPtr(false)},
-	}
-	batchReqMock := &mockBatchCheckRequest{
-		response: &openfga.BatchCheckResponse{Result: &resultMap},
-	}
-
-	var capturedDeadline bool
-	mockFGA.EXPECT().
-		BatchCheck(gomock.Any()).
-		DoAndReturn(func(ctx context.Context) client.SdkClientBatchCheckRequestInterface {
-			_, capturedDeadline = ctx.Deadline()
-			return batchReqMock
-		}).
-		Times(1)
-	mockMetrics.EXPECT().RecordBatchCheck("ok", 3, gomock.Any()).Times(1)
-
-	svc := NewBatchCheckService(mockFGA, 2*time.Second, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
-
-	resp, err := svc.BatchCheck(context.Background(), &v1.BatchCheckRequest{
-		Checks: []*v1.BatchCheckItem{
-			{User: "user:u1", Relation: "viewer", Object: "document:d1"},
-			{User: "user:u1", Relation: "editor", Object: "document:d1"},
-			{User: "group:g1#member", Relation: "assignee", Object: "role:r1"},
-		},
-	})
-	require.NoError(t, err)
-	assert.True(t, capturedDeadline, "expected explicit OpenFGA timeout deadline on context")
-	require.Len(t, resp.GetResults(), 3)
-
-	assert.Equal(t, &v1.BatchCheckSingleResult{Allowed: true}, resp.GetResults()[0])
-	assert.Equal(t, &v1.BatchCheckSingleResult{Allowed: false}, resp.GetResults()[1])
-	assert.Equal(t, &v1.BatchCheckSingleResult{Allowed: true}, resp.GetResults()[2])
-
-	require.NotNil(t, batchReqMock.body)
-	require.Len(t, batchReqMock.body.Checks, 3)
-	assert.Equal(t, "0", batchReqMock.body.Checks[0].CorrelationId)
-	assert.Equal(t, "1", batchReqMock.body.Checks[1].CorrelationId)
-	assert.Equal(t, "2", batchReqMock.body.Checks[2].CorrelationId)
-	assert.Equal(t, "group:g1#member", batchReqMock.body.Checks[2].User)
-}
-
-func TestBatchCheckService_Max50ItemsAllowed(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockFGA := authz.NewMockBatchCheckFGAClient(ctrl)
-	mockMetrics := authz.NewMockBatchCheckMetrics(ctrl)
-
-	checks := make([]*v1.BatchCheckItem, MaxBatchCheckItems)
-	resultMap := make(map[string]openfga.BatchCheckSingleResult, MaxBatchCheckItems)
-	for i := range checks {
-		checks[i] = &v1.BatchCheckItem{
-			User:     "user:u1",
+func TestBatchCheckService_BatchCheck(t *testing.T) {
+	checks50 := make([]*v1.BatchCheckItem, MaxBatchCheckItems)
+	resultMap50 := make(map[string]openfga.BatchCheckSingleResult, MaxBatchCheckItems)
+	wantResults50 := make([]*v1.BatchCheckSingleResult, MaxBatchCheckItems)
+	for i := range checks50 {
+		checks50[i] = &v1.BatchCheckItem{
+			Subject:  "user:u1",
 			Relation: "viewer",
 			Object:   fmt.Sprintf("document:doc-%d", i),
 		}
-		resultMap[strconv.Itoa(i)] = openfga.BatchCheckSingleResult{Allowed: boolPtr(i%2 == 0)}
-	}
-	batchReqMock := &mockBatchCheckRequest{
-		response: &openfga.BatchCheckResponse{Result: &resultMap},
-	}
-
-	mockFGA.EXPECT().BatchCheck(gomock.Any()).Return(batchReqMock).Times(1)
-	mockMetrics.EXPECT().RecordBatchCheck("ok", MaxBatchCheckItems, gomock.Any()).Times(1)
-
-	svc := NewBatchCheckService(mockFGA, 5*time.Second, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
-	resp, err := svc.BatchCheck(context.Background(), &v1.BatchCheckRequest{Checks: checks})
-	require.NoError(t, err)
-	require.Len(t, resp.GetResults(), MaxBatchCheckItems)
-	for i, res := range resp.GetResults() {
-		assert.Equal(t, i%2 == 0, res.GetAllowed())
-		assert.Empty(t, res.GetError())
-	}
-}
-
-func TestBatchCheckService_ContextualTuplesDedupAndConditionContext(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockFGA := authz.NewMockBatchCheckFGAClient(ctrl)
-	mockMetrics := authz.NewMockBatchCheckMetrics(ctrl)
-
-	resultMap := map[string]openfga.BatchCheckSingleResult{
-		"0": {Allowed: boolPtr(true)},
-		"1": {Allowed: boolPtr(false)},
-	}
-	batchReqMock := &mockBatchCheckRequest{
-		response: &openfga.BatchCheckResponse{Result: &resultMap},
+		allowed := i%2 == 0
+		resultMap50[strconv.Itoa(i)] = openfga.BatchCheckSingleResult{Allowed: boolPtr(allowed)}
+		wantResults50[i] = &v1.BatchCheckSingleResult{Allowed: allowed}
 	}
 
-	mockFGA.EXPECT().BatchCheck(gomock.Any()).Return(batchReqMock).Times(1)
-	mockMetrics.EXPECT().RecordBatchCheck("ok", 2, gomock.Any()).Times(1)
-
-	condCtx, err := structpb.NewStruct(map[string]any{
-		"email":      "alice@example.com",
-		"ip_allowed": true,
+	checks51 := append(append([]*v1.BatchCheckItem(nil), checks50...), &v1.BatchCheckItem{
+		Subject: "user:u1", Relation: "viewer", Object: "document:extra",
 	})
-	require.NoError(t, err)
-	emptyCtx, err := structpb.NewStruct(map[string]any{})
-	require.NoError(t, err)
 
-	svc := NewBatchCheckService(mockFGA, 5*time.Second, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
-	resp, err := svc.BatchCheck(context.Background(), &v1.BatchCheckRequest{
-		Checks: []*v1.BatchCheckItem{
-			{
-				User:     "user:u1",
-				Relation: "viewer",
-				Object:   "document:d1",
-				ContextualTuples: []*v1.TupleKey{
-					{User: "user:u1", Relation: "member", Object: "group:g1"},
-					{User: "user:u1", Relation: "member", Object: "group:g2"},
-					{User: "user:u1", Relation: "member", Object: "group:g1"}, // duplicate
-				},
-				Context: condCtx,
-			},
-			{
-				User:     "user:u2",
-				Relation: "viewer",
-				Object:   "document:d2",
-				Context:  emptyCtx,
-			},
-		},
-	})
-	require.NoError(t, err)
-	require.Len(t, resp.GetResults(), 2)
-	assert.True(t, resp.GetResults()[0].GetAllowed())
-	assert.False(t, resp.GetResults()[1].GetAllowed())
-
-	require.NotNil(t, batchReqMock.body)
-	require.Len(t, batchReqMock.body.Checks, 2)
-
-	// Verify deduplication preserved first-seen order and forwarded condition context.
-	item0 := batchReqMock.body.Checks[0]
-	assert.Equal(t, []client.ClientContextualTupleKey{
-		{User: "user:u1", Relation: "member", Object: "group:g1"},
-		{User: "user:u1", Relation: "member", Object: "group:g2"},
-	}, item0.ContextualTuples)
-	require.NotNil(t, item0.Context)
-	assert.Equal(t, "alice@example.com", (*item0.Context)["email"])
-	assert.Equal(t, true, (*item0.Context)["ip_allowed"])
-
-	// Empty Struct leaves Context nil.
-	assert.Nil(t, batchReqMock.body.Checks[1].Context)
-}
-
-func TestBatchCheckService_100UniqueAfterDeduplicationAllowed(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockFGA := authz.NewMockBatchCheckFGAClient(ctrl)
-	mockMetrics := authz.NewMockBatchCheckMetrics(ctrl)
-
-	contextual := make([]*v1.TupleKey, 0, MaxBatchCheckContextualTuples+2)
+	contextual100PlusDupes := make([]*v1.TupleKey, 0, MaxBatchCheckContextualTuples+2)
 	for i := range MaxBatchCheckContextualTuples {
-		contextual = append(contextual, &v1.TupleKey{
-			User:     "user:u1",
+		contextual100PlusDupes = append(contextual100PlusDupes, &v1.TupleKey{
+			Subject:  "user:u1",
 			Relation: "member",
 			Object:   fmt.Sprintf("group:g-%d", i),
 		})
 	}
-	// Duplicate entries should be deduplicated before checking the 100-tuple cap.
-	contextual = append(contextual,
-		&v1.TupleKey{User: "user:u1", Relation: "member", Object: "group:g-0"},
-		&v1.TupleKey{User: "user:u1", Relation: "member", Object: "group:g-1"},
+	contextual100PlusDupes = append(contextual100PlusDupes,
+		&v1.TupleKey{Subject: "user:u1", Relation: "member", Object: "group:g-0"},
+		&v1.TupleKey{Subject: "user:u1", Relation: "member", Object: "group:g-1"},
 	)
 
-	resultMap := map[string]openfga.BatchCheckSingleResult{
-		"0": {Allowed: boolPtr(true)},
-	}
-	batchReqMock := &mockBatchCheckRequest{
-		response: &openfga.BatchCheckResponse{Result: &resultMap},
-	}
-
-	mockFGA.EXPECT().BatchCheck(gomock.Any()).Return(batchReqMock).Times(1)
-	mockMetrics.EXPECT().RecordBatchCheck("ok", 1, gomock.Any()).Times(1)
-
-	svc := NewBatchCheckService(mockFGA, 5*time.Second, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
-	resp, err := svc.BatchCheck(context.Background(), &v1.BatchCheckRequest{
-		Checks: []*v1.BatchCheckItem{
-			{
-				User:             "user:u1",
-				Relation:         "viewer",
-				Object:           "document:d1",
-				ContextualTuples: contextual,
-			},
-		},
+	contextual101 := append(append([]*v1.TupleKey(nil), contextual100PlusDupes[:MaxBatchCheckContextualTuples]...), &v1.TupleKey{
+		Subject: "user:u1", Relation: "member", Object: "group:g-overflow",
 	})
-	require.NoError(t, err)
-	require.Len(t, resp.GetResults(), 1)
-	assert.True(t, resp.GetResults()[0].GetAllowed())
-	assert.Len(t, batchReqMock.body.Checks[0].ContextualTuples, MaxBatchCheckContextualTuples)
-}
 
-func TestBatchCheckService_PartialItemErrorIsolation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockFGA := authz.NewMockBatchCheckFGAClient(ctrl)
-	mockMetrics := authz.NewMockBatchCheckMetrics(ctrl)
+	tooLongSubject := "user:" + strings.Repeat("a", maxSubjectBytes)
+	tooLongObject := "document:" + strings.Repeat("a", maxObjectBytes)
+	tooLongRelation := strings.Repeat("r", maxRelationChars+1)
 
 	errMsg := "relation 'unknown_rel' not found on type 'document'"
+	internalErrMsg := "storage timeout"
 	inputCode := openfga.ERRORCODE_VALIDATION_ERROR
-	resultMap := map[string]openfga.BatchCheckSingleResult{
-		"0": {Allowed: boolPtr(true)},
-		"1": {
-			Allowed: boolPtr(true), // even if OpenFGA somehow left Allowed set, HasError forces allowed=false
-			Error: &openfga.CheckError{
-				InputError: &inputCode,
-				Message:    &errMsg,
+	internalCode := openfga.INTERNALERRORCODE_INTERNAL_ERROR
+
+	type testCase struct {
+		name       string
+		fgaTimeout time.Duration
+		nilFGA     bool
+		req        *v1.BatchCheckRequest
+		setupMocks func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics)
+		wantCode   codes.Code
+		wantResp   *v1.BatchCheckResponse
+	}
+
+	cases := []testCase{
+		{
+			name:       "happy path positional reassembly and configured timeout",
+			fgaTimeout: 2 * time.Second,
+			req: &v1.BatchCheckRequest{
+				Checks: []*v1.BatchCheckItem{
+					{Subject: "user:u1", Relation: "viewer", Object: "document:d1"},
+					{Subject: "user:u1", Relation: "editor", Object: "document:d1"},
+					{Subject: "group:g1#member", Relation: "assignee", Object: "role:r1"},
+				},
+			},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				resultMap := map[string]openfga.BatchCheckSingleResult{
+					"2": {Allowed: boolPtr(true)},
+					"0": {Allowed: boolPtr(true)},
+					"1": {Allowed: boolPtr(false)},
+				}
+				reqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+				fga.EXPECT().BatchCheck(gomock.Any()).DoAndReturn(func(ctx context.Context) client.SdkClientBatchCheckRequestInterface {
+					deadline, ok := ctx.Deadline()
+					require.True(t, ok, "expected deadline on OpenFGA context")
+					remaining := time.Until(deadline)
+					assert.Greater(t, remaining, 1500*time.Millisecond)
+					assert.LessOrEqual(t, remaining, 2100*time.Millisecond)
+					return reqMock
+				}).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().RecordBatchItems(2, 1, 0).Times(1)
+				t.Cleanup(func() {
+					require.NotNil(t, reqMock.body)
+					require.Len(t, reqMock.body.Checks, 3)
+					assert.Equal(t, "0", reqMock.body.Checks[0].CorrelationId)
+					assert.Equal(t, "1", reqMock.body.Checks[1].CorrelationId)
+					assert.Equal(t, "2", reqMock.body.Checks[2].CorrelationId)
+					assert.Equal(t, "group:g1#member", reqMock.body.Checks[2].User)
+				})
+			},
+			wantCode: codes.OK,
+			wantResp: &v1.BatchCheckResponse{
+				Results: []*v1.BatchCheckSingleResult{
+					{Allowed: true},
+					{Allowed: false},
+					{Allowed: true},
+				},
 			},
 		},
-		"2": {
-			Error: &openfga.CheckError{
-				InputError: &inputCode,
+		{
+			name:       "50 checks allowed",
+			fgaTimeout: 5 * time.Second,
+			req:        &v1.BatchCheckRequest{Checks: checks50},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				reqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap50}}
+				fga.EXPECT().BatchCheck(gomock.Any()).Return(reqMock).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().RecordBatchItems(25, 25, 0).Times(1)
+			},
+			wantCode: codes.OK,
+			wantResp: &v1.BatchCheckResponse{Results: wantResults50},
+		},
+		{
+			name:       "contextual tuples deduplicated before 100 cap",
+			fgaTimeout: 5 * time.Second,
+			req: &v1.BatchCheckRequest{
+				Checks: []*v1.BatchCheckItem{
+					{
+						Subject:          "user:u1",
+						Relation:         "viewer",
+						Object:           "document:d1",
+						ContextualTuples: contextual100PlusDupes,
+					},
+				},
+			},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				resultMap := map[string]openfga.BatchCheckSingleResult{"0": {Allowed: boolPtr(true)}}
+				reqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+				fga.EXPECT().BatchCheck(gomock.Any()).Return(reqMock).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().RecordBatchItems(1, 0, 0).Times(1)
+				t.Cleanup(func() {
+					require.NotNil(t, reqMock.body)
+					require.Len(t, reqMock.body.Checks, 1)
+					assert.Len(t, reqMock.body.Checks[0].ContextualTuples, MaxBatchCheckContextualTuples)
+					assert.Equal(t, "group:g-0", reqMock.body.Checks[0].ContextualTuples[0].Object)
+					assert.Equal(t, "group:g-99", reqMock.body.Checks[0].ContextualTuples[99].Object)
+				})
+			},
+			wantCode: codes.OK,
+			wantResp: &v1.BatchCheckResponse{Results: []*v1.BatchCheckSingleResult{{Allowed: true}}},
+		},
+		{
+			name:       "partial per-item error isolation and missing decision",
+			fgaTimeout: 5 * time.Second,
+			req: &v1.BatchCheckRequest{
+				Checks: []*v1.BatchCheckItem{
+					{Subject: "user:u1", Relation: "viewer", Object: "document:d1"},
+					{Subject: "user:u1", Relation: "unknown_rel", Object: "document:d1"},
+					{Subject: "user:u1", Relation: "bad_rel", Object: "document:d1"},
+					{Subject: "user:u1", Relation: "err_rel", Object: "document:d1"},
+					{Subject: "user:u1", Relation: "viewer", Object: "document:d2"},
+					{Subject: "user:u1", Relation: "viewer", Object: "document:d3"},
+				},
+			},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				resultMap := map[string]openfga.BatchCheckSingleResult{
+					"0": {Allowed: boolPtr(true)},
+					"1": {
+						Allowed: boolPtr(true),
+						Error:   &openfga.CheckError{InputError: &inputCode, Message: &errMsg},
+					},
+					"2": {
+						Error: &openfga.CheckError{InputError: &inputCode},
+					},
+					"3": {
+						Error: &openfga.CheckError{InternalError: &internalCode, Message: &internalErrMsg},
+					},
+					// "4" omitted from response map
+					"5": {}, // Allowed nil and Error nil
+				}
+				reqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
+				fga.EXPECT().BatchCheck(gomock.Any()).Return(reqMock).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().RecordBatchItems(1, 0, 5).Times(1)
+			},
+			wantCode: codes.OK,
+			wantResp: &v1.BatchCheckResponse{
+				Results: []*v1.BatchCheckSingleResult{
+					{Allowed: true},
+					{Allowed: false, Error: errMsg, ErrorCode: v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_INPUT_ERROR},
+					{Allowed: false, Error: "input error: validation_error", ErrorCode: v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_INPUT_ERROR},
+					{Allowed: false, Error: internalErrMsg, ErrorCode: v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_INTERNAL_ERROR},
+					{Allowed: false, Error: "missing result from authorization backend", ErrorCode: v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNKNOWN},
+					{Allowed: false, Error: "missing decision from authorization backend", ErrorCode: v1.BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNKNOWN},
+				},
 			},
 		},
-		// "3" intentionally missing to verify defensive fallback
-	}
-	batchReqMock := &mockBatchCheckRequest{
-		response: &openfga.BatchCheckResponse{Result: &resultMap},
-	}
-
-	mockFGA.EXPECT().BatchCheck(gomock.Any()).Return(batchReqMock).Times(1)
-	mockMetrics.EXPECT().RecordBatchCheck("ok", 4, gomock.Any()).Times(1)
-
-	svc := NewBatchCheckService(mockFGA, 5*time.Second, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
-	resp, err := svc.BatchCheck(context.Background(), &v1.BatchCheckRequest{
-		Checks: []*v1.BatchCheckItem{
-			{User: "user:u1", Relation: "viewer", Object: "document:d1"},
-			{User: "user:u1", Relation: "unknown_rel", Object: "document:d1"},
-			{User: "user:u1", Relation: "bad_rel", Object: "document:d1"},
-			{User: "user:u1", Relation: "viewer", Object: "document:d2"},
+		{
+			name:       "OpenFGA validation error maps to InvalidArgument",
+			fgaTimeout: 5 * time.Second,
+			req:        &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:d1"}}},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				apiErr := openfga.NewFgaApiValidationError("BatchCheck", nil, &http.Response{StatusCode: http.StatusBadRequest, Request: httptest.NewRequest(http.MethodPost, "http://localhost:8081/stores/01TESTSTORE/batch-check", nil)}, []byte(`{"message":"validation error"}`), "01TESTSTORE")
+				reqMock := &mockBatchCheckRequest{err: apiErr}
+				fga.EXPECT().BatchCheck(gomock.Any()).Return(reqMock).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().IncBackendError("invalid_argument").Times(1)
+			},
+			wantCode: codes.InvalidArgument,
 		},
-	})
-	require.NoError(t, err)
-	require.Len(t, resp.GetResults(), 4)
-
-	assert.Equal(t, &v1.BatchCheckSingleResult{Allowed: true}, resp.GetResults()[0])
-	assert.False(t, resp.GetResults()[1].GetAllowed())
-	assert.Equal(t, errMsg, resp.GetResults()[1].GetError())
-	assert.False(t, resp.GetResults()[2].GetAllowed())
-	assert.Contains(t, resp.GetResults()[2].GetError(), "input error")
-	assert.False(t, resp.GetResults()[3].GetAllowed())
-	assert.NotEmpty(t, resp.GetResults()[3].GetError())
-}
-
-func TestBatchCheckService_ValidationRejections(t *testing.T) {
-	tooManyChecks := make([]*v1.BatchCheckItem, MaxBatchCheckItems+1)
-	for i := range tooManyChecks {
-		tooManyChecks[i] = &v1.BatchCheckItem{User: "user:u1", Relation: "viewer", Object: "document:d1"}
+		{
+			name:       "OpenFGA transport error maps to Unavailable",
+			fgaTimeout: 5 * time.Second,
+			req:        &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:d1"}}},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				reqMock := &mockBatchCheckRequest{err: errors.New("connection refused")}
+				fga.EXPECT().BatchCheck(gomock.Any()).Return(reqMock).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().IncBackendError("openfga_error").Times(1)
+			},
+			wantCode: codes.Unavailable,
+		},
+		{
+			name:       "OpenFGA deadline exceeded error maps to DeadlineExceeded",
+			fgaTimeout: 5 * time.Second,
+			req:        &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:d1"}}},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				reqMock := &mockBatchCheckRequest{err: context.DeadlineExceeded}
+				fga.EXPECT().BatchCheck(gomock.Any()).Return(reqMock).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().IncBackendError("timeout").Times(1)
+			},
+			wantCode: codes.DeadlineExceeded,
+		},
+		{
+			name:       "opaque SDK error after fgaCtx timeout maps to DeadlineExceeded",
+			fgaTimeout: 15 * time.Millisecond,
+			req:        &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:d1"}}},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				fga.EXPECT().BatchCheck(gomock.Any()).DoAndReturn(func(ctx context.Context) client.SdkClientBatchCheckRequestInterface {
+					<-ctx.Done()
+					return &mockBatchCheckRequest{err: errors.New("http2: stream closed")}
+				}).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().IncBackendError("timeout").Times(1)
+			},
+			wantCode: codes.DeadlineExceeded,
+		},
+		{
+			name:       "context canceled maps to Canceled and canceled metric",
+			fgaTimeout: 5 * time.Second,
+			req:        &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:d1"}}},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				reqMock := &mockBatchCheckRequest{err: context.Canceled}
+				fga.EXPECT().BatchCheck(gomock.Any()).Return(reqMock).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().IncBackendError("canceled").Times(1)
+			},
+			wantCode: codes.Canceled,
+		},
+		{
+			name:       "nil OpenFGA response maps to Internal",
+			fgaTimeout: 5 * time.Second,
+			req:        &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:d1"}}},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				reqMock := &mockBatchCheckRequest{response: nil}
+				fga.EXPECT().BatchCheck(gomock.Any()).Return(reqMock).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().IncBackendError("openfga_error").Times(1)
+			},
+			wantCode: codes.Internal,
+		},
+		{
+			name:       "nil OpenFGA result map maps to Internal",
+			fgaTimeout: 5 * time.Second,
+			req:        &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:d1"}}},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				reqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: nil}}
+				fga.EXPECT().BatchCheck(gomock.Any()).Return(reqMock).Times(1)
+				m.EXPECT().ObserveOpenFGACheck(gomock.Any()).Times(1)
+				m.EXPECT().IncBackendError("openfga_error").Times(1)
+			},
+			wantCode: codes.Internal,
+		},
+		{
+			name:       "nil OpenFGA client fails closed with Internal",
+			fgaTimeout: 5 * time.Second,
+			nilFGA:     true,
+			req:        &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:d1"}}},
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				m.EXPECT().IncBackendError("openfga_error").Times(1)
+			},
+			wantCode: codes.Internal,
+		},
 	}
 
-	tooManyContextual := make([]*v1.TupleKey, MaxBatchCheckContextualTuples+1)
-	for i := range tooManyContextual {
-		tooManyContextual[i] = &v1.TupleKey{
-			User:     "user:u1",
-			Relation: "member",
-			Object:   fmt.Sprintf("group:g-%d", i),
-		}
-	}
-
-	cases := []struct {
+	validationCases := []struct {
 		name string
 		req  *v1.BatchCheckRequest
 	}{
 		{name: "nil request", req: nil},
 		{name: "empty checks", req: &v1.BatchCheckRequest{}},
-		{name: "51 checks exceeds limit", req: &v1.BatchCheckRequest{Checks: tooManyChecks}},
+		{name: "51 checks exceeds limit", req: &v1.BatchCheckRequest{Checks: checks51}},
 		{name: "nil check item", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{nil}}},
-		{name: "empty user", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "", Relation: "viewer", Object: "document:d1"}}}},
-		{name: "malformed user missing colon", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "u1", Relation: "viewer", Object: "document:d1"}}}},
-		{name: "malformed user empty userset relation", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "group:g1#", Relation: "viewer", Object: "document:d1"}}}},
-		{name: "malformed user whitespace", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "user:u 1", Relation: "viewer", Object: "document:d1"}}}},
-		{name: "empty relation", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "user:u1", Relation: "", Object: "document:d1"}}}},
-		{name: "whitespace relation", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "user:u1", Relation: " ", Object: "document:d1"}}}},
-		{name: "relation with hash", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "user:u1", Relation: "viewer#1", Object: "document:d1"}}}},
-		{name: "empty object", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "user:u1", Relation: "viewer", Object: ""}}}},
-		{name: "malformed object missing id", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "user:u1", Relation: "viewer", Object: "document:"}}}},
-		{name: "malformed object with userset hash", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{User: "user:u1", Relation: "viewer", Object: "document:d1#viewer"}}}},
+		{name: "empty subject", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "", Relation: "viewer", Object: "document:d1"}}}},
+		{name: "subject exceeds 512 bytes", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: tooLongSubject, Relation: "viewer", Object: "document:d1"}}}},
+		{name: "malformed subject missing colon", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "u1", Relation: "viewer", Object: "document:d1"}}}},
+		{name: "malformed subject empty userset relation", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "group:g1#", Relation: "viewer", Object: "document:d1"}}}},
+		{name: "malformed subject userset relation with @", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "group:g1#mem@ber", Relation: "viewer", Object: "document:d1"}}}},
+		{name: "malformed subject whitespace", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u 1", Relation: "viewer", Object: "document:d1"}}}},
+		{name: "empty relation", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "", Object: "document:d1"}}}},
+		{name: "whitespace relation", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: " ", Object: "document:d1"}}}},
+		{name: "relation exceeds 50 chars", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: tooLongRelation, Object: "document:d1"}}}},
+		{name: "relation with @", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "view@er", Object: "document:d1"}}}},
+		{name: "relation with hash", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer#1", Object: "document:d1"}}}},
+		{name: "empty object", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: ""}}}},
+		{name: "object exceeds 256 bytes", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: tooLongObject}}}},
+		{name: "malformed object missing id", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:"}}}},
+		{name: "malformed object with userset hash", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{Subject: "user:u1", Relation: "viewer", Object: "document:d1#viewer"}}}},
 		{name: "nil contextual tuple", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{
-			User: "user:u1", Relation: "viewer", Object: "document:d1",
+			Subject: "user:u1", Relation: "viewer", Object: "document:d1",
 			ContextualTuples: []*v1.TupleKey{nil},
 		}}}},
 		{name: "malformed contextual tuple object", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{
-			User: "user:u1", Relation: "viewer", Object: "document:d1",
-			ContextualTuples: []*v1.TupleKey{{User: "user:u1", Relation: "member", Object: "bad-object"}},
+			Subject: "user:u1", Relation: "viewer", Object: "document:d1",
+			ContextualTuples: []*v1.TupleKey{{Subject: "user:u1", Relation: "member", Object: "bad-object"}},
 		}}}},
 		{name: "101 unique contextual tuples", req: &v1.BatchCheckRequest{Checks: []*v1.BatchCheckItem{{
-			User: "user:u1", Relation: "viewer", Object: "document:d1",
-			ContextualTuples: tooManyContextual,
+			Subject: "user:u1", Relation: "viewer", Object: "document:d1",
+			ContextualTuples: contextual101,
 		}}}},
+	}
+
+	for _, vc := range validationCases {
+		cases = append(cases, testCase{
+			name:       "validation rejects " + vc.name,
+			fgaTimeout: 5 * time.Second,
+			req:        vc.req,
+			setupMocks: func(t *testing.T, fga *authz.MockOpenFGAClientInterface, m *authz.MockBatchCheckMetrics) {
+				fga.EXPECT().BatchCheck(gomock.Any()).Times(0)
+			},
+			wantCode: codes.InvalidArgument,
+		})
 	}
 
 	for _, tc := range cases {
@@ -349,79 +384,27 @@ func TestBatchCheckService_ValidationRejections(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			defer ctrl.Finish()
 
-			mockFGA := authz.NewMockBatchCheckFGAClient(ctrl)
+			mockFGA := authz.NewMockOpenFGAClientInterface(ctrl)
 			mockMetrics := authz.NewMockBatchCheckMetrics(ctrl)
+			if tc.setupMocks != nil {
+				tc.setupMocks(t, mockFGA, mockMetrics)
+			}
 
-			mockFGA.EXPECT().BatchCheck(gomock.Any()).Times(0)
-			mockMetrics.EXPECT().RecordBatchCheck("invalid_argument", gomock.Any(), gomock.Any()).Times(1)
+			var fgaClient BatchCheckFGAClient = mockFGA
+			if tc.nilFGA {
+				fgaClient = nil
+			}
+			svc := NewBatchCheckService(fgaClient, tc.fgaTimeout, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 
-			svc := NewBatchCheckService(mockFGA, 5*time.Second, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
 			resp, err := svc.BatchCheck(context.Background(), tc.req)
-			assert.Nil(t, resp)
-			require.Error(t, err)
-			assert.Equal(t, codes.InvalidArgument, status.Code(err))
+			if tc.wantCode == codes.OK {
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantResp, resp)
+			} else {
+				assert.Nil(t, resp)
+				require.Error(t, err)
+				assert.Equal(t, tc.wantCode, status.Code(err))
+			}
 		})
 	}
-}
-
-func TestBatchCheckService_BackendFailureModes(t *testing.T) {
-	t.Run("OpenFGA transport error fails closed with Unavailable", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		mockFGA := authz.NewMockBatchCheckFGAClient(ctrl)
-		mockMetrics := authz.NewMockBatchCheckMetrics(ctrl)
-
-		batchReqMock := &mockBatchCheckRequest{err: errors.New("connection refused")}
-		mockFGA.EXPECT().BatchCheck(gomock.Any()).Return(batchReqMock).Times(1)
-		mockMetrics.EXPECT().RecordBatchCheck("openfga_error", 1, gomock.Any()).Times(1)
-
-		svc := NewBatchCheckService(mockFGA, 5*time.Second, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
-		resp, err := svc.BatchCheck(context.Background(), &v1.BatchCheckRequest{
-			Checks: []*v1.BatchCheckItem{{User: "user:u1", Relation: "viewer", Object: "document:d1"}},
-		})
-		assert.Nil(t, resp)
-		require.Error(t, err)
-		assert.Equal(t, codes.Unavailable, status.Code(err))
-	})
-
-	t.Run("OpenFGA deadline exceeded fails closed with DeadlineExceeded", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		mockFGA := authz.NewMockBatchCheckFGAClient(ctrl)
-		mockMetrics := authz.NewMockBatchCheckMetrics(ctrl)
-
-		batchReqMock := &mockBatchCheckRequest{err: context.DeadlineExceeded}
-		mockFGA.EXPECT().BatchCheck(gomock.Any()).Return(batchReqMock).Times(1)
-		mockMetrics.EXPECT().RecordBatchCheck("timeout", 1, gomock.Any()).Times(1)
-
-		svc := NewBatchCheckService(mockFGA, 5*time.Second, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
-		resp, err := svc.BatchCheck(context.Background(), &v1.BatchCheckRequest{
-			Checks: []*v1.BatchCheckItem{{User: "user:u1", Relation: "viewer", Object: "document:d1"}},
-		})
-		assert.Nil(t, resp)
-		require.Error(t, err)
-		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
-	})
-
-	t.Run("OpenFGA nil result map fails closed with Internal", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
-
-		mockFGA := authz.NewMockBatchCheckFGAClient(ctrl)
-		mockMetrics := authz.NewMockBatchCheckMetrics(ctrl)
-
-		batchReqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: nil}}
-		mockFGA.EXPECT().BatchCheck(gomock.Any()).Return(batchReqMock).Times(1)
-		mockMetrics.EXPECT().RecordBatchCheck("openfga_error", 1, gomock.Any()).Times(1)
-
-		svc := NewBatchCheckService(mockFGA, 5*time.Second, mockMetrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
-		resp, err := svc.BatchCheck(context.Background(), &v1.BatchCheckRequest{
-			Checks: []*v1.BatchCheckItem{{User: "user:u1", Relation: "viewer", Object: "document:d1"}},
-		})
-		assert.Nil(t, resp)
-		require.Error(t, err)
-		assert.Equal(t, codes.Internal, status.Code(err))
-	})
 }

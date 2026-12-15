@@ -29,3 +29,21 @@ func (NoopMetrics) RecordCheck(string, string, string, time.Duration) {}
 func (NoopMetrics) ObserveSTSExchange(string, time.Duration)          {}
 func (NoopMetrics) ObserveResourceMap(time.Duration)                  {}
 func (NoopMetrics) ObserveOpenFGACheck(time.Duration)                 {}
+
+// BatchCheckMetrics is the observability seam for AuthorizationCheckService.BatchCheck.
+// Cardinality is bounded: outcomes and reasons are small fixed enums.
+type BatchCheckMetrics interface {
+	// ObserveOpenFGACheck records the duration of the OpenFGA BatchCheck call.
+	ObserveOpenFGACheck(duration time.Duration)
+	// RecordBatchItems records the batch size and per-item outcome counts.
+	RecordBatchItems(allowed, denied, errCount int)
+	// IncBackendError increments the counter for failed OpenFGA BatchCheck calls by reason.
+	IncBackendError(reason string)
+}
+
+// NoopBatchCheckMetrics is a BatchCheckMetrics implementation that records nothing.
+type NoopBatchCheckMetrics struct{}
+
+func (NoopBatchCheckMetrics) ObserveOpenFGACheck(time.Duration) {}
+func (NoopBatchCheckMetrics) RecordBatchItems(int, int, int)    {}
+func (NoopBatchCheckMetrics) IncBackendError(string)            {}
