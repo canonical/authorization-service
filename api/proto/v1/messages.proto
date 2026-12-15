@@ -5,11 +5,13 @@ syntax = "proto3";
 package authorization.service.api.v1;
 option go_package = "github.com/canonical/authorization-service/api/proto/v1";
 
+import "google/api/visibility.proto";
 import "google/protobuf/timestamp.proto";
 
 // PermissionIngestionService exposes direct permission-update ingestion over gRPC
 // for standalone and hybrid listener modes.
 service PermissionIngestionService {
+  option (google.api.api_visibility).restriction = "INTERNAL";
   // IngestPermissionUpdate validates and durably persists a permission-update
   // envelope into the work table for asynchronous application.
   rpc IngestPermissionUpdate(PermissionUpdateEnvelope) returns (IngestPermissionUpdateResponse);

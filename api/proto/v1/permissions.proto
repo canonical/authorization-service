@@ -8,38 +8,23 @@ package authorization.service.api.v1;
 option go_package = "github.com/canonical/authorization-service/api/proto/v1";
 
 import "google/api/annotations.proto";
+import "google/api/visibility.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 
 service PermissionsService {
+  option (google.api.api_visibility).restriction = "INTERNAL";
   // RegisterPermissions registers or updates permissions for a service
-  rpc RegisterPermissions(RegisterPermissionsRequest) returns (RegisterPermissionsResponse) {
-    option (google.api.http) = {
-      post: "/v1/permissions"
-      body: "*"
-    };
-  }
+  rpc RegisterPermissions(RegisterPermissionsRequest) returns (RegisterPermissionsResponse);
 
   // GetPermissions retrieves permissions for a service
-  rpc GetPermissions(GetPermissionsRequest) returns (GetPermissionsResponse) {
-    option (google.api.http) = {
-      get: "/v1/permissions/{service_id}"
-    };
-  }
+  rpc GetPermissions(GetPermissionsRequest) returns (GetPermissionsResponse);
 
   // ListPermissions lists all registered permissions
-  rpc ListPermissions(ListPermissionsRequest) returns (ListPermissionsResponse) {
-    option (google.api.http) = {
-      get: "/v1/permissions"
-    };
-  }
+  rpc ListPermissions(ListPermissionsRequest) returns (ListPermissionsResponse);
 
   // DeletePermissions removes permissions for a service
-  rpc DeletePermissions(DeletePermissionsRequest) returns (DeletePermissionsResponse) {
-    option (google.api.http) = {
-      delete: "/v1/permissions/{service_id}"
-    };
-  }
+  rpc DeletePermissions(DeletePermissionsRequest) returns (DeletePermissionsResponse);
 }
 
 message RegisterPermissionsRequest {
