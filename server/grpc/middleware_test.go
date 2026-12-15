@@ -8,19 +8,24 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	"github.com/canonical/authorization-service/internal/logging"
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/config"
+	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/metrics"
 	"github.com/canonical/authorization-service/internal/service/listen"
+	"github.com/canonical/authorization-service/internal/service/management"
 	"github.com/canonical/authorization-service/internal/testutil"
 )
 
@@ -158,4 +163,49 @@ func TestNewServer_WithPermissionIngestionService(t *testing.T) {
 	info := srv.grpcServer.GetServiceInfo()
 	assert.Contains(t, info, messagesv1.PermissionIngestionService_ServiceDesc.ServiceName)
 	assert.NotEmpty(t, srv.Addr())
+}
+
+func TestNewServer_ManagementMetricsSkipNonManagementRPCs(t *testing.T) {
+	logger, _ := testutil.CapturingLogger(t)
+	reg := metrics.NewRegistry()
+	recorder := metrics.NewManagementRecorder(reg)
+	mgmtSrv := management.NewGRPCServer(
+		management.NewService(nil, nil, nil, nil, nil, recorder, logger),
+	)
+
+	srv, err := NewServer(
+		&config.ServerConfig{Host: "127.0.0.1", GRPCPort: 0},
+		logger,
+		reg,
+		WithRebacManagementService(mgmtSrv),
+	)
+	require.NoError(t, err)
+	defer srv.Stop()
+
+	go func() { _ = srv.Start() }()
+
+	conn, err := grpc.NewClient(
+		srv.Addr(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err = grpc_health_v1.NewHealthClient(conn).Check(
+		ctx,
+		&grpc_health_v1.HealthCheckRequest{},
+		grpc.WaitForReady(true),
+	)
+	require.NoError(t, err)
+
+	count, err := promtestutil.GatherAndCount(reg,
+		"authz_management_operations_total",
+		"authz_management_operation_duration_seconds",
+		"authz_management_payload_inspection_duration_seconds",
+	)
+	require.NoError(t, err)
+	assert.Zero(t, count)
 }
