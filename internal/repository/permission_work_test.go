@@ -10,9 +10,13 @@ import (
 	"time"
 
 	sq "github.com/Masterminds/squirrel"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pashagolub/pgxmock/v5"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
+
+	messagesv1 "github.com/canonical/authorization-service/api/v1"
 
 	"github.com/canonical/authorization-service/internal/model/permissions"
 	repomocks "github.com/canonical/authorization-service/internal/repository/mocks"
@@ -115,9 +119,9 @@ func TestPermissionWork_ClaimBatch_Success(t *testing.T) {
 			pool.ExpectQuery(".*").
 				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
 				WillReturnRows(
-					pgxmock.NewRows([]string{"id", "service", "message_id", "payload", "event_time", "attempt_count", "correlation_id"}).
-						AddRow("row-1", "payments", "msg-1", []byte{0x01}, (*time.Time)(nil), 0, (*string)(nil)).
-						AddRow("row-2", "payments", "msg-2", []byte{0x02}, (*time.Time)(nil), 2, strPtr("corr-2")),
+					pgxmock.NewRows([]string{"id", "service", "message_id", "payload", "event_time", "attempt_count", "correlation_id", "cleanup_role_id"}).
+						AddRow("row-1", "payments", "msg-1", []byte{0x01}, (*time.Time)(nil), 0, (*string)(nil), (*string)(nil)).
+						AddRow("row-2", "payments", "msg-2", []byte{0x02}, (*time.Time)(nil), 2, strPtr("corr-2"), (*string)(nil)),
 				)
 			pool.ExpectExec(".*").
 				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
@@ -152,7 +156,7 @@ func TestPermissionWork_ClaimBatch_Empty(t *testing.T) {
 			pool.ExpectQuery(".*").
 				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
 				WillReturnRows(
-					pgxmock.NewRows([]string{"id", "service", "message_id", "payload", "event_time", "attempt_count", "correlation_id"}),
+					pgxmock.NewRows([]string{"id", "service", "message_id", "payload", "event_time", "attempt_count", "correlation_id", "cleanup_role_id"}),
 				)
 			pool.ExpectRollback()
 			return pool.Begin(ctx)
@@ -170,31 +174,43 @@ func TestPermissionWork_ClaimBatch_Empty(t *testing.T) {
 
 func TestPermissionWork_RecordProcessed_Success(t *testing.T) {
 	mockDB, pool := setupWorkMocks(t)
+	payload, err := proto.Marshal(&messagesv1.PermissionUpdateEnvelope{
+		Version: "1",
+		Service: "payments",
+		Tenant:  new("300"),
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
 
 	mockDB.EXPECT().
 		Begin(gomock.Any()).
 		DoAndReturn(func(ctx context.Context) (interface{}, error) {
 			pool.ExpectBegin()
-			// Direct subject write (6 args including id)
+			// Tenant payload lookup for bookkeeping scoping.
+			pool.ExpectQuery("SELECT payload FROM permission_update_work").
+				WithArgs("row-1").
+				WillReturnRows(pgxmock.NewRows([]string{"payload"}).AddRow(payload))
+			// Direct subject write (7 args including id and tenant "300")
 			pool.ExpectExec("INSERT INTO authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs(pgxmock.AnyArg(), "payments", "user:u1", (*string)(nil), "viewer", "doc:d1", "300").
 				WillReturnResult(pgxmock.NewResult("INSERT", 1))
-			// Userset subject write (6 args including id)
+			// Userset subject write (7 args including id and tenant "300")
 			pool.ExpectExec("INSERT INTO authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs(pgxmock.AnyArg(), "payments", "role:admin", new("assignee"), "reader", "doc:d3", "300").
 				WillReturnResult(pgxmock.NewResult("INSERT", 1))
 
-			// Direct subject delete (3 args, because IS NULL does not use a placeholder)
+			// Direct subject delete (tenant is no longer part of the predicate).
 			pool.ExpectExec("DELETE FROM authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs("doc:d2", "editor", "user:u2").
 				WillReturnResult(pgxmock.NewResult("DELETE", 1))
-			// Userset subject delete (4 args)
+			// Userset subject delete.
 			pool.ExpectExec("DELETE FROM authorization_tuples").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs("doc:d4", "editor", "role:member", "assignee").
 				WillReturnResult(pgxmock.NewResult("DELETE", 1))
 
 			pool.ExpectExec("UPDATE permission_update_work").
-				WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).
+				WithArgs("processed", nil, nil, "row-1").
 				WillReturnResult(pgxmock.NewResult("UPDATE", 1))
 			pool.ExpectCommit()
 			return pool.Begin(ctx)
@@ -202,7 +218,7 @@ func TestPermissionWork_RecordProcessed_Success(t *testing.T) {
 
 	metrics := &fakeQueryMetrics{}
 	repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
-	err := repo.RecordProcessed(context.Background(), "row-1", "payments",
+	err = repo.RecordProcessed(context.Background(), "row-1", "payments",
 		[]permissions.Tuple{
 			{Subject: "user:u1", Relation: "viewer", Object: "doc:d1"},
 			{Subject: "role:admin#assignee", Relation: "reader", Object: "doc:d3"},
@@ -290,4 +306,259 @@ func TestPermissionWork_ReclaimStale(t *testing.T) {
 		t.Fatalf("expected 3 reclaimed rows, got %d", n)
 	}
 	assertObserveQuery(t, metrics, "reclaim_stale", false)
+}
+
+func TestPermissionWork_RecordProcessed_PayloadReadFailure(t *testing.T) {
+	mockDB, pool := setupWorkMocks(t)
+
+	mockDB.EXPECT().
+		Begin(gomock.Any()).
+		DoAndReturn(func(ctx context.Context) (interface{}, error) {
+			pool.ExpectBegin()
+			pool.ExpectQuery("SELECT payload FROM permission_update_work").
+				WithArgs("row-1").
+				WillReturnError(errors.New("db down"))
+			pool.ExpectRollback()
+			return pool.Begin(ctx)
+		})
+
+	repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+	err := repo.RecordProcessed(context.Background(), "row-1", "payments", nil, nil)
+	if err == nil {
+		t.Fatal("expected payload read failure to abort bookkeeping")
+	}
+}
+
+func TestPermissionWork_GetIDByIdempotencyKey_RequestHash(t *testing.T) {
+	t.Run("returns ID and request hash", func(t *testing.T) {
+		mockDB, pool := setupWorkMocks(t)
+		wantHash := "abc123"
+		mockDB.EXPECT().
+			QueryRow(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, query string, args ...interface{}) interface{} {
+				pool.ExpectQuery("SELECT id, request_hash FROM permission_update_work").
+					WithArgs("k1", "authorization-service").
+					WillReturnRows(pgxmock.NewRows([]string{"id", "request_hash"}).AddRow("op-1", &wantHash))
+				return pool.QueryRow(ctx, query, args...)
+			})
+
+		repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+		id, hash, err := repo.GetIDByIdempotencyKey(context.Background(), "authorization-service", "k1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if id != "op-1" || hash == nil || *hash != wantHash {
+			t.Fatalf("got (%q, %v), want (%q, %q)", id, hash, "op-1", wantHash)
+		}
+	})
+
+	t.Run("returns nil hash for listener row", func(t *testing.T) {
+		mockDB, pool := setupWorkMocks(t)
+		mockDB.EXPECT().
+			QueryRow(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, query string, args ...interface{}) interface{} {
+				pool.ExpectQuery("SELECT id, request_hash FROM permission_update_work").
+					WithArgs("k2", "payments").
+					WillReturnRows(pgxmock.NewRows([]string{"id", "request_hash"}).AddRow("op-2", (*string)(nil)))
+				return pool.QueryRow(ctx, query, args...)
+			})
+
+		repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+		id, hash, err := repo.GetIDByIdempotencyKey(context.Background(), "payments", "k2")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if id != "op-2" || hash != nil {
+			t.Fatalf("got (%q, %v), want (%q, nil)", id, hash, "op-2")
+		}
+	})
+}
+
+func TestPermissionWork_RecordProcessed_LateWriteForDeletedRoleEnqueuesCleanup(t *testing.T) {
+	const roleID = "00000000-0000-7000-8000-0000000000a1"
+	mockDB, pool := setupWorkMocks(t)
+	payload, err := proto.Marshal(&messagesv1.PermissionUpdateEnvelope{Tenant: new("acme")})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	deletedAt := time.Now().UTC()
+
+	mockDB.EXPECT().
+		Begin(gomock.Any()).
+		DoAndReturn(func(ctx context.Context) (interface{}, error) {
+			pool.ExpectBegin()
+			pool.ExpectQuery("SELECT payload FROM permission_update_work").
+				WithArgs("row-late").
+				WillReturnRows(pgxmock.NewRows([]string{"payload"}).AddRow(payload))
+			pool.ExpectQuery("SELECT tenant, deleted_at FROM roles WHERE id = \\$1 FOR UPDATE").
+				WithArgs(roleID).
+				WillReturnRows(pgxmock.NewRows([]string{"tenant", "deleted_at"}).AddRow("acme", &deletedAt))
+			// Enqueue compensating cleanup row inside the same transaction (13 columns).
+			pool.ExpectExec("INSERT INTO permission_update_work").
+				WithArgs(
+					pgxmock.AnyArg(), permissions.ReservedManagementSlug, pgxmock.AnyArg(), pgxmock.AnyArg(),
+					"1", pgxmock.AnyArg(), pgxmock.AnyArg(), (*string)(nil),
+					pgxmock.AnyArg(), (*string)(nil), strPtr(roleID), -1, int64(-1),
+				).
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			pool.ExpectExec("INSERT INTO authorization_tuples").
+				WithArgs(pgxmock.AnyArg(), "payments", "user:u1", (*string)(nil), "assignee", "role:"+roleID, "acme").
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			// Role-link insert must filter deleted_at IS NULL.
+			pool.ExpectExec("INSERT INTO user_roles.*deleted_at IS NULL").
+				WithArgs("u1", roleID).
+				WillReturnResult(pgxmock.NewResult("INSERT", 0))
+			pool.ExpectExec("UPDATE permission_update_work").
+				WithArgs("processed", nil, nil, "row-late").
+				WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+			pool.ExpectCommit()
+			return pool.Begin(ctx)
+		})
+
+	repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+	err = repo.RecordProcessed(context.Background(), "row-late", "payments",
+		[]permissions.Tuple{{Subject: "user:u1", Relation: "assignee", Object: "role:" + roleID}},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := pool.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
+	}
+}
+
+func TestPermissionWork_GetByID_IsRoleDeleted_AndDeleteProjection(t *testing.T) {
+	t.Run("GetByID decodes tenant and handles ErrNoRows", func(t *testing.T) {
+		mockDB, pool := setupWorkMocks(t)
+		repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+		payload, err := proto.Marshal(&messagesv1.PermissionUpdateEnvelope{Tenant: new("acme")})
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		now := time.Now().UTC()
+		mockDB.EXPECT().
+			QueryRow(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, query string, args ...interface{}) interface{} {
+				pool.ExpectQuery("SELECT id, service, idempotency_key").
+					WithArgs("op-1").
+					WillReturnRows(pgxmock.NewRows([]string{
+						"id", "service", "idempotency_key", "status", "payload",
+						"created_at", "updated_at", "last_error_message", "last_error_code",
+					}).AddRow("op-1", "authorization-service", "acme:u1:k1", "processed", payload, now, now, (*string)(nil), (*string)(nil)))
+				return pool.QueryRow(ctx, query, args...)
+			})
+		rec, err := repo.GetByID(context.Background(), "op-1")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if rec == nil || rec.Tenant != "acme" || rec.Status != permissions.StatusProcessed {
+			t.Fatalf("unexpected operation record: %+v", rec)
+		}
+
+		mockDB.EXPECT().
+			QueryRow(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, query string, args ...interface{}) interface{} {
+				pool.ExpectQuery("SELECT id, service, idempotency_key").
+					WithArgs("missing").
+					WillReturnError(pgx.ErrNoRows)
+				return pool.QueryRow(ctx, query, args...)
+			})
+		missing, err := repo.GetByID(context.Background(), "missing")
+		if err != nil || missing != nil {
+			t.Fatalf("expected (nil, nil), got (%+v, %v)", missing, err)
+		}
+	})
+
+	t.Run("IsRoleDeleted checks deleted_at IS NOT NULL", func(t *testing.T) {
+		mockDB, pool := setupWorkMocks(t)
+		repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+		mockDB.EXPECT().
+			QueryRow(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, query string, args ...interface{}) interface{} {
+				pool.ExpectQuery("deleted_at IS NOT NULL").
+					WithArgs("role-1").
+					WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(true))
+				return pool.QueryRow(ctx, query, args...)
+			})
+		deleted, err := repo.IsRoleDeleted(context.Background(), "role-1")
+		if err != nil || !deleted {
+			t.Fatalf("expected (true, nil), got (%v, %v)", deleted, err)
+		}
+	})
+
+	t.Run("DeleteRoleProjection deletes tuples, user_roles, and group_roles in one tx", func(t *testing.T) {
+		mockDB, pool := setupWorkMocks(t)
+		repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+		mockDB.EXPECT().
+			Begin(gomock.Any()).
+			DoAndReturn(func(ctx context.Context) (interface{}, error) {
+				pool.ExpectBegin()
+				pool.ExpectExec("DELETE FROM authorization_tuples").
+					WithArgs("role-1").
+					WillReturnResult(pgxmock.NewResult("DELETE", 2))
+				pool.ExpectExec("DELETE FROM user_roles WHERE role_id = \\$1").
+					WithArgs("role-1").
+					WillReturnResult(pgxmock.NewResult("DELETE", 1))
+				pool.ExpectExec("DELETE FROM group_roles WHERE role_id = \\$1").
+					WithArgs("role-1").
+					WillReturnResult(pgxmock.NewResult("DELETE", 1))
+				pool.ExpectCommit()
+				return pool.Begin(ctx)
+			})
+		if err := repo.DeleteRoleProjection(context.Background(), "role-1"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := pool.ExpectationsWereMet(); err != nil {
+			t.Fatalf("unmet SQL expectations: %v", err)
+		}
+	})
+}
+
+func TestPermissionWork_RecordProcessed_GroupRoleSyncAndUpsertTenant(t *testing.T) {
+	const roleID = "00000000-0000-7000-8000-0000000000a1"
+	mockDB, pool := setupWorkMocks(t)
+	payload, err := proto.Marshal(&messagesv1.PermissionUpdateEnvelope{Tenant: new("acme")})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	mockDB.EXPECT().
+		Begin(gomock.Any()).
+		DoAndReturn(func(ctx context.Context) (interface{}, error) {
+			pool.ExpectBegin()
+			pool.ExpectQuery("SELECT payload FROM permission_update_work").
+				WithArgs("row-grp").
+				WillReturnRows(pgxmock.NewRows([]string{"payload"}).AddRow(payload))
+			pool.ExpectQuery("SELECT tenant, deleted_at FROM roles WHERE id = \\$1 FOR UPDATE").
+				WithArgs(roleID).
+				WillReturnRows(pgxmock.NewRows([]string{"tenant", "deleted_at"}).AddRow("acme", (*time.Time)(nil)))
+			pool.ExpectExec("ON CONFLICT \\(subject, user_set_subject_relation, relation, object\\) WHERE user_set_subject_relation IS NOT NULL DO UPDATE SET tenant = EXCLUDED\\.tenant").
+				WithArgs(pgxmock.AnyArg(), "authorization-service", "group:g1", strPtr("member"), "assignee", "role:"+roleID, "acme").
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			pool.ExpectExec("INSERT INTO group_roles.*deleted_at IS NULL").
+				WithArgs("g1", roleID).
+				WillReturnResult(pgxmock.NewResult("INSERT", 1))
+			pool.ExpectExec("DELETE FROM authorization_tuples").
+				WithArgs("role:"+roleID, "assignee", "user:u1").
+				WillReturnResult(pgxmock.NewResult("DELETE", 1))
+			pool.ExpectExec("DELETE FROM user_roles WHERE user_id = \\$1 AND role_id = \\$2").
+				WithArgs("u1", roleID).
+				WillReturnResult(pgxmock.NewResult("DELETE", 1))
+			pool.ExpectExec("UPDATE permission_update_work").
+				WithArgs("processed", nil, nil, "row-grp").
+				WillReturnResult(pgxmock.NewResult("UPDATE", 1))
+			pool.ExpectCommit()
+			return pool.Begin(ctx)
+		})
+	repo := NewPostgresPermissionWorkRepository(mockDB, nil)
+	err = repo.RecordProcessed(context.Background(), "row-grp", "authorization-service",
+		[]permissions.Tuple{{Subject: "group:g1#member", Relation: "assignee", Object: "role:" + roleID}},
+		[]permissions.Tuple{{Subject: "user:u1", Relation: "assignee", Object: "role:" + roleID}},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := pool.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
+	}
 }
