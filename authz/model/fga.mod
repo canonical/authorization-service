@@ -4,4 +4,5 @@ contents:
   - services/dummy/dummy.fga
   - services/support/support.fga
   - services/tenant-service/tenant-service.fga
+  - services/vendor/vendor.fga
 
