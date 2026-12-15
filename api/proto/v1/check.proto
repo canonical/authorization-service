@@ -7,8 +7,6 @@ package authorization.service.api.v1;
 
 option go_package = "github.com/canonical/authorization-service/api/proto/v1";
 
-import "google/protobuf/struct.proto";
-
 // AuthorizationCheckService exposes raw OpenFGA BatchCheck evaluation over gRPC
 // for trusted internal backend services.
 service AuthorizationCheckService {
@@ -17,21 +15,28 @@ service AuthorizationCheckService {
   rpc BatchCheck(BatchCheckRequest) returns (BatchCheckResponse);
 }
 
-// TupleKey represents an OpenFGA tuple (user, relation, object) used as a
+// BatchCheckErrorCode classifies per-item evaluation errors returned by OpenFGA.
+enum BatchCheckErrorCode {
+  BATCH_CHECK_ERROR_CODE_UNSPECIFIED = 0;
+  BATCH_CHECK_ERROR_CODE_INPUT_ERROR = 1;
+  BATCH_CHECK_ERROR_CODE_INTERNAL_ERROR = 2;
+  BATCH_CHECK_ERROR_CODE_UNKNOWN = 3;
+}
+
+// TupleKey represents an OpenFGA tuple (subject, relation, object) used as a
 // contextual tuple on a BatchCheckItem.
 message TupleKey {
-  string user = 1;
+  string subject = 1;
   string relation = 2;
   string object = 3;
 }
 
 // BatchCheckItem represents a single OpenFGA permission check within a batch.
 message BatchCheckItem {
-  string user = 1;
+  string subject = 1;
   string relation = 2;
   string object = 3;
   repeated TupleKey contextual_tuples = 4;
-  google.protobuf.Struct context = 5;
 }
 
 // BatchCheckRequest holds between 1 and 50 permission checks to evaluate.
@@ -44,6 +49,7 @@ message BatchCheckRequest {
 message BatchCheckSingleResult {
   bool allowed = 1;
   string error = 2;
+  BatchCheckErrorCode error_code = 3;
 }
 
 // BatchCheckResponse returns positional results matching BatchCheckRequest.checks.

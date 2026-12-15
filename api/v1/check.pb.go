@@ -12,7 +12,6 @@ package v1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
-	structpb "google.golang.org/protobuf/types/known/structpb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -25,11 +24,64 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// TupleKey represents an OpenFGA tuple (user, relation, object) used as a
+// BatchCheckErrorCode classifies per-item evaluation errors returned by OpenFGA.
+type BatchCheckErrorCode int32
+
+const (
+	BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNSPECIFIED    BatchCheckErrorCode = 0
+	BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_INPUT_ERROR    BatchCheckErrorCode = 1
+	BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_INTERNAL_ERROR BatchCheckErrorCode = 2
+	BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNKNOWN        BatchCheckErrorCode = 3
+)
+
+// Enum value maps for BatchCheckErrorCode.
+var (
+	BatchCheckErrorCode_name = map[int32]string{
+		0: "BATCH_CHECK_ERROR_CODE_UNSPECIFIED",
+		1: "BATCH_CHECK_ERROR_CODE_INPUT_ERROR",
+		2: "BATCH_CHECK_ERROR_CODE_INTERNAL_ERROR",
+		3: "BATCH_CHECK_ERROR_CODE_UNKNOWN",
+	}
+	BatchCheckErrorCode_value = map[string]int32{
+		"BATCH_CHECK_ERROR_CODE_UNSPECIFIED":    0,
+		"BATCH_CHECK_ERROR_CODE_INPUT_ERROR":    1,
+		"BATCH_CHECK_ERROR_CODE_INTERNAL_ERROR": 2,
+		"BATCH_CHECK_ERROR_CODE_UNKNOWN":        3,
+	}
+)
+
+func (x BatchCheckErrorCode) Enum() *BatchCheckErrorCode {
+	p := new(BatchCheckErrorCode)
+	*p = x
+	return p
+}
+
+func (x BatchCheckErrorCode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (BatchCheckErrorCode) Descriptor() protoreflect.EnumDescriptor {
+	return file_v1_check_proto_enumTypes[0].Descriptor()
+}
+
+func (BatchCheckErrorCode) Type() protoreflect.EnumType {
+	return &file_v1_check_proto_enumTypes[0]
+}
+
+func (x BatchCheckErrorCode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use BatchCheckErrorCode.Descriptor instead.
+func (BatchCheckErrorCode) EnumDescriptor() ([]byte, []int) {
+	return file_v1_check_proto_rawDescGZIP(), []int{0}
+}
+
+// TupleKey represents an OpenFGA tuple (subject, relation, object) used as a
 // contextual tuple on a BatchCheckItem.
 type TupleKey struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	User          string                 `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"`
+	Subject       string                 `protobuf:"bytes,1,opt,name=subject,proto3" json:"subject,omitempty"`
 	Relation      string                 `protobuf:"bytes,2,opt,name=relation,proto3" json:"relation,omitempty"`
 	Object        string                 `protobuf:"bytes,3,opt,name=object,proto3" json:"object,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -66,9 +118,9 @@ func (*TupleKey) Descriptor() ([]byte, []int) {
 	return file_v1_check_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *TupleKey) GetUser() string {
+func (x *TupleKey) GetSubject() string {
 	if x != nil {
-		return x.User
+		return x.Subject
 	}
 	return ""
 }
@@ -90,11 +142,10 @@ func (x *TupleKey) GetObject() string {
 // BatchCheckItem represents a single OpenFGA permission check within a batch.
 type BatchCheckItem struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
-	User             string                 `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"`
+	Subject          string                 `protobuf:"bytes,1,opt,name=subject,proto3" json:"subject,omitempty"`
 	Relation         string                 `protobuf:"bytes,2,opt,name=relation,proto3" json:"relation,omitempty"`
 	Object           string                 `protobuf:"bytes,3,opt,name=object,proto3" json:"object,omitempty"`
 	ContextualTuples []*TupleKey            `protobuf:"bytes,4,rep,name=contextual_tuples,json=contextualTuples,proto3" json:"contextual_tuples,omitempty"`
-	Context          *structpb.Struct       `protobuf:"bytes,5,opt,name=context,proto3" json:"context,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -129,9 +180,9 @@ func (*BatchCheckItem) Descriptor() ([]byte, []int) {
 	return file_v1_check_proto_rawDescGZIP(), []int{1}
 }
 
-func (x *BatchCheckItem) GetUser() string {
+func (x *BatchCheckItem) GetSubject() string {
 	if x != nil {
-		return x.User
+		return x.Subject
 	}
 	return ""
 }
@@ -153,13 +204,6 @@ func (x *BatchCheckItem) GetObject() string {
 func (x *BatchCheckItem) GetContextualTuples() []*TupleKey {
 	if x != nil {
 		return x.ContextualTuples
-	}
-	return nil
-}
-
-func (x *BatchCheckItem) GetContext() *structpb.Struct {
-	if x != nil {
-		return x.Context
 	}
 	return nil
 }
@@ -215,6 +259,7 @@ type BatchCheckSingleResult struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Allowed       bool                   `protobuf:"varint,1,opt,name=allowed,proto3" json:"allowed,omitempty"`
 	Error         string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	ErrorCode     BatchCheckErrorCode    `protobuf:"varint,3,opt,name=error_code,json=errorCode,proto3,enum=authorization.service.api.v1.BatchCheckErrorCode" json:"error_code,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -261,6 +306,13 @@ func (x *BatchCheckSingleResult) GetError() string {
 		return x.Error
 	}
 	return ""
+}
+
+func (x *BatchCheckSingleResult) GetErrorCode() BatchCheckErrorCode {
+	if x != nil {
+		return x.ErrorCode
+	}
+	return BatchCheckErrorCode_BATCH_CHECK_ERROR_CODE_UNSPECIFIED
 }
 
 // BatchCheckResponse returns positional results matching BatchCheckRequest.checks.
@@ -312,24 +364,30 @@ var File_v1_check_proto protoreflect.FileDescriptor
 
 const file_v1_check_proto_rawDesc = "" +
 	"\n" +
-	"\x0ev1/check.proto\x12\x1cauthorization.service.api.v1\x1a\x1cgoogle/protobuf/struct.proto\"R\n" +
-	"\bTupleKey\x12\x12\n" +
-	"\x04user\x18\x01 \x01(\tR\x04user\x12\x1a\n" +
+	"\x0ev1/check.proto\x12\x1cauthorization.service.api.v1\"X\n" +
+	"\bTupleKey\x12\x18\n" +
+	"\asubject\x18\x01 \x01(\tR\asubject\x12\x1a\n" +
 	"\brelation\x18\x02 \x01(\tR\brelation\x12\x16\n" +
-	"\x06object\x18\x03 \x01(\tR\x06object\"\xe0\x01\n" +
-	"\x0eBatchCheckItem\x12\x12\n" +
-	"\x04user\x18\x01 \x01(\tR\x04user\x12\x1a\n" +
+	"\x06object\x18\x03 \x01(\tR\x06object\"\xb3\x01\n" +
+	"\x0eBatchCheckItem\x12\x18\n" +
+	"\asubject\x18\x01 \x01(\tR\asubject\x12\x1a\n" +
 	"\brelation\x18\x02 \x01(\tR\brelation\x12\x16\n" +
 	"\x06object\x18\x03 \x01(\tR\x06object\x12S\n" +
-	"\x11contextual_tuples\x18\x04 \x03(\v2&.authorization.service.api.v1.TupleKeyR\x10contextualTuples\x121\n" +
-	"\acontext\x18\x05 \x01(\v2\x17.google.protobuf.StructR\acontext\"Y\n" +
+	"\x11contextual_tuples\x18\x04 \x03(\v2&.authorization.service.api.v1.TupleKeyR\x10contextualTuples\"Y\n" +
 	"\x11BatchCheckRequest\x12D\n" +
-	"\x06checks\x18\x01 \x03(\v2,.authorization.service.api.v1.BatchCheckItemR\x06checks\"H\n" +
+	"\x06checks\x18\x01 \x03(\v2,.authorization.service.api.v1.BatchCheckItemR\x06checks\"\x9a\x01\n" +
 	"\x16BatchCheckSingleResult\x12\x18\n" +
 	"\aallowed\x18\x01 \x01(\bR\aallowed\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"d\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12P\n" +
+	"\n" +
+	"error_code\x18\x03 \x01(\x0e21.authorization.service.api.v1.BatchCheckErrorCodeR\terrorCode\"d\n" +
 	"\x12BatchCheckResponse\x12N\n" +
-	"\aresults\x18\x01 \x03(\v24.authorization.service.api.v1.BatchCheckSingleResultR\aresults2\x8c\x01\n" +
+	"\aresults\x18\x01 \x03(\v24.authorization.service.api.v1.BatchCheckSingleResultR\aresults*\xb4\x01\n" +
+	"\x13BatchCheckErrorCode\x12&\n" +
+	"\"BATCH_CHECK_ERROR_CODE_UNSPECIFIED\x10\x00\x12&\n" +
+	"\"BATCH_CHECK_ERROR_CODE_INPUT_ERROR\x10\x01\x12)\n" +
+	"%BATCH_CHECK_ERROR_CODE_INTERNAL_ERROR\x10\x02\x12\"\n" +
+	"\x1eBATCH_CHECK_ERROR_CODE_UNKNOWN\x10\x032\x8c\x01\n" +
 	"\x19AuthorizationCheckService\x12o\n" +
 	"\n" +
 	"BatchCheck\x12/.authorization.service.api.v1.BatchCheckRequest\x1a0.authorization.service.api.v1.BatchCheckResponseB\xfa\x01\n" +
@@ -348,22 +406,23 @@ func file_v1_check_proto_rawDescGZIP() []byte {
 	return file_v1_check_proto_rawDescData
 }
 
+var file_v1_check_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_v1_check_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_v1_check_proto_goTypes = []any{
-	(*TupleKey)(nil),               // 0: authorization.service.api.v1.TupleKey
-	(*BatchCheckItem)(nil),         // 1: authorization.service.api.v1.BatchCheckItem
-	(*BatchCheckRequest)(nil),      // 2: authorization.service.api.v1.BatchCheckRequest
-	(*BatchCheckSingleResult)(nil), // 3: authorization.service.api.v1.BatchCheckSingleResult
-	(*BatchCheckResponse)(nil),     // 4: authorization.service.api.v1.BatchCheckResponse
-	(*structpb.Struct)(nil),        // 5: google.protobuf.Struct
+	(BatchCheckErrorCode)(0),       // 0: authorization.service.api.v1.BatchCheckErrorCode
+	(*TupleKey)(nil),               // 1: authorization.service.api.v1.TupleKey
+	(*BatchCheckItem)(nil),         // 2: authorization.service.api.v1.BatchCheckItem
+	(*BatchCheckRequest)(nil),      // 3: authorization.service.api.v1.BatchCheckRequest
+	(*BatchCheckSingleResult)(nil), // 4: authorization.service.api.v1.BatchCheckSingleResult
+	(*BatchCheckResponse)(nil),     // 5: authorization.service.api.v1.BatchCheckResponse
 }
 var file_v1_check_proto_depIdxs = []int32{
-	0, // 0: authorization.service.api.v1.BatchCheckItem.contextual_tuples:type_name -> authorization.service.api.v1.TupleKey
-	5, // 1: authorization.service.api.v1.BatchCheckItem.context:type_name -> google.protobuf.Struct
-	1, // 2: authorization.service.api.v1.BatchCheckRequest.checks:type_name -> authorization.service.api.v1.BatchCheckItem
-	3, // 3: authorization.service.api.v1.BatchCheckResponse.results:type_name -> authorization.service.api.v1.BatchCheckSingleResult
-	2, // 4: authorization.service.api.v1.AuthorizationCheckService.BatchCheck:input_type -> authorization.service.api.v1.BatchCheckRequest
-	4, // 5: authorization.service.api.v1.AuthorizationCheckService.BatchCheck:output_type -> authorization.service.api.v1.BatchCheckResponse
+	1, // 0: authorization.service.api.v1.BatchCheckItem.contextual_tuples:type_name -> authorization.service.api.v1.TupleKey
+	2, // 1: authorization.service.api.v1.BatchCheckRequest.checks:type_name -> authorization.service.api.v1.BatchCheckItem
+	0, // 2: authorization.service.api.v1.BatchCheckSingleResult.error_code:type_name -> authorization.service.api.v1.BatchCheckErrorCode
+	4, // 3: authorization.service.api.v1.BatchCheckResponse.results:type_name -> authorization.service.api.v1.BatchCheckSingleResult
+	3, // 4: authorization.service.api.v1.AuthorizationCheckService.BatchCheck:input_type -> authorization.service.api.v1.BatchCheckRequest
+	5, // 5: authorization.service.api.v1.AuthorizationCheckService.BatchCheck:output_type -> authorization.service.api.v1.BatchCheckResponse
 	5, // [5:6] is the sub-list for method output_type
 	4, // [4:5] is the sub-list for method input_type
 	4, // [4:4] is the sub-list for extension type_name
@@ -381,13 +440,14 @@ func file_v1_check_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_v1_check_proto_rawDesc), len(file_v1_check_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_v1_check_proto_goTypes,
 		DependencyIndexes: file_v1_check_proto_depIdxs,
+		EnumInfos:         file_v1_check_proto_enumTypes,
 		MessageInfos:      file_v1_check_proto_msgTypes,
 	}.Build()
 	File_v1_check_proto = out.File
