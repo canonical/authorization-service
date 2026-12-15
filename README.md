@@ -381,8 +381,85 @@ View the results by opening `coverage.html` in your browser.
   - `GetPermissions`
   - `ListPermissions`
   - `DeletePermissions`
+- **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService`
+  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`, `ListRoleUsers`
+  - Permission catalog: `ListAvailablePermissions`
+  - Direct permissions: `ListRolePermissions`, `GrantRolePermissions`, `RevokeRolePermissions`, `ListUserPermissions`, `GrantUserPermissions`, `RevokeUserPermissions`, `ListGroupPermissions` (read-only)
+  - Role assignments: `ListUserRoles`, `AssignUserRole`, `RemoveUserRole`, `ListGroupRoles`, `AssignGroupRole`, `RemoveGroupRole`
+  - Operation status: `GetOperation`
 - **Envoy External Authorization**: `envoy.service.auth.v3.Authorization`
   - `Check`
+
+### ReBAC Management REST API (`/api/v1/*`, Port `8070`)
+
+The `RebacManagementService` is exposed over REST through the gRPC gateway. All
+endpoints authenticate an STS `Bearer` token (decoding `sts.v1.TokenClaims`:
+`sub`, `tenant_id`, `groups`), resolve an optional `tenant` scope, and inject
+ephemeral contextual `group#member` tuples into OpenFGA checks. Omit `tenant` to
+use the token's `tenant_id`; supply `tenant=""` to select global scope. List
+endpoints accept `page_size` up to 100. Non-exact `permission_type` filters accept
+an optional `resource_type`; omit it to expand across all applicable resource
+types.
+
+Asynchronous mutations return `202 Accepted` with
+`Location: /api/v1/operations/{operation_id}` (appending `?tenant={tenant}` when
+targeting a tenant or global scope other than the caller token's `tenant_id`)
+for processing through `permission_update_work`. `PUT /api/v1/roles/{role_id}`
+is synchronous and returns `200 OK`. Send `Idempotency-Key` (max 255 bytes, no
+control characters; scoped per caller, RPC, and target tenant) on asynchronous
+mutations to replay the original operation safely after authorization succeeds;
+reusing a key with a different request returns `409 Conflict`.
+- Roles: `GET /api/v1/roles`, `GET|PUT|DELETE /api/v1/roles/{role_id}`
+- Permission catalog: `GET /api/v1/permissions`
+- Direct permissions (keyset-paginated, `resource_type`/`resource_id`/`permission_type`/`exact` filters):
+  - `GET|POST|DELETE /api/v1/roles/{role_id}/permissions`
+  - `GET|POST|DELETE /api/v1/users/{user_id}/permissions`
+  - `GET /api/v1/groups/{group_id}/permissions` (read-only)
+- Role assignments:
+  - `GET /api/v1/users/{user_id}/roles`, `POST /api/v1/users/{user_id}/roles`, `DELETE /api/v1/users/{user_id}/roles/{role_id}`
+  - `GET /api/v1/groups/{group_id}/roles`, `POST /api/v1/groups/{group_id}/roles`, `DELETE /api/v1/groups/{group_id}/roles/{role_id}`
+  - `GET /api/v1/roles/{role_id}/users` lists direct user assignees
+- Operation status: `GET /api/v1/operations/{operation_id}`
+
+Permission listings are **direct-only** (stored `authorization_tuples`, no
+server-side role/group expansion); clients compose effective views from the
+`/roles` links plus the direct permission endpoints. The generated OpenAPI v2/v3
+specs live in `openapi/` (`api.swagger.json`, `api.yaml`).
+
+#### Authorization Model: `can_edit` Baseline, Attenuation & Type Eligibility
+
+Management resource permission checks use `can_edit` as the baseline grantable
+floor combined with **caller attenuation** (callers can grant or revoke at most
+the permissions they hold):
+
+- **Hierarchical `can_edit` floor + attenuation**: Standard manageable resource
+  types define `can_edit` as the baseline floor, with other relations layered
+  concentrically above or below it per resource business logic (for example,
+  `can_delete -> can_edit -> can_view` on `tenant` and `generic-asset`).
+  - Callers holding only below-baseline access (e.g. `can_view`) are denied
+    (`403 Forbidden`) when granting or revoking permissions.
+  - Callers holding `can_edit` can grant or revoke `can_edit` and implied lower
+    permissions (`can_view`), but cannot escalate to higher-priority permissions
+    they do not hold (`can_delete`, or e.g. a higher-priority `can_export`).
+  - Independent side relations (neither implying nor implied by `can_edit`)
+    require both `can_edit` and the requested relation.
+  - `GET /api/v1/users/{user_id}/permissions?permission_type=can_edit` (with or
+    without `resource_type`) finds grantable direct permissions across all
+    standardized resource types.
+  - Direct user permission mutations (`POST`/`DELETE /api/v1/users/{user_id}/permissions`)
+    also enforce tenant read access (`can_view` on `tenant:{tenant}`, or
+    `assignee` on `role:admin` when `tenant == ""`), and `POST` checks that
+    the target user holds `can_view` on `tenant:{tenant}` when `tenant != ""` (`#160`).
+- **Core primitive isolation**: Core primitives (`user`, `group`, `role`,
+  `service`) are excluded from `GET /api/v1/permissions` and rejected with
+  `400 Bad Request` on `POST` and `DELETE` under `/api/v1/{roles,users}/{id}/permissions`;
+  manage role and group access via `/api/v1/roles`, `/api/v1/users/{user_id}/roles`,
+  and `/api/v1/groups/{group_id}/roles`.
+- **Temporary `*/group` & standardization roadmap**: Federated types lacking
+  `can_edit` (such as `support/feature`) are excluded until migrated (`#162`,
+  `#163`), except scoped `<service>/group` (`*/group`, e.g. `support/group`)
+  types, which remain temporarily assignable via `/api/v1/*/permissions` (checking
+  the requested relation directly) until `#153` standardizes first-class groups.
 
 ### HTTP & Health Check Endpoints (Default Port `8070`)
 - `GET /healthz` - Liveness/readiness health check exposed across `serve`, `listen`, and `worker` via `internal/health` (returning `200 OK` with `Content-Type: application/json` and body `{"status":"SERVING"}`).

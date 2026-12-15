@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/oasdiff/yaml"
 )
 
 func TestNormalizeAsyncResponses(t *testing.T) {
@@ -118,7 +120,8 @@ func TestGeneratedOpenAPIContract(t *testing.T) {
 					t.Errorf("%s %s (%s) 202 response missing Location header", method, path, opID)
 				}
 				hasIdem := false
-				for _, rawParam := range op["parameters"].([]any) {
+				params, _ := op["parameters"].([]any)
+				for _, rawParam := range params {
 					param, _ := rawParam.(map[string]any)
 					if param["in"] == "header" && param["name"] == "Idempotency-Key" {
 						hasIdem = true
@@ -139,10 +142,68 @@ func TestGeneratedOpenAPIContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read api.yaml: %v", err)
 	}
-	yamlStr := string(rawYAML)
-	for _, needle := range []string{"/api/v1/roles/{roleId}/users:", "Bearer:", "Idempotency-Key", "Location:"} {
-		if !strings.Contains(yamlStr, needle) {
-			t.Errorf("api.yaml missing expected contract entry %q", needle)
+	var yamlDoc map[string]any
+	if _, err := yaml.Unmarshal(rawYAML, &yamlDoc, yaml.DecodeOpts{}); err != nil {
+		t.Fatalf("unmarshal api.yaml: %v", err)
+	}
+	yamlPaths, _ := yamlDoc["paths"].(map[string]any)
+	if _, ok := yamlPaths["/api/v1/roles/{roleId}/users"]; !ok {
+		t.Error("api.yaml missing /api/v1/roles/{roleId}/users")
+	}
+	comps, _ := yamlDoc["components"].(map[string]any)
+	secSchemes, _ := comps["securitySchemes"].(map[string]any)
+	if _, ok := secSchemes["Bearer"]; !ok {
+		t.Error("api.yaml missing Bearer securityScheme")
+	}
+	yamlSec, _ := yamlDoc["security"].([]any)
+	if len(yamlSec) == 0 {
+		t.Error("api.yaml missing top-level security requirement")
+	}
+	seenAsync := make(map[string]bool, len(asynchronousOperations))
+	for path, rawItem := range yamlPaths {
+		if !strings.HasPrefix(path, "/api/v1/") {
+			continue
+		}
+		item, _ := rawItem.(map[string]any)
+		for method, rawOp := range item {
+			op, ok := rawOp.(map[string]any)
+			if !ok {
+				continue
+			}
+			opID, _ := op["operationId"].(string)
+			if !asynchronousOperations[opID] {
+				continue
+			}
+			seenAsync[opID] = true
+			resps, _ := op["responses"].(map[string]any)
+			if _, has200 := resps["200"]; has200 {
+				t.Errorf("api.yaml %s %s (%s) must not declare 200", method, path, opID)
+			}
+			resp202, ok := resps["202"].(map[string]any)
+			if !ok {
+				t.Errorf("api.yaml %s %s (%s) missing 202 response", method, path, opID)
+				continue
+			}
+			headers, _ := resp202["headers"].(map[string]any)
+			if _, ok := headers["Location"]; !ok {
+				t.Errorf("api.yaml %s %s (%s) 202 response missing Location header", method, path, opID)
+			}
+			hasIdem := false
+			params, _ := op["parameters"].([]any)
+			for _, rawParam := range params {
+				param, _ := rawParam.(map[string]any)
+				if param["in"] == "header" && param["name"] == "Idempotency-Key" {
+					hasIdem = true
+				}
+			}
+			if !hasIdem {
+				t.Errorf("api.yaml %s %s (%s) missing Idempotency-Key header parameter", method, path, opID)
+			}
+		}
+	}
+	for opID := range asynchronousOperations {
+		if !seenAsync[opID] {
+			t.Errorf("api.yaml missing asynchronous operation %s", opID)
 		}
 	}
 }
