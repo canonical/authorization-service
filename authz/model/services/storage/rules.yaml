@@ -2,7 +2,7 @@ version: "1"
 service: storage
 revision: "2026.12.14.1"
 description: |
-  Route protection rules for the storage app (Ktesios), mirroring the Zeus gateway
+  Route protection rules for the storage service, mirroring the Zeus gateway
   resources. The API is served under /gateway/storage (rewritten by the Istio
   gateway to /storage/api). Pages and assets come from the frontend and never
   reach AS. Object access is checked per bucket, not per object. Priorities: 500
