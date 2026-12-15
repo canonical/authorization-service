@@ -1,6 +1,6 @@
 version: "1"
 service: vendor
-revision: "2026.12.10.1"
+revision: "2026.12.14.2"
 description: |
   Route protection rules for the vendor app, mirroring the Zeus gateway
   resources, which are exact matches. The API is served under /gateway/vendor
@@ -383,3 +383,42 @@ rules:
         permission: can_access
         object_resource_type: vendor/feature
         object_resource_id: groupManagement
+
+  # ─── Access probes ──────────────────────────────────────────────────────────
+  # Answered by the vendor app's access probe handler (@portal/access-check). The UI uses them
+  # in place of Cerberus checks.
+  - method: GET
+    match: '/gateway/vendor/access/feature/can_access/{id}'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: vendor/feature
+        object_resource_id: '{id}'
+
+  - method: GET
+    match: '/gateway/vendor/access/supplier/admin/{id}'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: admin
+        object_resource_type: vendor/supplier
+        object_resource_id: '{id}'
+
+  - method: GET
+    match: '/gateway/vendor/access/invitation/can_claim/{id}'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_claim
+        object_resource_type: vendor/invitation
+        object_resource_id: '{id}'
+
+  - method: GET
+    match: '/gateway/vendor/access/group/member/{id}'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: member
+        object_resource_type: vendor/group
+        object_resource_id: '{id}'
