@@ -1392,6 +1392,10 @@
   "swagger": "2.0",
   "tags": [
     {
+      "description": "AuthorizationCheckService exposes raw OpenFGA BatchCheck evaluation over gRPC\nfor trusted internal backend services.",
+      "name": "AuthorizationCheckService"
+    },
+    {
       "description": "RebacManagementService exposes domain-level ReBAC management over gRPC and\nthe REST gateway (/api/v1/*). All endpoints authenticate an STS Bearer JWT,\nresolve an optional tenant scope, and authorize payloads before queueing\nasynchronous permission-update work.",
       "name": "RebacManagementService"
     }

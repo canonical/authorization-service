@@ -383,6 +383,8 @@ View the results by opening `coverage.html` in your browser.
   - Operation status: `GetOperation`
 - **Permission Ingestion Service**: `authorization.service.api.v1.PermissionIngestionService`
   - `IngestPermissionUpdate`
+- **Authorization Check Service**: `authorization.service.api.v1.AuthorizationCheckService`
+  - `BatchCheck` — raw gRPC-only OpenFGA `BatchCheck` endpoint for internal backend search filtering (`1..50` checks per request, `subject`/`relation`/`object` tuples, up to `100` deduplicated `contextual_tuples` per check, positional results with per-item `error` and `error_code`). Access currently relies on private-network reachability to `:9091` (not exposed over REST; no database or OpenFGA model migration required). Follow-ups: caller authentication and object-type scoping ([#171](https://github.com/canonical/authorization-service/issues/171)), caller `contextual_tuples` restrictions ([#172](https://github.com/canonical/authorization-service/issues/172)), and condition `context` support ([#173](https://github.com/canonical/authorization-service/issues/173)).
 - **Envoy External Authorization**: `envoy.service.auth.v3.Authorization`
   - `Check`
 

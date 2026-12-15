@@ -233,3 +233,16 @@ func TestGateway_ManagementHeadersAndAcceptedResponse(t *testing.T) {
 		t.Fatal("timed out waiting for management metadata")
 	}
 }
+
+func TestNewGateway_BatchCheckNotExposed(t *testing.T) {
+	logger, _ := testutil.CapturingLogger(t)
+	gw, err := NewGateway(stubServerConfig{addr: "127.0.0.1:0"}, metrics.NewRegistry(), logger)
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, "/authorization.service.api.v1.AuthorizationCheckService/BatchCheck", nil)
+	rec := httptest.NewRecorder()
+
+	gw.server.Handler.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}

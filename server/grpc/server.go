@@ -27,7 +27,8 @@ import (
 type Server struct {
 	grpcServer          *grpc.Server
 	listener            net.Listener
-	externalAuthz       *authz.ExternalAuthzService
+externalAuthz       *authz.ExternalAuthzService
+	batchCheck          *authz.BatchCheckService
 	permissionIngestion *listen.GRPCIngestionServer
 	rebacManagement     *management.GRPCServer
 
@@ -41,6 +42,13 @@ type ServerOption func(*Server)
 func WithExternalAuthz(svc *authz.ExternalAuthzService) ServerOption {
 	return func(s *Server) {
 		s.externalAuthz = svc
+	}
+}
+
+// WithBatchCheckService sets the raw BatchCheck service
+func WithBatchCheckService(svc *authz.BatchCheckService) ServerOption {
+	return func(s *Server) {
+		s.batchCheck = svc
 	}
 }
 
@@ -115,6 +123,11 @@ func NewServer(cfg *config.ServerConfig, logger *slog.Logger, reg *prometheus.Re
 	if server.externalAuthz != nil {
 		server.externalAuthz.Register(grpcServer)
 		logger.Info("Registered Envoy External Authorization service")
+	}
+
+	if server.batchCheck != nil {
+		server.batchCheck.Register(grpcServer)
+		logger.Info("Registered Authorization Check service")
 	}
 
 	if server.permissionIngestion != nil {
