@@ -83,8 +83,7 @@ The external authorization service SHALL observe and record authentication type 
 - **THEN** the service observes durations for STS token exchange partitioned by exchange type (`session` vs `token`), resource mapping, and OpenFGA check
 
 ### Requirement: STS TokenClaims Decoding
-The external authorization service SHALL decode verified internal STS JWT payloads into `sts.v1.TokenClaims` with `DiscardUnknown: true` while tolerating RFC 7519 array `aud` and fractional `iat`/`exp` values. Envoy `Check` SHALL treat `claims.tenant_id` as observability-only, while `MULTITENANCY_ENABLED` only checks `matchedRule.Tenant` and gates `tenant` log population until removed in `#137`.
-
+The external authorization service SHALL decode verified internal STS JWT payloads into `sts.v1.TokenClaims` with `DiscardUnknown: true` while tolerating RFC 7519 array `aud` and fractional `iat`/`exp` values. Envoy `Check` SHALL treat `claims.tenant_id` as observability-only without multitenancy gating.
 #### Scenario: Token without groups tolerates unknown claims and RFC 7519 timestamps
 - **WHEN** STS mints an internal JWT with `sub = "u-1"`, no `groups` claim (or only empty entries), unknown future claims, array `aud`, or fractional `iat`/`exp`
 - **THEN** the service decodes `sts.v1.TokenClaims` without error, leaves `ContextualTuples` empty on `BatchCheck` items, and evaluates direct checks normally
@@ -104,7 +103,7 @@ The external authorization service SHALL decode verified internal STS JWT payloa
 The external authorization service SHALL attach one contextual tuple `(user:<sub_id>, member, group:<group_id>)` per unique non-empty `groups` entry to each OpenFGA `BatchCheck` item. It SHALL fail closed (`403 Forbidden`, `Warn` log with `subject` and `tenant`, `invalid_groups_claim` metric) when any entry equals `*`, exceeds 250 bytes, contains `#`, `:`, whitespace, or control characters, or exceeds 100 unique non-empty groups.
 
 #### Scenario: Authorizing a request via contextual group-to-role membership
-- **WHEN** an STS JWT carries `sub = "u-1"`, `tenant_id = "canonical"`, and `groups = ["g-eng", "g-ops"]`, no `user:u-1 -> group:g-eng` tuple exists in OpenFGA, and OpenFGA stores `(group:g-eng#member, assignee, role:r-1)` plus `(role:r-1#assignee, editor, generic-asset:doc-1)`
+- **WHEN** an STS JWT carries `sub = "u-1"`, `tenant_id = "canonical"`, and `groups = ["g-eng", "g-ops"]`, no `user:u-1 -> group:g-eng` tuple exists in OpenFGA, and OpenFGA stores `(group:g-eng#member, assignee, role:r-1)` plus `(role:r-1#assignee, can_edit, generic-asset:doc-1)`
 - **THEN** the service attaches `(user:u-1, member, group:g-eng)` and `(user:u-1, member, group:g-ops)` as contextual tuples on every `BatchCheck` item and permits the request
 
 #### Scenario: Deduplicating repeated group identifiers before BatchCheck

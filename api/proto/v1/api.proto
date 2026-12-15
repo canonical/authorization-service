@@ -30,24 +30,19 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
   produces: "application/json"
   security_definitions: {
     security: {
-      key: "OAuth2"
+      key: "Bearer"
       value: {
-        type: TYPE_OAUTH2
-        flow: FLOW_ACCESS_CODE
-        authorization_url: "https://auth.canonical.com/oauth/authorize"
-        token_url: "https://auth.canonical.com/oauth/token"
-        scopes: {
-          scope: {
-            key: "openid"
-          }
-          scope: {
-            key: "profile"
-          }
-          scope: {
-            key: "email"
-          }
-        }
+        type: TYPE_API_KEY
+        in: IN_HEADER
+        name: "Authorization"
+        description: "STS Bearer JWT"
       }
+    }
+  }
+  security: {
+    security_requirement: {
+      key: "Bearer"
+      value: {}
     }
   }
 };

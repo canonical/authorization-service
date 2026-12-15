@@ -13,6 +13,7 @@ echo -e "${BLUE}🧪 Running tests...${NC}"
 # Run unit tests
 echo -e "${BLUE}📝 Running unit tests (short)...${NC}"
 go test -v -short -race ./... -coverprofile=coverage.out
+(cd openapi && go test -race ./...)
 
 # Display coverage
 COVERAGE=$(go tool cover -func=coverage.out | grep total | awk '{print $3}')

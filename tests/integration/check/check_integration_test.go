@@ -33,7 +33,6 @@ import (
 	"github.com/canonical/authorization-service/tests/integration/suite"
 )
 
-
 type recordedCheckMetric struct {
 	result   string
 	reason   string
@@ -61,6 +60,7 @@ func (m *recordingAuthzMetrics) reset() []recordedCheckMetric {
 	m.checks = nil
 	return out
 }
+
 // newTestIDToken creates an *oidc.IDToken with the given claims JSON set via reflection.
 func newTestIDToken(t *testing.T, claimsJSON []byte) *oidc.IDToken {
 	t.Helper()
@@ -138,7 +138,7 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 		},
 		{
 			User:     "role:r-eng#assignee",
-			Relation: "editor",
+			Relation: "can_edit",
 			Object:   "generic-asset:doc-1",
 		},
 	}
@@ -253,25 +253,24 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 	mockResourceMapper.EXPECT().
 		Map(gomock.Any(), "charlie@example.com", "GET", "/ready").
 		Return([]client.ClientBatchCheckItem{
-			{User: "user:charlie@example.com", Relation: "editor", Object: "generic-asset:doc-1", CorrelationId: "corr-charlie"},
+			{User: "user:charlie@example.com", Relation: "can_edit", Object: "generic-asset:doc-1", CorrelationId: "corr-charlie"},
 		}, &rules.RuleWithTuples{Id: "rule-docs", Tenant: &tenantCanonical}, nil).
 		AnyTimes()
 
 	mockResourceMapper.EXPECT().
 		Map(gomock.Any(), "charlie-nogroups@example.com", "GET", "/ready").
 		Return([]client.ClientBatchCheckItem{
-			{User: "user:charlie-nogroups@example.com", Relation: "editor", Object: "generic-asset:doc-1", CorrelationId: "corr-charlie-nogroups"},
+			{User: "user:charlie-nogroups@example.com", Relation: "can_edit", Object: "generic-asset:doc-1", CorrelationId: "corr-charlie-nogroups"},
 		}, &rules.RuleWithTuples{Id: "rule-docs", Tenant: &tenantCanonical}, nil).
 		AnyTimes()
 
-	// Instantiate ExternalAuthzService with MultitenancyEnabled = true and register
+	// Instantiate ExternalAuthzService and register it.
 	metrics := &recordingAuthzMetrics{}
 	extSvcMultitenant := authz.NewExternalAuthzService(
 		mockVerifier,
 		mockSTS,
 		mockResourceMapper,
 		fgaClient,
-		true, // multitenancyEnabled = true
 		metrics,
 		suite.TestLogger,
 		noop.NewTracerProvider().Tracer("test"),

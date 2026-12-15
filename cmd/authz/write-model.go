@@ -17,6 +17,7 @@ import (
 	authzservice "github.com/canonical/authorization-service/internal/service/authz"
 	"github.com/canonical/authorization-service/internal/version"
 )
+
 // writeModelCmd represents the write-model command
 var writeModelCmd = &cobra.Command{
 	Use:   "write-model [store-id]",
@@ -114,8 +115,9 @@ func WriteAuthorizationModel(ctx context.Context, storeID string, cfg *config.Co
 		return fmt.Errorf("failed to create OpenFGA client: %w", err)
 	}
 
-	if cfg.OpenFGA.Timeout > 0 && fgaClient.GetConfig().HTTPClient != nil {
-		fgaClient.GetConfig().HTTPClient.Timeout = cfg.OpenFGA.Timeout
+	if cfg.OpenFGA.Timeout > 0 {
+		sdkConfig := fgaClient.GetConfig()
+		sdkConfig.HTTPClient = config.CloneHTTPClient(sdkConfig.HTTPClient, cfg.OpenFGA.Timeout)
 	}
 
 	// Write the authorization model via the SDK

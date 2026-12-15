@@ -14,16 +14,16 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	dockercontainer "github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/pressly/goose/v3"
+	kafka "github.com/segmentio/kafka-go"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
-	"google.golang.org/protobuf/proto"
 	"go.opentelemetry.io/otel/trace/noop"
-	kafka "github.com/segmentio/kafka-go"
+	"google.golang.org/protobuf/proto"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/internal/integration/postgres"
@@ -249,7 +249,7 @@ func SampleEnvelope(slug, idempotencyKey string) *messagesv1.PermissionUpdateEnv
 			{
 				Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
 				Subject:  "user:u1",
-				Relation: "viewer",
+				Relation: "can_view",
 				Object:   "generic-asset:a1",
 			},
 		},

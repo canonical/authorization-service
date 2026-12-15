@@ -89,7 +89,7 @@ func TestCheck_ContextualGroups_Integration(t *testing.T) {
 		},
 		{
 			User:     "role:r-eng#assignee",
-			Relation: "editor",
+			Relation: "can_edit",
 			Object:   "generic-asset:doc-1",
 		},
 		{
@@ -146,7 +146,7 @@ func TestCheck_ContextualGroups_Integration(t *testing.T) {
 		Map(gomock.Any(), "u-charlie", "GET", "/docs/1").
 		DoAndReturn(func(_ context.Context, sub, _, _ string) ([]client.ClientBatchCheckItem, *rules.RuleWithTuples, error) {
 			return []client.ClientBatchCheckItem{
-				{User: "user:" + sub, Relation: "editor", Object: "generic-asset:doc-1", CorrelationId: "0"},
+				{User: "user:" + sub, Relation: "can_edit", Object: "generic-asset:doc-1", CorrelationId: "0"},
 			}, &rules.RuleWithTuples{Id: "rule-docs", Tenant: &tenantCanonical}, nil
 		}).
 		Times(4)
@@ -164,7 +164,7 @@ func TestCheck_ContextualGroups_Integration(t *testing.T) {
 	}
 	grpcServer := grpc.NewServer()
 	extSvc := authz.NewExternalAuthzService(
-		mockVerifier, mockSTS, mockMapper, fgaClient, true, nil, suite.TestLogger, noop.NewTracerProvider().Tracer("test"),
+		mockVerifier, mockSTS, mockMapper, fgaClient, nil, suite.TestLogger, noop.NewTracerProvider().Tracer("test"),
 	)
 	extSvc.Register(grpcServer)
 	go func() { _ = grpcServer.Serve(l) }()
