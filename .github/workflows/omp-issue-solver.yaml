@@ -1,0 +1,207 @@
+name: OMP Issue Solver
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Issue number to resolve"
+        required: true
+        type: number
+      dry_run:
+        description: "Solve only; comment the summary without pushing or opening a PR"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: omp-solve-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: true
+
+jobs:
+  solve:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request == null &&
+      startsWith(github.event.comment.body, '/omp-solve') &&
+      (github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'COLLABORATOR'))
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      status: ${{ steps.solve.outputs.status }}
+      issue_number: ${{ steps.meta.outputs.issue_number }}
+    steps:
+      - name: Resolve issue number
+        id: meta
+        run: echo "issue_number=${ISSUE_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Create work branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "omp/issue-${ISSUE_NUMBER}-${{ github.run_id }}"
+
+      - name: Fetch issue context
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue view "${ISSUE_NUMBER}" --json number,title,body,comments > issue-context.json
+
+      - name: Setup Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: Install omp (pinned installer)
+        run: |
+          curl -fsSL https://omp.sh/install.sh -o omp-install.sh
+          echo "aa2473e4c73b56127ee9c7282a99d8ccd71c7a046cb493c3c357435f23d4eb09  omp-install.sh" | sha256sum -c -
+          sh omp-install.sh --binary --ref v19.4.2
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run OMP issue solver
+        id: solve
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_CI_KEY }}
+        run: |
+          PROMPT=$(sed "s/ISSUE_NUMBER/${ISSUE_NUMBER}/g" .github/prompts/omp-issue-solver.md)
+          set +e
+          omp -p --no-session --advisor --approval-mode yolo \
+            --max-time 45m --max-cost 5 "$PROMPT" > omp-solve.md 2> omp-solve.log
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Export solver patch
+        run: |
+          git format-patch "origin/${DEFAULT_BRANCH}..HEAD" --stdout > solve.patch
+
+      - name: Upload solver outputs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: solver-outputs
+          path: |
+            solve.patch
+            omp-solve.md
+            omp-solve.log
+            issue-context.json
+
+      - name: Verify solver succeeded
+        env:
+          STATUS: ${{ steps.solve.outputs.status }}
+        run: |
+          if [ "$STATUS" != "0" ]; then
+            echo "OMP exited with status ${STATUS}; refusing to publish." >&2
+            exit 1
+          fi
+
+  publish:
+    needs: solve
+    if: ${{ !inputs.dry_run && needs.solve.outputs.status == '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      ISSUE_NUMBER: ${{ needs.solve.outputs.issue_number }}
+      WORK_BRANCH: omp/issue-${{ needs.solve.outputs.issue_number }}-${{ github.run_id }}
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Download solver outputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: solver-outputs
+          path: artifacts
+
+      - name: Apply patch, verify branch, and open PR
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ ! -s artifacts/solve.patch ]; then
+            {
+              echo "### ⚠️ OMP produced no commits for this issue (exit ${{ needs.solve.outputs.status }})"
+              echo
+              echo '<details><summary>Run log tail</summary>'
+              echo
+              echo '```'
+              if [ -f artifacts/omp-solve.log ]; then tail -n 40 artifacts/omp-solve.log; fi
+              echo '```'
+              echo '</details>'
+            } | gh issue comment "${ISSUE_NUMBER}" --body-file -
+            exit 0
+          fi
+          git switch -c "$WORK_BRANCH"
+          test "$(git branch --show-current)" = "$WORK_BRANCH"
+          git am < artifacts/solve.patch
+          {
+            echo "Closes #${ISSUE_NUMBER}."
+            echo
+            echo "Implemented by [OMP](https://omp.sh) with the repository's \`.omp/\` configuration (openweight OpenRouter stack) via \`/omp-solve\`."
+            echo
+            echo '<details><summary>Agent summary</summary>'
+            echo
+            cat artifacts/omp-solve.md
+            echo
+            echo '</details>'
+          } > omp-pr-body.md
+          ISSUE_TITLE="$(gh issue view "${ISSUE_NUMBER}" --json title --jq .title)"
+          PR_URL=$(gh pr create --title "Resolve issue #${ISSUE_NUMBER}: ${ISSUE_TITLE}" --body-file omp-pr-body.md --base "$DEFAULT_BRANCH" --head "$WORK_BRANCH")
+          gh issue comment "${ISSUE_NUMBER}" --body "🔧 Opened ${PR_URL} with a proposed resolution."
+
+  report:
+    needs: solve
+    if: ${{ inputs.dry_run && needs.solve.outputs.status == '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ISSUE_NUMBER: ${{ needs.solve.outputs.issue_number }}
+    steps:
+      - name: Download solver outputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: solver-outputs
+          path: artifacts
+
+      - name: Report dry run
+        run: |
+          {
+            echo "### 🧪 OMP dry run for this issue (no branch pushed, no PR opened)"
+            echo
+            echo '<details><summary>Agent summary</summary>'
+            echo
+            if [ -s artifacts/omp-solve.md ]; then
+              cat artifacts/omp-solve.md
+            else
+              echo "_(no output; exit ${{ needs.solve.outputs.status }})_"
+              echo
+              echo '```'
+              if [ -f artifacts/omp-solve.log ]; then tail -n 40 artifacts/omp-solve.log; fi
+              echo '```'
+            fi
+            echo '</details>'
+          } | gh issue comment "${ISSUE_NUMBER}" --body-file -

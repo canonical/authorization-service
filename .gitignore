@@ -55,3 +55,17 @@ k8s/dev-setup/k8s-bridge.env
 .agents/skills/openspec-propose/
 .agents/skills/openspec-sync-specs/
 .agents/skills/openspec-update-change/
+
+# OMP local/runtime state (project config, agent assets, and rules under .omp/ stay tracked)
+.omp/*.lock
+.omp/broken-*
+.omp/sessions/
+.omp/blobs/
+.omp/cache/
+.omp/compaction/
+.omp/tmp/
+.omp/screenshots/
+.omp/*.db*
+.omp/.env
+.omp/.env.local
+.omp/.env.*.local
