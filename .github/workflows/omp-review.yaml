@@ -1,0 +1,112 @@
+name: OMP Code Review
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to review"
+        required: true
+        type: number
+
+concurrency:
+  group: omp-review-${{ github.event.issue.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request &&
+      (startsWith(github.event.comment.body, '/omp-review') || startsWith(github.event.comment.body, '/opencode-review')) &&
+      (github.event.comment.author_association == 'MEMBER' || github.event.comment.author_association == 'OWNER' || github.event.comment.author_association == 'COLLABORATOR'))
+    env:
+      PR_NUMBER: ${{ github.event.issue.number || inputs.pr_number }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+
+    steps:
+      - name: Parse model override from comment
+        id: parse
+        if: github.event_name == 'issue_comment'
+        env:
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          if [[ "$COMMENT_BODY" =~ model=([A-Za-z0-9._:/~@-]+) ]]; then
+            echo "MODEL=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "MODEL=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: true
+          fetch-depth: 0
+
+      - name: Checkout PR branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr checkout "${PR_NUMBER}"
+
+      - name: Fetch PR diff
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr diff "${PR_NUMBER}" > pr.diff
+
+      - name: Apply trusted OMP config and prompt from the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git fetch origin "${DEFAULT_BRANCH}"
+          rm -rf .omp .github/prompts/omp-review.md
+          git checkout "origin/${DEFAULT_BRANCH}" -- .omp .github/prompts/omp-review.md \
+            || echo "::notice::Trusted .omp config/prompt not yet on ${DEFAULT_BRANCH}; continuing with defaults"
+
+      - name: Install omp (pinned installer)
+        run: |
+          curl -fsSL https://omp.sh/install.sh -o omp-install.sh
+          echo "aa2473e4c73b56127ee9c7282a99d8ccd71c7a046cb493c3c357435f23d4eb09  omp-install.sh" | sha256sum -c -
+          sh omp-install.sh --binary --ref v19.4.2
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run OMP review
+        id: review
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_CI_KEY }}
+          MODEL: ${{ steps.parse.outputs.MODEL }}
+        run: |
+          MODEL_ARGS=()
+          if [ -n "$MODEL" ]; then MODEL_ARGS=(--model "$MODEL"); fi
+          PROMPT=$(sed "s/PR_NUMBER/${PR_NUMBER}/g" .github/prompts/omp-review.md)
+          set +e
+          omp -p --no-session --advisor --no-tools --tools read,grep,glob,find \
+            --max-time 30m --max-cost 2 "${MODEL_ARGS[@]}" "$PROMPT" > omp-review.md 2> omp-review.log
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Post review to PR
+        if: always() && steps.review.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -s omp-review.md ]; then
+            gh pr review "${PR_NUMBER}" --comment --body-file omp-review.md
+          else
+            {
+              echo "### ⚠️ OMP review produced no output (exit ${{ steps.review.outputs.status }})"
+              echo
+              echo '<details><summary>Run log tail</summary>'
+              echo
+              echo '```'
+              if [ -f omp-review.log ]; then tail -n 40 omp-review.log; fi
+              echo '```'
+              echo '</details>'
+            } > omp-review-fallback.md
+            gh pr comment "${PR_NUMBER}" --body-file omp-review-fallback.md
+          fi
