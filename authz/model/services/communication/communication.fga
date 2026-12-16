@@ -1,0 +1,7 @@
+module communication
+
+# Objects: communication, administration.
+# The Portal operator role (core.fga) is granted can_access on both.
+type communication/feature
+  relations
+    define can_access: [user, role#assignee]
