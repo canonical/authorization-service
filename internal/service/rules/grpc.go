@@ -15,6 +15,8 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	rulesv1 "github.com/canonical/authorization-service/api/v1"
@@ -90,10 +92,14 @@ func (s *RuleIngestionServer) IngestServiceRules(
 		s.metrics.RecordRuleIngest(resultLabel, time.Since(start))
 	}()
 
+	peerAddr, reqID := requestMetadata(ctx)
+
 	serviceSlug := strings.TrimSpace(req.GetService())
-	if serviceSlug == "" {
+	if err := validateServiceSlug(serviceSlug); err != nil {
 		resultLabel = "invalid"
-		return nil, invalidArgumentWithViolations("service", "service must not be empty")
+		s.logger.WarnContext(ctx, "Rejected rule ingestion with invalid service slug",
+			"request_id", reqID, "service", serviceSlug, "result", resultLabel, "peer", peerAddr, "error", err)
+		return nil, invalidArgumentWithViolations("service", fmt.Sprintf("service %s", err.Error()))
 	}
 
 	seedFile := protoToSeedFile(req, serviceSlug)
@@ -104,7 +110,9 @@ func (s *RuleIngestionServer) IngestServiceRules(
 
 	typeRelations, err := s.loadLiveTypeRelations(ctx)
 	if err != nil {
-		s.logger.ErrorContext(ctx, "Failed to read live OpenFGA authorization model", "service", serviceSlug, "error", err)
+		s.logger.ErrorContext(ctx, "Failed to read live OpenFGA authorization model",
+			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+			"result", resultLabel, "peer", peerAddr, "error", err)
 		return nil, status.Error(codes.Internal, "failed to read active authorization model")
 	}
 
@@ -114,16 +122,24 @@ func (s *RuleIngestionServer) IngestServiceRules(
 
 	if len(validationErrs) > 0 {
 		resultLabel = "invalid"
+		s.logger.WarnContext(ctx, "Rejected rule ingestion due to validation errors",
+			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+			"result", resultLabel, "violation_count", len(validationErrs), "peer", peerAddr)
 		return nil, invalidArgumentFromErrors(validationErrs)
 	}
 
 	warnings := s.collectOverlapWarnings(ctx, serviceSlug, seedFile.Rules)
 
 	if req.GetDryRun() {
+		dbCtx, cancel := context.WithTimeout(ctx, defaultExternalTimeout)
+		defer cancel()
+
 		activeRev := ""
-		stored, err := s.repo.GetServiceRulesBySlug(ctx, serviceSlug)
+		stored, err := s.repo.GetServiceRulesBySlug(dbCtx, serviceSlug)
 		if err != nil && !errors.Is(err, repository.ErrServiceRulesNotFound) {
-			s.logger.ErrorContext(ctx, "Failed to read active revision during dry-run", "service", serviceSlug, "error", err)
+			s.logger.ErrorContext(ctx, "Failed to read active revision during dry-run",
+				"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+				"result", resultLabel, "peer", peerAddr, "error", err)
 			return nil, status.Error(codes.Internal, "failed to read active revision")
 		}
 		if stored != nil {
@@ -131,8 +147,9 @@ func (s *RuleIngestionServer) IngestServiceRules(
 		}
 		resultLabel = "validated"
 		s.logger.InfoContext(ctx, "Dry-run rule validation succeeded",
-			"service", serviceSlug, "incoming_revision", seedFile.Revision,
-			"active_revision", activeRev, "warning_count", len(warnings))
+			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+			"active_revision", activeRev, "result", resultLabel,
+			"warning_count", len(warnings), "peer", peerAddr)
 		return &rulesv1.IngestServiceRulesResponse{
 			Status:         rulesv1.IngestStatus_INGEST_STATUS_VALIDATED,
 			ActiveRevision: activeRev,
@@ -146,27 +163,38 @@ func (s *RuleIngestionServer) IngestServiceRules(
 		return nil, invalidArgumentWithViolations("rules", err.Error())
 	}
 
-	tx, err := s.db.Begin(ctx)
+	txCtx, txCancel := context.WithTimeout(ctx, defaultExternalTimeout)
+	defer txCancel()
+
+	tx, err := s.db.Begin(txCtx)
 	if err != nil {
-		s.logger.ErrorContext(ctx, "Failed to begin rule ingestion transaction", "service", serviceSlug, "error", err)
+		s.logger.ErrorContext(ctx, "Failed to begin rule ingestion transaction",
+			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+			"result", resultLabel, "peer", peerAddr, "error", err)
 		return nil, status.Error(codes.Internal, "failed to begin transaction")
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() { _ = tx.Rollback(txCtx) }()
 
-	serviceID, err := s.repo.UpsertFederatedService(ctx, tx, seedFile.Service, seedFile.Description)
+	serviceID, err := s.repo.UpsertFederatedService(txCtx, tx, seedFile.Service, seedFile.Description)
 	if err != nil {
-		s.logger.ErrorContext(ctx, "Failed to upsert federated service", "service", serviceSlug, "error", err)
+		s.logger.ErrorContext(ctx, "Failed to upsert federated service",
+			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+			"result", resultLabel, "peer", peerAddr, "error", err)
 		return nil, status.Error(codes.Internal, "failed to persist service")
 	}
 
-	if err := s.repo.LockFederatedService(ctx, tx, serviceID); err != nil {
-		s.logger.ErrorContext(ctx, "Failed to lock federated service", "service", serviceSlug, "error", err)
+	if err := s.repo.LockFederatedService(txCtx, tx, serviceID); err != nil {
+		s.logger.ErrorContext(ctx, "Failed to lock federated service",
+			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+			"result", resultLabel, "peer", peerAddr, "error", err)
 		return nil, status.Error(codes.Internal, "failed to lock service")
 	}
 
-	dbRevision, found, err := s.repo.GetCurrentRevision(ctx, tx, serviceID)
+	dbRevision, found, err := s.repo.GetCurrentRevision(txCtx, tx, serviceID)
 	if err != nil {
-		s.logger.ErrorContext(ctx, "Failed to read current rule revision", "service", serviceSlug, "error", err)
+		s.logger.ErrorContext(ctx, "Failed to read current rule revision",
+			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+			"result", resultLabel, "peer", peerAddr, "error", err)
 		return nil, status.Error(codes.Internal, "failed to read current revision")
 	}
 
@@ -175,34 +203,39 @@ func (s *RuleIngestionServer) IngestServiceRules(
 		case cmp < 0:
 			resultLabel = "skipped"
 			s.logger.InfoContext(ctx, "Skipped rule ingestion (rollforward-only)",
-				"service", serviceSlug, "incoming_revision", seedFile.Revision,
-				"active_revision", dbRevision, "warning_count", len(warnings))
+				"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+				"active_revision", dbRevision, "result", resultLabel,
+				"warning_count", len(warnings), "peer", peerAddr)
 			return &rulesv1.IngestServiceRulesResponse{
 				Status:         rulesv1.IngestStatus_INGEST_STATUS_SKIPPED,
 				ActiveRevision: dbRevision,
 				Warnings:       warnings,
 			}, nil
 		case cmp == 0:
-			current, err := s.repo.GetCurrentRules(ctx, tx, serviceID)
+			current, err := s.repo.GetCurrentRules(txCtx, tx, serviceID)
 			if err != nil {
-				s.logger.ErrorContext(ctx, "Failed to read active rules for revision comparison", "service", serviceSlug, "error", err)
+				s.logger.ErrorContext(ctx, "Failed to read active rules for revision comparison",
+					"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+					"result", resultLabel, "peer", peerAddr, "error", err)
 				return nil, status.Error(codes.Internal, "failed to read active rules")
 			}
 			if ruleSetsEqual(seedFile.Rules, current.Rules) {
 				resultLabel = "skipped"
 				s.logger.InfoContext(ctx, "Skipped identical rule ingestion",
-					"service", serviceSlug, "incoming_revision", seedFile.Revision,
-					"active_revision", dbRevision, "warning_count", len(warnings))
+					"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+					"active_revision", dbRevision, "result", resultLabel,
+					"warning_count", len(warnings), "peer", peerAddr)
 				return &rulesv1.IngestServiceRulesResponse{
 					Status:         rulesv1.IngestStatus_INGEST_STATUS_SKIPPED,
 					ActiveRevision: dbRevision,
 					Warnings:       warnings,
 				}, nil
 			}
-			resultLabel = "skipped"
+			resultLabel = "invalid"
 			s.logger.WarnContext(ctx, "Rejected same-revision rule ingestion with different content",
-				"service", serviceSlug, "incoming_revision", seedFile.Revision,
-				"active_revision", dbRevision)
+				"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+				"active_revision", dbRevision, "result", resultLabel,
+				"warning_count", len(warnings), "peer", peerAddr)
 			return &rulesv1.IngestServiceRulesResponse{
 				Status:         rulesv1.IngestStatus_INGEST_STATUS_REJECTED_SAME_REVISION,
 				ActiveRevision: dbRevision,
@@ -216,20 +249,25 @@ func (s *RuleIngestionServer) IngestServiceRules(
 		warnings = append(warnings, fmt.Sprintf("forced overwrite: replaced active revision %s", dbRevision))
 	}
 
-	if err := s.repo.ReplaceServiceRules(ctx, tx, serviceID, seedFile.Revision, compiledRules); err != nil {
-		s.logger.ErrorContext(ctx, "Failed to replace service rules", "service", serviceSlug, "error", err)
+	if err := s.repo.ReplaceServiceRules(txCtx, tx, serviceID, seedFile.Revision, compiledRules); err != nil {
+		s.logger.ErrorContext(ctx, "Failed to replace service rules",
+			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+			"result", resultLabel, "peer", peerAddr, "error", err)
 		return nil, status.Error(codes.Internal, "failed to persist rules")
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		s.logger.ErrorContext(ctx, "Failed to commit rule ingestion transaction", "service", serviceSlug, "error", err)
+	if err := tx.Commit(txCtx); err != nil {
+		s.logger.ErrorContext(ctx, "Failed to commit rule ingestion transaction",
+			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+			"result", resultLabel, "peer", peerAddr, "error", err)
 		return nil, status.Error(codes.Internal, "failed to commit rules")
 	}
 
 	resultLabel = "applied"
 	s.logger.InfoContext(ctx, "Applied service rules",
-		"service", serviceSlug, "incoming_revision", seedFile.Revision,
-		"active_revision", seedFile.Revision, "warning_count", len(warnings))
+		"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+		"active_revision", seedFile.Revision, "result", resultLabel,
+		"warning_count", len(warnings), "peer", peerAddr)
 
 	return &rulesv1.IngestServiceRulesResponse{
 		Status:         rulesv1.IngestStatus_INGEST_STATUS_APPLIED,
@@ -243,17 +281,23 @@ func (s *RuleIngestionServer) GetServiceRules(
 	ctx context.Context,
 	req *rulesv1.GetServiceRulesRequest,
 ) (*rulesv1.GetServiceRulesResponse, error) {
+	peerAddr, reqID := requestMetadata(ctx)
+
 	serviceSlug := strings.TrimSpace(req.GetService())
-	if serviceSlug == "" {
-		return nil, invalidArgumentWithViolations("service", "service must not be empty")
+	if err := validateServiceSlug(serviceSlug); err != nil {
+		return nil, invalidArgumentWithViolations("service", fmt.Sprintf("service %s", err.Error()))
 	}
 
-	stored, err := s.repo.GetServiceRulesBySlug(ctx, serviceSlug)
+	dbCtx, cancel := context.WithTimeout(ctx, defaultExternalTimeout)
+	defer cancel()
+
+	stored, err := s.repo.GetServiceRulesBySlug(dbCtx, serviceSlug)
 	if err != nil {
 		if errors.Is(err, repository.ErrServiceRulesNotFound) {
 			return nil, status.Errorf(codes.NotFound, "no rules found for service %q", serviceSlug)
 		}
-		s.logger.ErrorContext(ctx, "Failed to query service rules", "service", serviceSlug, "error", err)
+		s.logger.ErrorContext(ctx, "Failed to query service rules",
+			"request_id", reqID, "service", serviceSlug, "peer", peerAddr, "error", err)
 		return nil, status.Error(codes.Internal, "failed to query service rules")
 	}
 
@@ -293,12 +337,33 @@ func (s *RuleIngestionServer) GetServiceRules(
 }
 
 func (s *RuleIngestionServer) collectOverlapWarnings(ctx context.Context, serviceSlug string, seedRules []rules.SeedRule) []string {
-	active, err := s.repo.GetActiveRuleMetadata(ctx, serviceSlug)
+	dbCtx, cancel := context.WithTimeout(ctx, defaultExternalTimeout)
+	defer cancel()
+
+	active, err := s.repo.GetActiveRuleMetadata(dbCtx, serviceSlug)
 	if err != nil {
-		s.logger.WarnContext(ctx, "Failed to read active rule metadata for overlap warnings", "service", serviceSlug, "error", err)
+		peerAddr, reqID := requestMetadata(ctx)
+		s.logger.WarnContext(ctx, "Failed to read active rule metadata for overlap warnings",
+			"request_id", reqID, "service", serviceSlug, "peer", peerAddr, "error", err)
 		return nil
 	}
 	return DetectPathOverlaps(seedRules, active)
+}
+
+func requestMetadata(ctx context.Context) (peerAddr, reqID string) {
+	peerAddr = "unknown"
+	if p, ok := peer.FromContext(ctx); ok && p != nil && p.Addr != nil {
+		peerAddr = p.Addr.String()
+	}
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		for _, key := range []string{"x-request-id", "request-id"} {
+			if vals := md.Get(key); len(vals) > 0 && vals[0] != "" {
+				reqID = vals[0]
+				break
+			}
+		}
+	}
+	return peerAddr, reqID
 }
 
 func (s *RuleIngestionServer) loadLiveTypeRelations(ctx context.Context) (map[string]map[string]struct{}, error) {
@@ -378,14 +443,28 @@ func invalidArgumentWithViolations(field, desc string) error {
 	return st.Err()
 }
 
+func violationField(msg string) string {
+	switch {
+	case strings.HasPrefix(msg, "invalid version "):
+		return "version"
+	case strings.HasPrefix(msg, "service slug "), strings.HasPrefix(msg, "invalid service slug "):
+		return "service"
+	case strings.HasPrefix(msg, "revision "):
+		return "revision"
+	default:
+		return "rules"
+	}
+}
+
 func invalidArgumentFromErrors(errs []error) error {
 	msgs := make([]string, len(errs))
 	violations := make([]*errdetails.BadRequest_FieldViolation, len(errs))
 	for i, err := range errs {
-		msgs[i] = err.Error()
+		msg := err.Error()
+		msgs[i] = msg
 		violations[i] = &errdetails.BadRequest_FieldViolation{
-			Field:       "rules",
-			Description: err.Error(),
+			Field:       violationField(msg),
+			Description: msg,
 		}
 	}
 	st := status.New(codes.InvalidArgument, strings.Join(msgs, "; "))

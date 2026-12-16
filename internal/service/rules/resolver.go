@@ -30,7 +30,8 @@ func NewRuleMatcher() *RuleMatcher {
 	return &RuleMatcher{}
 }
 
-// Match iterates over candidates (already sorted by priority ASC from the query)
+// Match iterates over candidates (already sorted deterministically by segment_count DESC,
+// priority ASC, length(static_prefix) DESC, service slug ASC, match ASC, id ASC)
 // and returns the first rule whose path_regex matches the given path.
 func (m *RuleMatcher) Match(candidates []*rules.RuleWithTuples, path string) (*rules.RuleWithTuples, error) {
 	for _, candidate := range candidates {

@@ -1,15 +1,16 @@
 // Copyright 2026 Canonical Ltd.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//go:generate mockgen -build_flags=--mod=mod -package=mocks -destination=mocks/mock_ingest.go . RuleIngestRepository,RuleIngestMetrics
-
 package rules
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -19,6 +20,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	rulesv1 "github.com/canonical/authorization-service/api/v1"
@@ -371,5 +374,104 @@ func TestRuleIngestionServer_GetServiceRules(t *testing.T) {
 
 		_, err := srv.GetServiceRules(context.Background(), &rulesv1.GetServiceRulesRequest{Service: "support"})
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	})
+
+	t.Run("rejects malformed service slugs", func(t *testing.T) {
+		srv := newTestRuleIngestionServer(&fakeRuleRepo{})
+		for _, badSlug := range []string{"", "bad/slug", "bad:slug", "bad slug", "-leading"} {
+			_, err := srv.GetServiceRules(context.Background(), &rulesv1.GetServiceRulesRequest{Service: badSlug})
+			assert.Equal(t, codes.InvalidArgument, status.Code(err), "slug=%q", badSlug)
+		}
+	})
+}
+
+type recordingRuleMetrics struct {
+	results []string
+}
+
+func (m *recordingRuleMetrics) RecordRuleIngest(result string, _ time.Duration) {
+	m.results = append(m.results, result)
+}
+
+func TestRuleIngestionServer_SlugMetricsLogsAndFieldViolations(t *testing.T) {
+	t.Run("rejects invalid service slug and records invalid metric", func(t *testing.T) {
+		rec := &recordingRuleMetrics{}
+		srv := NewRuleIngestionServer(&fakeFGAWithWrapper{}, "", &fakeDB{}, &fakeRuleRepo{}, rec, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+		for _, badSlug := range []string{"bad/slug", "bad:slug", "bad#slug", "bad slug", "-bad"} {
+			req := validIngestReq("1.0.0", false)
+			req.Service = badSlug
+			_, err := srv.IngestServiceRules(context.Background(), req)
+			st := status.Convert(err)
+			assert.Equal(t, codes.InvalidArgument, st.Code(), "slug=%q", badSlug)
+			require.NotEmpty(t, st.Details())
+			br, ok := st.Details()[0].(*errdetails.BadRequest)
+			require.True(t, ok)
+			assert.Equal(t, "service", br.GetFieldViolations()[0].GetField())
+		}
+		assert.Equal(t, []string{"invalid", "invalid", "invalid", "invalid", "invalid"}, rec.results)
+	})
+
+	t.Run("validation errors omit empty file suffix and report accurate fields", func(t *testing.T) {
+		srv := newTestRuleIngestionServer(&fakeRuleRepo{})
+		req := validIngestReq("", false)
+		req.Version = "2"
+
+		_, err := srv.IngestServiceRules(context.Background(), req)
+		st := status.Convert(err)
+		assert.Equal(t, codes.InvalidArgument, st.Code())
+		assert.NotContains(t, st.Message(), "in file ")
+
+		require.NotEmpty(t, st.Details())
+		br, ok := st.Details()[0].(*errdetails.BadRequest)
+		require.True(t, ok)
+		fields := make(map[string]bool)
+		for _, v := range br.GetFieldViolations() {
+			fields[v.GetField()] = true
+			assert.NotContains(t, v.GetDescription(), "in file ")
+		}
+		assert.True(t, fields["version"])
+		assert.True(t, fields["revision"])
+	})
+
+	t.Run("logs peer and request_id and records metric labels across outcomes", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+		rec := &recordingRuleMetrics{}
+		repo := &fakeRuleRepo{}
+		fga := &fakeFGAWithWrapper{
+			typeDefs: []openfgaSdk.TypeDefinition{
+				{Type: "user"},
+				{Type: "support/feature", Relations: &map[string]openfgaSdk.Userset{"can_access": {}}},
+			},
+		}
+		srv := NewRuleIngestionServer(fga, "", &fakeDB{}, repo, rec, logger)
+
+		ctx := peer.NewContext(context.Background(), &peer.Peer{
+			Addr: &net.TCPAddr{IP: net.ParseIP("10.0.0.42"), Port: 54321},
+		})
+		ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("x-request-id", "req-abc-123"))
+
+		// 1. dry-run -> validated
+		_, err := srv.IngestServiceRules(ctx, validIngestReq("1.0.0", true))
+		require.NoError(t, err)
+
+		// 2. apply -> applied
+		_, err = srv.IngestServiceRules(ctx, validIngestReq("1.0.0", false))
+		require.NoError(t, err)
+
+		// 3. identical re-apply -> skipped
+		_, err = srv.IngestServiceRules(ctx, validIngestReq("1.0.0", false))
+		require.NoError(t, err)
+
+		// 4. same revision different content -> FailedPrecondition + invalid metric
+		diff := validIngestReq("1.0.0", false)
+		diff.Rules[0].Match = "/support/other/{id}"
+		_, err = srv.IngestServiceRules(ctx, diff)
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+		assert.Equal(t, []string{"validated", "applied", "skipped", "invalid"}, rec.results)
+		assert.Contains(t, logBuf.String(), `"peer":"10.0.0.42:54321"`)
+		assert.Contains(t, logBuf.String(), `"request_id":"req-abc-123"`)
 	})
 }

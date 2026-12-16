@@ -4,9 +4,11 @@
 package authz
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -21,6 +23,7 @@ import (
 
 var (
 	rulesFile     string
+	rulesService  string
 	rulesDryRun   bool
 	rulesForce    bool
 	rulesGRPCAddr string
@@ -40,14 +43,15 @@ var rulesApplyCmd = &cobra.Command{
 }
 
 var rulesGetCmd = &cobra.Command{
-	Use:   "get <service-slug>",
+	Use:   "get [service-slug]",
 	Short: "Inspect active route rules for a service slug over gRPC",
-	Args:  cobra.ExactArgs(1),
+	Args:  cobra.MaximumNArgs(1),
 	RunE:  runRulesGet,
 }
 
 func init() {
 	rulesCmd.PersistentFlags().StringVar(&rulesGRPCAddr, "grpc-addr", "localhost:9091", "Authorization Service gRPC address")
+	rulesCmd.PersistentFlags().StringVar(&rulesService, "service", "", "Federated service slug (overrides empty YAML service on apply; alternative to positional arg on get)")
 
 	rulesApplyCmd.Flags().StringVarP(&rulesFile, "file", "f", "", "Path to rules.yaml file")
 	rulesApplyCmd.Flags().BoolVar(&rulesDryRun, "dry-run", false, "Validate against the remote OpenFGA model without applying changes")
@@ -73,10 +77,19 @@ func runRulesApply(cmd *cobra.Command, _ []string) error {
 	}
 
 	var sf rules.SeedFile
-	if err := yaml.Unmarshal(data, &sf); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&sf); err != nil {
 		return fmt.Errorf("failed to parse rules YAML %q: %w", rulesFile, err)
 	}
 	sf.FilePath = rulesFile
+
+	if svcFlag := strings.TrimSpace(rulesService); svcFlag != "" {
+		if sf.Service != "" && sf.Service != svcFlag {
+			return fmt.Errorf("service mismatch: --service %q does not match file service %q", svcFlag, sf.Service)
+		}
+		sf.Service = svcFlag
+	}
 
 	if err := rulesvc.ValidateSeedFile(sf); err != nil {
 		return fmt.Errorf("local validation failed: %w", err)
@@ -115,14 +128,38 @@ func executeRulesApply(
 	return nil
 }
 
+func resolveGetServiceSlug(flagVal string, args []string) (string, error) {
+	flagSlug := strings.TrimSpace(flagVal)
+	var argSlug string
+	if len(args) == 1 {
+		argSlug = strings.TrimSpace(args[0])
+	}
+	if flagSlug != "" && argSlug != "" && flagSlug != argSlug {
+		return "", fmt.Errorf("conflicting service slugs: --service %q and positional argument %q", flagSlug, argSlug)
+	}
+	slug := flagSlug
+	if slug == "" {
+		slug = argSlug
+	}
+	if slug == "" {
+		return "", fmt.Errorf("service slug is required (pass --service <slug> or <service-slug>)")
+	}
+	return slug, nil
+}
+
 func runRulesGet(cmd *cobra.Command, args []string) error {
+	serviceSlug, err := resolveGetServiceSlug(rulesService, args)
+	if err != nil {
+		return err
+	}
+
 	client, conn, err := dialRulesClient(rulesGRPCAddr)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
 
-	return executeRulesGet(cmd.Context(), client, args[0], cmd.OutOrStdout())
+	return executeRulesGet(cmd.Context(), client, serviceSlug, cmd.OutOrStdout())
 }
 
 func executeRulesGet(

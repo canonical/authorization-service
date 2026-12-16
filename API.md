@@ -57,6 +57,7 @@ Validates and applies a complete rule set for one service.
 - An identical revision with different content returns `FailedPrecondition`.
 - `force` replaces the active rule set regardless of revision. The response includes a `forced overwrite` warning.
 - Potential path overlap with another service returns a warning. The service still applies the rule set. The deployment manager owns path partitioning.
+- Runtime candidate matching (`FindCandidates`) breaks ties deterministically by `segment_count DESC, priority ASC, length(static_prefix) DESC, service slug ASC, match ASC, id ASC`.
 - `dry_run` returns `VALIDATED` and the active revision. It stores nothing.
 
 ### Errors
@@ -98,8 +99,9 @@ Returns the active rule set for one service.
 ## CLI
 
 ```bash
-./bin/app authz rules apply -f rules.yaml --grpc-addr localhost:9091
+./bin/app authz rules apply -f rules.yaml --grpc-addr localhost:9091 [--service <slug>]
 ./bin/app authz rules apply -f rules.yaml --grpc-addr localhost:9091 --force
+./bin/app authz rules get --service <service> --grpc-addr localhost:9091
 ./bin/app authz rules get <service> --grpc-addr localhost:9091
 ```
 

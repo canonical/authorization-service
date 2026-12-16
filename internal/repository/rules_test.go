@@ -162,7 +162,7 @@ func TestBuildFindCandidatesQuery(t *testing.T) {
 		"JOIN federated_service s ON s.id = r.service_id " +
 		"WHERE r.method = $1 AND r.static_prefix = ANY($2) AND r.segment_count <= $3 " +
 		"ORDER BY r.segment_count DESC," +
-		" r.priority ASC, r.id ASC"
+		" r.priority ASC, length(r.static_prefix) DESC, s.slug ASC, r.match ASC, r.id ASC"
 
 	if sql != expectedSQL {
 		t.Errorf("unexpected SQL:\ngot:  %s\nwant: %s", sql, expectedSQL)

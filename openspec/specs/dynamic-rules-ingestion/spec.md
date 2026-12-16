@@ -124,6 +124,20 @@ The `IngestServiceRules` RPC SHALL accept a service slug, a revision, a complete
 - **AND** the other callers receive `SKIPPED` or `REJECTED_SAME_REVISION`
 - **AND** the stored rule set is complete and consistent
 
+### Requirement: Deterministic Candidate Tie-Breaking
+
+`FindCandidates` SHALL order matching candidate rules deterministically by `segment_count DESC`, `priority ASC`, `length(static_prefix) DESC`, service `slug ASC`, `match ASC`, and rule `id ASC` so re-ingesting rules with new UUIDs never flips the winning rule.
+
+#### Scenario: Exact collision across services
+
+- **WHEN** two services ingest active rules with the same HTTP method, match template, and priority
+- **THEN** `FindCandidates` selects the lexicographically earlier service slug consistently across repeated re-ingestions
+
+#### Scenario: Literal path over placeholder at equal depth and priority
+
+- **WHEN** active rules include a literal path and a parameterized path with the same HTTP method, segment count, and priority
+- **THEN** `FindCandidates` selects the rule with the longer static prefix first
+
 ### Requirement: Rule Retrieval via gRPC
 
 The `GetServiceRules` RPC SHALL return the active rules for a service in seed-file form. The RPC SHALL require no application credentials. The RPC SHALL NOT change stored state.

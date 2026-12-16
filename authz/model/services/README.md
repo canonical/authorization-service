@@ -240,7 +240,7 @@ Phase 1 uses the private deployment network as the only access-control boundary.
 
 The deployment must restrict network reachability to the deployment manager. Do not expose the endpoint through public ingress or REST. Phase 1 has no TLS, so use a private network path only. This is an admin-only setup performed once.
 
-The deployment manager is the sole dynamic writer and owns path partitioning across services. The service returns advisory warnings when an incoming rule may overlap another service's active rules. Warnings do not block the write.
+The deployment manager is the sole dynamic writer and owns path partitioning across services. The service returns advisory warnings when an incoming rule may overlap another service's active rules. Warnings do not block the write. When overlapping rules match an incoming request, `FindCandidates` breaks ties deterministically by `segment_count DESC, priority ASC, length(static_prefix) DESC, service slug ASC, match ASC, id ASC`.
 
 ### CLI examples
 
@@ -254,8 +254,9 @@ The deployment manager is the sole dynamic writer and owns path partitioning acr
 # Overwrite the active rule set, including seed-written rules
 ./bin/app authz rules apply -f authz/model/services/<service>/rules.yaml --grpc-addr localhost:9091 --force
 
-# Inspect active rules for a service
+# Inspect active rules for a service (positional arg or --service flag)
 ./bin/app authz rules get <service> --grpc-addr localhost:9091
+./bin/app authz rules get --service <service> --grpc-addr localhost:9091
 ```
 
 `apply` prints the ingestion status and any overlap warnings. `--force` bypasses only the revision check. Validation always runs.

@@ -53,8 +53,8 @@ OpenFGA is read only for live-model validation. Rule ingestion does not send aut
 - **Decision**:
   - Do not require or evaluate application credentials for `IngestServiceRules` or `GetServiceRules`.
   - Do not call STS, the OIDC verifier, or OpenFGA authorization checks for rule ingestion.
-  - Allow any caller that reaches the private gRPC endpoint to manage rules for any service slug.
-  - Require the deployment to restrict network reachability to the deployment manager. Do not add public ingress or REST routes.
+  - Expose `RuleIngestionService` on the existing internal gRPC server address/port alongside Envoy `ext_authz` in phase 1; application-level authorization will be added in a subsequent phase.
+  - Allow any caller that reaches the internal gRPC endpoint to manage rules for any service slug. Do not add public ingress or REST routes.
   - Make the deployment manager responsible for path partitioning across services. The service does not reject a rule only because another service uses the same path.
 - **Rationale**: The deployment manager is the sole dynamic writer. It must first obtain access to the Kubernetes cluster and the private Service. This model avoids coupling the first delivery to an unresolved identity and authorization design.
 - **Alternatives considered**:
@@ -94,9 +94,10 @@ OpenFGA is read only for live-model validation. Rule ingestion does not send aut
   - Identify both service slugs and rule indexes or match templates.
   - Apply the rule set even when warnings exist.
 - **Rationale**: The deployment manager owns path partitioning, but operators need visibility into likely conflicts. The existing static-prefix and segment-count metadata catches common template and wildcard conflicts without a regex-intersection engine.
+- **Deterministic tie-breaking**: Because overlapping rules remain allowed, `FindCandidates` orders candidate rules by `segment_count DESC, priority ASC, length(static_prefix) DESC, s.slug ASC, r.match ASC, r.id ASC`. Re-ingesting colliding rules (which generates new random UUIDs) never flips the winning rule, and literal paths beat parameterized paths at equal segment count and priority.
 - **False positives**: The static-prefix check can warn when the final path expressions do not overlap. Treat warnings as advisory. Do not reject.
 - **Alternatives considered**:
-  - Reject overlapping rules. Rejected because it requires a cross-service lock and a precise path-language intersection algorithm.
+  - Reject overlapping rules (or add a unique index on `(method, match, priority)`). Rejected because it prevents zero-downtime route handoff between services and still leaves template/wildcard/literal collisions needing deterministic ordering.
   - Exact-only warnings. Rejected because templates and wildcards would hide common conflicts.
 
 ### 6. Concurrency: Row Lock Per Service

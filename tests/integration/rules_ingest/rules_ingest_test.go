@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/openfga/go-sdk/client"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -24,6 +25,7 @@ import (
 	rulesv1 "github.com/canonical/authorization-service/api/v1"
 	cmdauthz "github.com/canonical/authorization-service/cmd/authz"
 	"github.com/canonical/authorization-service/config"
+	"github.com/canonical/authorization-service/internal/metrics"
 	"github.com/canonical/authorization-service/internal/repository"
 	"github.com/canonical/authorization-service/internal/service/rules"
 	"github.com/canonical/authorization-service/internal/testutil"
@@ -104,7 +106,9 @@ func TestRuleIngestion_Integration(t *testing.T) {
 	fgaClient, stopFGA := startOpenFGA(ctx, t)
 	defer stopFGA()
 
-	srv := rules.NewRuleIngestionServer(fgaClient, "", pgClient, repo, nil, suite.TestLogger)
+	reg := prometheus.NewRegistry()
+	recorder := metrics.NewRuleIngestRecorder(reg)
+	srv := rules.NewRuleIngestionServer(fgaClient, "", pgClient, repo, recorder, suite.TestLogger)
 
 	t.Run("credential-free ingestion and enforcement", func(t *testing.T) {
 		req := supportRequest("1.0.0")
@@ -260,5 +264,110 @@ func TestRuleIngestion_Integration(t *testing.T) {
 
 		_, err = srv.GetServiceRules(ctx, &rulesv1.GetServiceRulesRequest{Service: "legacy"})
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	})
+
+	t.Run("same revision with different content returns FailedPrecondition", func(t *testing.T) {
+		diffReq := supportRequest("1.0.0")
+		diffReq.Rules = []*rulesv1.RouteRule{supportRule("/support/different/{id}", "can_access")}
+		resp, err := srv.IngestServiceRules(ctx, diffReq)
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_REJECTED_SAME_REVISION, resp.GetStatus())
+	})
+
+	t.Run("unknown service returns NotFound", func(t *testing.T) {
+		_, err := srv.GetServiceRules(ctx, &rulesv1.GetServiceRulesRequest{Service: "does-not-exist"})
+		assert.Equal(t, codes.NotFound, status.Code(err))
+	})
+
+	t.Run("deterministic candidate tie-breaking across re-applies", func(t *testing.T) {
+		// Exact collision at equal (method, match, priority): s.slug ASC must pick hook-service over support
+		// across repeated force re-applies that regenerate random rule UUIDs.
+		hookCollision := &rulesv1.IngestServiceRulesRequest{
+			Version:  "1",
+			Service:  "hook-service",
+			Revision: "10.0.0",
+			Force:    true,
+			Rules: []*rulesv1.RouteRule{
+				{
+					Method:   "GET",
+					Match:    "/api/v0/tiebreak/exact",
+					Priority: 100,
+					Tuples: []*rulesv1.RuleTuple{
+						{UserResourceType: "user", Permission: "can_access", ObjectResourceType: "service", ObjectResourceId: "portal"},
+					},
+				},
+			},
+		}
+		supportCollision := &rulesv1.IngestServiceRulesRequest{
+			Version:  "1",
+			Service:  "support",
+			Revision: "10.0.0",
+			Force:    true,
+			Rules: []*rulesv1.RouteRule{
+				{
+					Method:   "GET",
+					Match:    "/api/v0/tiebreak/exact",
+					Priority: 100,
+					Tuples: []*rulesv1.RuleTuple{
+						{UserResourceType: "user", Permission: "can_access", ObjectResourceType: "support/feature", ObjectResourceId: "kb"},
+					},
+				},
+				{
+					Method:   "GET",
+					Match:    "/api/v0/tiebreak/special",
+					Priority: 100,
+					Tuples: []*rulesv1.RuleTuple{
+						{UserResourceType: "user", Permission: "can_access", ObjectResourceType: "support/feature", ObjectResourceId: "special"},
+					},
+				},
+				{
+					Method:   "GET",
+					Match:    "/api/v0/tiebreak/{item_id}",
+					Priority: 100,
+					Tuples: []*rulesv1.RuleTuple{
+						{UserResourceType: "user", Permission: "can_access", ObjectResourceType: "support/feature", ObjectResourceId: "{item_id}"},
+					},
+				},
+			},
+		}
+
+		mapper := rules.NewResourceMapper(repo, rules.NewRuleMatcher(), rules.NewTupleResolver())
+		for range 5 {
+			_, err := srv.IngestServiceRules(ctx, hookCollision)
+			require.NoError(t, err)
+			_, err = srv.IngestServiceRules(ctx, supportCollision)
+			require.NoError(t, err)
+
+			items, _, err := mapper.Map(ctx, "alice", "GET", "/api/v0/tiebreak/exact")
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			assert.Equal(t, "service:portal", items[0].Object, "hook-service should consistently win s.slug ASC tie-break")
+
+			items, _, err = mapper.Map(ctx, "alice", "GET", "/api/v0/tiebreak/special")
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			assert.Equal(t, "support/feature:special", items[0].Object, "literal path should consistently beat placeholder via length(static_prefix) DESC")
+		}
+	})
+
+	t.Run("metrics record bounded result labels", func(t *testing.T) {
+		mfs, err := reg.Gather()
+		require.NoError(t, err)
+
+		counts := make(map[string]float64)
+		for _, mf := range mfs {
+			if mf.GetName() != "authz_rule_ingest_total" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				require.Len(t, m.GetLabel(), 1)
+				assert.Equal(t, "result", m.GetLabel()[0].GetName())
+				counts[m.GetLabel()[0].GetValue()] = m.GetCounter().GetValue()
+			}
+		}
+		assert.Greater(t, counts["applied"], 0.0)
+		assert.Greater(t, counts["skipped"], 0.0)
+		assert.Greater(t, counts["validated"], 0.0)
+		assert.Greater(t, counts["invalid"], 0.0)
 	})
 }

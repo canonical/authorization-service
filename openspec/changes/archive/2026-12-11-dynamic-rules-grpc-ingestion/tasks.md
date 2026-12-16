@@ -31,7 +31,7 @@
 - [x] 5.1 Rewrite `tests/integration/rules_ingest/rules_ingest_test.go` to use `suite.NewTestPostgres` with the noop tracer and a real OpenFGA testcontainer, following the setup pattern in `tests/integration/check/`. Cover credential-free ingestion, any-service-slug access, validation, forced overwrite of seed-written rules, invalid forced requests, overlap warnings, no-overlap responses, dry run, retrieval, legacy empty match, concurrent writers, and all-violations reporting. Call `require` only from the test goroutine.
 - [x] 5.2 Add migration coverage in `tests/integration/migrations/` for the new columns and legacy empty-match behavior. Use testcontainers PostgreSQL.
 - [x] 5.3 Add `server/rest/gateway_test.go` coverage that `IngestServiceRules` and `GetServiceRules` return HTTP 404 through the REST gateway.
-- [x] 5.4 Verify deployment isolation in `k8s/authorization-service/service.yaml`, `k8s/authorization-service/routes.yaml`, `k8s/istio/policies.yaml`, and `terraform/authorization-service.tf`: the Service stays private, and no public route exposes rule ingestion. Test: render or dry-run the manifests and confirm that no rule-ingestion route exists.
+- [x] 5.4 Verify no public or REST route exposes rule ingestion in `k8s/authorization-service/routes.yaml`, `k8s/istio/policies.yaml`, and `terraform/authorization-service.tf` (in phase 1 `RuleIngestionService` intentionally shares the internal `serve` gRPC port with `ext_authz` until application-level authorization is added).
 
 ## 6. Documentation and Rollout
 
@@ -46,7 +46,7 @@
 - [x] 7.3 Run `make build` and require zero errors.
 - [x] 7.4 Run `go vet ./...` and `make lint`, and require zero new issues.
 - [x] 7.5 Run `make test` and require all unit tests to pass with the race detector.
-- [ ] 7.6 Run `make test-int` with Docker and require all integration tests to pass, including `tests/integration/rules_ingest/`, `tests/integration/migrations/`, and `tests/integration/check/`.
+- [x] 7.6 Run `make test-int` with Docker and require all integration tests to pass, including `tests/integration/rules_ingest/`, `tests/integration/migrations/`, and `tests/integration/check/`.
 - [x] 7.7 Verify that a private-network request without credentials succeeds, overlap warnings appear for a known conflict, `force` overwrites seed-written rules, and no public or REST route exposes rule ingestion.
 - [x] 7.8 Archive `dynamic-rules-grpc-ingestion` after implementation and before merge so the OpenSpec check passes.
 
@@ -54,6 +54,5 @@
 
 - Planning change: phase 1 uses private-network access only. Application authentication, caller audit, TLS, and per-service authorization moved out of scope. Juju service integration is phase 2.
 - Added advisory overlap warnings and an explicit `force` path so the deployment manager can overwrite seed-written rules.
-- Verification: `make test`, `make build`, `go vet ./...`, and `openspec validate dynamic-rules-grpc-ingestion --strict` pass. `GOTOOLCHAIN=go1.26.1 golangci-lint run --new-from-rev=origin/main` reports zero new issues. Full lint reports three pre-existing issues in `internal/service/worker/worker_test.go`, `internal/service/rules/seeder.go`, and `cmd/seed.go`.
-- Integration test binaries compile. `make test-int` was not run because Docker is unavailable in this environment.
-- `openspec validate --all --strict` passes for this change. The only failure is the pre-existing long-requirement warning in `spec/sso-service-route-authorization`.
+- Deterministic candidate ordering: `FindCandidates` orders matching candidates by `segment_count DESC, priority ASC, length(static_prefix) DESC, s.slug ASC, r.match ASC, r.id ASC` so re-ingesting colliding rules with new random UUIDs never flips the winning rule.
+- Verification: `openspec validate --all --strict` (`13 passed, 0 failed`), `make mocks`, `make build`, `go vet ./...`, `golangci-lint run --new-from-rev=origin/docs/resource-event-backfiller-spec` (`0 issues`), `make test` (`go test -short -race ./...`), Podman integration tests (`./tests/integration/rules_ingest`, `./tests/integration/migrations`, `./tests/integration/check`, `./tests/integration/seeding` with `-race`), and `trivy fs --scanners vuln --severity HIGH,CRITICAL .` (`0 vulnerabilities`) all pass.

@@ -112,17 +112,24 @@ var rePlaceholder = regexp.MustCompile(`\{([a-zA-Z0-9_]+)\}`)
 func ValidateSeedFile(f rules.SeedFile) error {
 	var errs []error
 
+	loc := inFileSuffix(f.FilePath)
 	if f.Version != "1" {
-		errs = append(errs, fmt.Errorf("invalid version %q (must be \"1\") in file %s", f.Version, f.FilePath))
+		errs = append(errs, fmt.Errorf("invalid version %q (must be \"1\")%s", f.Version, loc))
 	}
 	if f.Service == "" {
-		errs = append(errs, fmt.Errorf("service slug cannot be empty in file %s", f.FilePath))
+		errs = append(errs, fmt.Errorf("service slug cannot be empty%s", loc))
+	} else if err := validateServiceSlug(f.Service); err != nil {
+		errs = append(errs, fmt.Errorf("invalid service slug %q%s: %w", f.Service, loc, err))
 	}
 	if f.Revision == "" {
-		errs = append(errs, fmt.Errorf("revision cannot be empty in file %s", f.FilePath))
+		errs = append(errs, fmt.Errorf("revision cannot be empty%s", loc))
 	}
 	if len(f.Rules) == 0 {
-		errs = append(errs, fmt.Errorf("file %s must contain at least one rule", f.FilePath))
+		if f.FilePath != "" {
+			errs = append(errs, fmt.Errorf("file %s must contain at least one rule", f.FilePath))
+		} else {
+			errs = append(errs, fmt.Errorf("rule set must contain at least one rule"))
+		}
 	}
 
 	seenRules := make(map[string]bool)
@@ -138,23 +145,23 @@ func ValidateSeedFile(f rules.SeedFile) error {
 
 	for idx, r := range f.Rules {
 		if !validMethods[r.Method] {
-			errs = append(errs, fmt.Errorf("invalid HTTP method %q at rule %d in file %s", r.Method, idx, f.FilePath))
+			errs = append(errs, fmt.Errorf("invalid HTTP method %q at rule %d%s", r.Method, idx, loc))
 		}
 		if r.Match == "" {
-			errs = append(errs, fmt.Errorf("match path cannot be empty at rule %d in file %s", idx, f.FilePath))
+			errs = append(errs, fmt.Errorf("match path cannot be empty at rule %d%s", idx, loc))
 		} else {
 			if !strings.HasPrefix(r.Match, "/") {
-				errs = append(errs, fmt.Errorf("match path %q at rule %d must start with '/' in file %s", r.Match, idx, f.FilePath))
+				errs = append(errs, fmt.Errorf("match path %q at rule %d must start with '/'%s", r.Match, idx, loc))
 			}
 			if strings.ContainsFunc(r.Match, unicode.IsSpace) {
-				errs = append(errs, fmt.Errorf("rule match %q at rule %d is invalid: whitespace is not allowed in file %s", r.Match, idx, f.FilePath))
+				errs = append(errs, fmt.Errorf("rule match %q at rule %d is invalid: whitespace is not allowed%s", r.Match, idx, loc))
 			}
 		}
 		if r.Priority < -32768 || r.Priority > 32767 {
-			errs = append(errs, fmt.Errorf("priority %d at rule %d must be between -32768 and 32767 in file %s", r.Priority, idx, f.FilePath))
+			errs = append(errs, fmt.Errorf("priority %d at rule %d must be between -32768 and 32767%s", r.Priority, idx, loc))
 		}
 		if len(r.Tuples) == 0 {
-			errs = append(errs, fmt.Errorf("rule %d (%s %s) in file %s must contain at least one tuple", idx, r.Method, r.Match, f.FilePath))
+			errs = append(errs, fmt.Errorf("rule %d (%s %s)%s must contain at least one tuple", idx, r.Method, r.Match, loc))
 		}
 
 		// Check well-formed and balanced placeholders
@@ -165,7 +172,7 @@ func ValidateSeedFile(f rules.SeedFile) error {
 		// Check duplicate rules (method + match)
 		ruleKey := fmt.Sprintf("%s:%s", r.Method, r.Match)
 		if seenRules[ruleKey] {
-			errs = append(errs, fmt.Errorf("duplicate rule %s at rule %d in file %s", ruleKey, idx, f.FilePath))
+			errs = append(errs, fmt.Errorf("duplicate rule %s at rule %d%s", ruleKey, idx, loc))
 		}
 		seenRules[ruleKey] = true
 
@@ -196,24 +203,24 @@ func ValidateSeedFile(f rules.SeedFile) error {
 
 		for tIdx, t := range r.Tuples {
 			if t.UserResourceType == "" {
-				errs = append(errs, fmt.Errorf("userResourceType cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath))
+				errs = append(errs, fmt.Errorf("userResourceType cannot be empty at rule %d, tuple %d%s", idx, tIdx, loc))
 			} else if f.Service != "" {
 				if err := validateResourceTypeScope(f.Service, t.UserResourceType); err != nil {
-					errs = append(errs, fmt.Errorf("invalid userResourceType %q at rule %d, tuple %d in file %s: %w", t.UserResourceType, idx, tIdx, f.FilePath, err))
+					errs = append(errs, fmt.Errorf("invalid userResourceType %q at rule %d, tuple %d%s: %w", t.UserResourceType, idx, tIdx, loc, err))
 				}
 			}
 			if t.Permission == "" {
-				errs = append(errs, fmt.Errorf("permission cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath))
+				errs = append(errs, fmt.Errorf("permission cannot be empty at rule %d, tuple %d%s", idx, tIdx, loc))
 			}
 			if t.ObjectResourceType == "" {
-				errs = append(errs, fmt.Errorf("objectResourceType cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath))
+				errs = append(errs, fmt.Errorf("objectResourceType cannot be empty at rule %d, tuple %d%s", idx, tIdx, loc))
 			} else if f.Service != "" {
 				if err := validateResourceTypeScope(f.Service, t.ObjectResourceType); err != nil {
-					errs = append(errs, fmt.Errorf("invalid objectResourceType %q at rule %d, tuple %d in file %s: %w", t.ObjectResourceType, idx, tIdx, f.FilePath, err))
+					errs = append(errs, fmt.Errorf("invalid objectResourceType %q at rule %d, tuple %d%s: %w", t.ObjectResourceType, idx, tIdx, loc, err))
 				}
 			}
 			if t.ObjectResourceId == "" {
-				errs = append(errs, fmt.Errorf("objectResourceId cannot be empty at rule %d, tuple %d in file %s", idx, tIdx, f.FilePath))
+				errs = append(errs, fmt.Errorf("objectResourceId cannot be empty at rule %d, tuple %d%s", idx, tIdx, loc))
 			}
 
 			tKey := tupleKey{
@@ -223,7 +230,7 @@ func ValidateSeedFile(f rules.SeedFile) error {
 				objId:    t.ObjectResourceId,
 			}
 			if seenTuples[tKey] {
-				errs = append(errs, fmt.Errorf("duplicate tuple %v at rule %d, tuple %d in file %s", tKey, idx, tIdx, f.FilePath))
+				errs = append(errs, fmt.Errorf("duplicate tuple %v at rule %d, tuple %d%s", tKey, idx, tIdx, loc))
 			}
 			seenTuples[tKey] = true
 
@@ -354,6 +361,32 @@ func ValidateCrossFileBackfillOwnership(seedFiles []rules.SeedFile) error {
 //   - "type" (unscoped global/core type)
 //   - "<serviceSlug>/<type>" (2-segment service-scoped type)
 //   - "<tenant>/<serviceSlug>/<type>" (3-segment multitenant service-scoped type)
+func inFileSuffix(filePath string) string {
+	if filePath == "" {
+		return ""
+	}
+	return " in file " + filePath
+}
+
+func validateServiceSlug(slug string) error {
+	if slug == "" {
+		return fmt.Errorf("must not be empty")
+	}
+	if len(slug) > 128 {
+		return fmt.Errorf("must be at most 128 characters")
+	}
+	for i, r := range slug {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if i == 0 && !isAlnum {
+			return fmt.Errorf("must start with an ASCII letter or digit")
+		}
+		if !isAlnum && r != '-' && r != '_' && r != '.' {
+			return fmt.Errorf("must contain only ASCII letters, digits, '.', '_', or '-'")
+		}
+	}
+	return nil
+}
+
 func isValidResourceTypeSegment(seg string) bool {
 	if seg == "" {
 		return false

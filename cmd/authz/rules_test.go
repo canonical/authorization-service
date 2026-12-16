@@ -8,6 +8,7 @@ package authz
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -91,9 +92,79 @@ func TestExecuteRulesApplyAndGet(t *testing.T) {
 		require.NoError(t, os.WriteFile(badFile, []byte("version: '1'\nservice: ''\n"), 0o600))
 
 		rulesFile = badFile
+		rulesService = ""
 		rulesGRPCAddr = "127.0.0.1:1"
 		err := runRulesApply(rulesApplyCmd, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "local validation failed")
+	})
+
+	t.Run("runRulesApply rejects unknown YAML fields", func(t *testing.T) {
+		dir := t.TempDir()
+		badFile := filepath.Join(dir, "typo.yaml")
+		require.NoError(t, os.WriteFile(badFile, []byte("version: '1'\nservice: support\nrevision: '1.0.0'\nunknown_field: true\nrules: []\n"), 0o600))
+
+		rulesFile = badFile
+		rulesService = ""
+		err := runRulesApply(rulesApplyCmd, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to parse rules YAML")
+	})
+
+	t.Run("runRulesApply rejects mismatched --service flag", func(t *testing.T) {
+		dir := t.TempDir()
+		f := filepath.Join(dir, "rules.yaml")
+		content := "version: '1'\nservice: support\nrevision: '1.0.0'\nrules:\n  - method: GET\n    match: /support/api\n    priority: 100\n    tuples:\n      - user_resource_type: user\n        permission: can_access\n        object_resource_type: support/feature\n        object_resource_id: kb\n"
+		require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+		rulesFile = f
+		rulesService = "other-service"
+		defer func() { rulesService = "" }()
+
+		err := runRulesApply(rulesApplyCmd, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "service mismatch")
+	})
+
+	t.Run("runRulesApply fails on unreachable --grpc-addr", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		closedAddr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
+		dir := t.TempDir()
+		f := filepath.Join(dir, "valid.yaml")
+		content := "version: '1'\nservice: support\nrevision: '1.0.0'\nrules:\n  - method: GET\n    match: /support/api\n    priority: 100\n    tuples:\n      - user_resource_type: user\n        permission: can_access\n        object_resource_type: support/feature\n        object_resource_id: kb\n"
+		require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+		rulesFile = f
+		rulesService = "support"
+		rulesGRPCAddr = closedAddr
+		defer func() { rulesService = "" }()
+
+		rulesApplyCmd.SetContext(context.Background())
+		err = runRulesApply(rulesApplyCmd, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "IngestServiceRules failed")
+	})
+
+	t.Run("resolveGetServiceSlug supports --service flag and positional arg", func(t *testing.T) {
+		slug, err := resolveGetServiceSlug("support", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "support", slug)
+
+		slug, err = resolveGetServiceSlug("", []string{"support"})
+		require.NoError(t, err)
+		assert.Equal(t, "support", slug)
+
+		slug, err = resolveGetServiceSlug("support", []string{"support"})
+		require.NoError(t, err)
+		assert.Equal(t, "support", slug)
+
+		_, err = resolveGetServiceSlug("support", []string{"other"})
+		require.Error(t, err)
+
+		_, err = resolveGetServiceSlug("", nil)
+		require.Error(t, err)
 	})
 }
