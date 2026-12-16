@@ -4,4 +4,5 @@ module communication
 # The Portal operator role (core.fga) is granted can_access on both.
 type communication/feature
   relations
-    define can_access: [user, role#assignee]
+    define can_edit: [user, role#assignee]
+    define can_access: [user, role#assignee] or can_edit
