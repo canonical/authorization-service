@@ -161,6 +161,12 @@ retry:
       - openrouter/~typesafe/jev-latest
       - openrouter/typesafe/jev-1.13
       - openrouter/google/gemini-decision-1
+    # Exact-selector cross-provider fallback for the SQL & Migrations watchdog advisor
+    "openrouter/deepseek/deepseek-v4-pro-0813:high":
+      - google-vertex/gemini-4-carbon:high
+      - google-vertex/gemini-4-neon:high
+      - openrouter/moonshotai/kimi-k3:high
+      - openrouter/z-ai/glm-5.3:high
 
 # 4. Watchdog advisor subsystem (specialized roster defined in .omp/WATCHDOG.yml & .omp/WATCHDOG.md)
 advisor:

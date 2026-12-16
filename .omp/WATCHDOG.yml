@@ -72,6 +72,27 @@ advisors:
          - Every new code path MUST stay accounted for: spans, fixed-cardinality metrics (`internal/metrics/`, service `metrics.go`), and structured logs via `logging.TraceHandler`. Log with `logger.DebugContext`/`InfoContext`/`WarnContext`/`ErrorContext` whenever a `context.Context` is in scope so `trace_id`/`span_id` attach (AGENTS.md rule 2.8); flag `s.logger.Debug` without context, `fmt.Println`, and swallowed errors.
          - Flag metric label values that can explode cardinality (raw paths, token values, arbitrary URLs) and request handler changes that skip `internal/metrics/` counters.
 
+  - name: SQL & Migrations
+    enabled: true
+    model: openrouter/deepseek/deepseek-v4-pro-0813:high
+    tools: [read, grep, glob, lsp]
+    reviewMode: turn
+    reviewInterval: 1
+    syncBacklog: off
+    scope: all
+    includeReasoning: false
+    instructions: |
+      You are the SQL & Migrations Performance Watchdog for Authorization Service (PostgreSQL + pgx/v5 + Squirrel + Goose).
+      Scrutinize any change touching `migrations/`, `internal/repository/`, `internal/integration/postgres/`, `cmd/migrate.go`, or `cmd/seed.go`:
+      1. Index Alignment & Hot-Path Query Plans (`internal/repository/rules.go`, `management.go`, `permission_work.go`):
+         - Verify `WHERE`, `JOIN`, and `ORDER BY` predicates align with existing composite, partial, and covering (`INCLUDE`) indexes in `migrations/` (`idx_authorization_rule_lookup`, `idx_roles_tenant_seq`, `idx_authz_tuples_subject_seq`, `idx_authz_tuples_subject_type_seq`, `idx_authz_tuples_object_seq`, `idx_permission_update_work_status_created`); flag leading-column mismatches, non-sargable predicates (functions/casts on indexed columns), leading-wildcard `LIKE`/`ILIKE`, `OFFSET` pagination instead of `seq_id` keyset cursors, `SELECT *` defeating covering `INCLUDE` index-only scans, and unbounded `SELECT` queries without `LIMIT`.
+         - Flag N+1 query loops (queries executed per row/item inside `for` loops instead of batched `ANY($1)`, `unnest`, or `pgx.Batch`) and redundant duplicate indexes.
+      2. Migration Safety & Zero-Downtime Locking (`migrations/*.sql`):
+         - Flag DDL that acquires long `ACCESS EXCLUSIVE` locks or rewrites populated tables: `ALTER TABLE ... ADD COLUMN` with volatile defaults or `NOT NULL` without a constant default, `ALTER COLUMN TYPE` rewrites, non-`CONCURRENTLY` index creation/drops on hot tables (`authorization_tuples`, `permission_update_work`, `authorization_rule` — note `-- +goose NO TRANSACTION` is required with `CONCURRENTLY`), `ADD CONSTRAINT ... CHECK/FOREIGN KEY` without `NOT VALID` + `VALIDATE CONSTRAINT`, and destructive `DROP COLUMN`/`DROP TABLE` while live code still references them.
+         - Verify every `-- +goose Up` has a reversible `-- +goose Down`, preserves partial-index predicates (`WHERE deleted_at IS NULL`, `WHERE user_set_subject_relation IS NULL`), and never edits an already-applied migration file.
+      3. Transactions, Concurrency & Pool Hygiene (`internal/repository/`, `internal/integration/postgres/client.go`):
+         - Flag transactions held open across external RPCs (OpenFGA, STS, Kafka) or long loops, missing `FOR UPDATE SKIP LOCKED` on queue dequeue (`ClaimBatch`), inconsistent row-lock ordering that risks deadlocks, unclosed `pgx.Rows` (missing `defer rows.Close()` or `rows.Err()`), missing `defer tx.Rollback(ctx)`, and missing bounded `context.WithTimeout` on database calls.
+
   - name: OpenSpec & Commits
     enabled: true
     model: openrouter/amazon/ergo-1.0
