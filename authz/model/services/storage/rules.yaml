@@ -1,6 +1,6 @@
 version: "1"
 service: storage
-revision: "2026.12.17.5"
+revision: "2026.12.17.6"
 description: |
   Route protection rules for the storage service, based on the Zeus gateway
   resources. The API is served under /gateway/storage (rewritten by the Istio
@@ -40,6 +40,16 @@ rules:
 
   - method: POST
     match: '/gateway/storage/bucket/provision/{partnerId}'
+    priority: 100
+    tuples:
+      - user_resource_type: user
+        permission: can_edit
+        object_resource_type: storage/feature
+        object_resource_id: bucketManagement
+
+  # Admin page "Test Bucket" button: creates or deletes a fixed test bucket.
+  - method: GET
+    match: '/gateway/storage/bucket/test'
     priority: 100
     tuples:
       - user_resource_type: user
