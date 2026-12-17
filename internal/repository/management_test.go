@@ -555,4 +555,3 @@ func TestManagementRepository_ListAndGetRoleType(t *testing.T) {
 		assert.Equal(t, []string{"can_edit"}, rt.Rules[0].Relations)
 	})
 }
-

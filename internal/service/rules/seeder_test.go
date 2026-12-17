@@ -663,9 +663,9 @@ type fakeRuleSeedRepo struct {
 	replacedBackfillRevision string
 	replacedBackfill         []rules.CompiledBackfillMapping
 
-	serviceIDs     map[string]string
-	currentRevs    map[string]string
-	backfillRevs   map[string]string
+	serviceIDs       map[string]string
+	currentRevs      map[string]string
+	backfillRevs     map[string]string
 	callOrder        []string
 	prunedKeepIDs    []string
 	deletedBackfill  int

@@ -124,7 +124,7 @@ Before starting the `serve` process, you **must** run the following setup CLI se
    ```bash
    POSTGRES_PASSWORD=password ./bin/app seed --db-port 5433 --db-user authorization-service
    ```
-   Parses embedded route YAML specifications, seeds route authorization rules and `role_type_mappings` into PostgreSQL, and ensures global built-in system roles (`admin`, `editor`, `viewer`).
+   Parses embedded route YAML specifications and seeds route authorization rules and `role_type_mappings` into PostgreSQL (per-tenant system roles are materialized lazily by `worker` on `CREATED` expansion).
 
 5. **Replay Resource Backfill Mappings (`backfill`)** *(Optional - for existing resources after updating `rules.yaml` `backfill` blocks)*:
    ```bash

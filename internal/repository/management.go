@@ -476,9 +476,9 @@ func (r *PostgresManagementRepository) listDirectPermissions(ctx context.Context
 	return grants, next, nil
 }
 
-// EnsureSystemRoles idempotently materializes the three built-in system roles
-// (admin, editor, viewer) for tenant and links each to its built-in role_type
-// via role_role_types in a single transaction.
+// EnsureSystemRoles idempotently materializes one system role per
+// permissions.BuiltinRoleTypes entry for tenant and links each to its built-in
+// role_type via role_role_types in a single transaction.
 func (r *PostgresManagementRepository) EnsureSystemRoles(ctx context.Context, tenant string) (err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("management_ensure_system_roles", err, time.Since(start)) }()
@@ -644,4 +644,3 @@ func scanRoleTypes(rows pgx.Rows) ([]permissions.RoleType, error) {
 	}
 	return result, nil
 }
-

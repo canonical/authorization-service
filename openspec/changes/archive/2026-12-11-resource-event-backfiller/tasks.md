@@ -7,7 +7,7 @@
 
 ## 2. Database Migration (`migrations`)
 
-- [ ] 2.1 Create `migrations/00005_resource_event_backfiller.sql` adding `role_types` (seeded `admin`, `editor`, `viewer`), `roles.is_system`, `role_role_types`, `role_type_mappings`, and `authorization_resources` (`PK (tenant, service, object_type, object_id)`, no `actor`), and verify up/down migrations pass in `tests/integration/migrations/`.
+- [x] 2.1 Create `migrations/00005_resource_event_backfiller.sql` adding `role_types` (seeded `admin`, `editor`, `viewer`), `roles.is_system`, `role_role_types`, `role_type_mappings`, and `authorization_resources` (`PK (service, object_type, object_id, tenant)`, no `actor`), and verify up/down migrations pass in `tests/integration/migrations/`.
 
 ## 3. Seed Models and Offline Validation (`internal/model/rules`, `internal/service/rules`, `internal/service/authz`)
 
@@ -17,12 +17,12 @@
 ## 4. Repositories (`internal/repository`)
 
 - [x] 4.1 Extend `internal/repository/rules_seed.go` to replace `role_type_mappings` atomically during `RuleSeeder` runs (preserving `uq_role_type_mappings_owner_rule`), verified by `internal/repository/rules_seed_test.go`.
-- [x] 4.2 Add `EnsureSystemRoles` (linking `roles` and `role_role_types`), `ListRoleTypes`/`GetRoleType`, backfill join query (`roles -> role_role_types -> role_types -> role_type_mappings`), `authorization_resources` upsert/delete/scan, and object-wide tuple lookup/cleanup in `internal/repository/`, verified by unit tests.
+- [x] 4.2 Add `EnsureSystemRoles` (linking `roles` and `role_role_types`), `ListRoleTypes`/`GetRoleType`, backfill join query (`roles -> role_role_types -> role_types -> role_type_mappings`), `authorization_resources` upsert/delete/scan, and object-wide tuple mirror cleanup (`DeleteObjectTuples`) in `internal/repository/`, verified by unit tests.
 
 ## 5. Listener Validation and Management Catalog/Protection (`internal/service/listen`, `internal/service/management`)
 
 - [x] 5.1 Update `internal/service/listen/validator.go` to validate `resource_events` (`CREATED`, `DELETED`), `"type:id"` `object` syntax, and scoped `<service>/*` namespace isolation, verified by `internal/service/listen/validator_test.go`.
-- [x] 5.2 Update `internal/service/management/service.go` to implement `ListRoleTypes` / `GetRoleType`, call `EnsureSystemRoles` on `ListRoles`, populate `is_system` + `role_types` on `Role` responses, and reject rename or delete on `is_system = true` roles, verified by `internal/service/management/service_test.go`.
+- [x] 5.2 Update `internal/service/management/service.go` to implement `ListRoleTypes` / `GetRoleType`, keep `ListRoles` read-only, populate `is_system` + `role_types` on `Role` responses, and reject rename or delete on `is_system = true` roles, verified by `internal/service/management/service_test.go`.
 
 ## 6. Worker Backfill Expansion, Chunking, and Metrics (`internal/metrics`, `internal/service/worker`)
 
@@ -39,12 +39,12 @@
 
 ## 9. End-to-End Integration Testing (`tests/integration`)
 
-- [ ] 9.1 Add testcontainers integration tests in `tests/integration/seeding/seeding_test.go` and `tests/integration/worker/backfill_test.go` covering `seed` `role_type_mappings` persistence, duplicate-owner rejection, `CREATED` role-only expansion (unconditioned), `> 100`-tuple chunked writes, `DELETED` full cleanup (including manual grants), cross-service `DELETED` rejection, `/api/v1/role-types` reads, and `backfill` CLI replay.
+- [x] 9.1 Add testcontainers integration tests in `tests/integration/seeding/seeding_test.go` and `tests/integration/worker/backfill_test.go` covering `seed` `role_type_mappings` persistence, duplicate-owner rejection, `CREATED` role-only expansion (unconditioned), `> 100`-tuple chunked writes, `DELETED` full cleanup (including manual grants), cross-service `DELETED` rejection, `/api/v1/role-types` reads, and `backfill` CLI replay.
 
 ## 10. Verification Suite
 
-- [ ] 10.1 Run `openspec validate --all`, `make mocks`, `make build`, `go vet ./... && make lint`, `go test -short -race ./...`, and `go test -v -race -tags integration ./tests/integration/...`, confirming zero failures.
+- [x] 10.1 Run `openspec validate --all`, `make mocks`, `make build`, `go vet ./... && make lint`, `go test -short -race ./...`, and `go test -v -race -tags integration ./tests/integration/...`, confirming zero failures.
 
 ## Implementation Notes
 
-- Tasks 2.1, 9.1, and 10.1 remain unchecked because live testcontainers execution (`make test-int`) requires Docker, which is unavailable in this environment. The migration file and all integration tests are written and compile cleanly (`go test -c -tags integration ./tests/integration/...`).
+- Verified after rebase onto `main`: `openspec validate --all --strict` (`12 passed, 0 failed`), `make mocks`, `make build`, `go vet ./...`, `golangci-lint run --new-from-rev=origin/main` (`0 issues`), `make test` (`go test -short -race ./...`), Podman integration suites (`migrations`, `seeding`, `management`, `worker`, `check` with `-race`), and `trivy fs --scanners vuln --severity HIGH,CRITICAL .` (`0 vulnerabilities`).

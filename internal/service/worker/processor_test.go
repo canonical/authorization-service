@@ -122,13 +122,15 @@ type fakeResourceRepo struct {
 	grants           map[string][]permissions.BackfillTupleGrant
 	grantsErr        error
 
-	createdResources []permissions.ResourceRecord
-	deletedResources []permissions.ResourceRecord
-	mirrorErr        error
-	mirroredWrites   [][]permissions.Tuple
-	mirroredDeletes  [][]permissions.Tuple
-	mirroredCreated  [][]permissions.ResourceRecord
-	onMirrorDeletes  func(deletes []permissions.Tuple)
+	createdResources    []permissions.ResourceRecord
+	deletedResources    []permissions.ResourceRecord
+	mirrorErr           error
+	deleteObjTuplesErr  error
+	deletedTupleObjects []string
+	mirroredWrites      [][]permissions.Tuple
+	mirroredDeletes     [][]permissions.Tuple
+	mirroredCreated     [][]permissions.ResourceRecord
+	onMirrorDeletes     func(deletes []permissions.Tuple)
 }
 
 func (f *fakeResourceRepo) ServiceOwnsBackfillType(_ context.Context, serviceSlug, objectType string) (bool, error) {
@@ -168,6 +170,15 @@ func (f *fakeResourceRepo) MirrorResourceChunk(
 	if f.onMirrorDeletes != nil && len(deletes) > 0 {
 		f.onMirrorDeletes(deletes)
 	}
+	return nil
+}
+
+func (f *fakeResourceRepo) DeleteObjectTuples(_ context.Context, objectType, objectID string) error {
+	f.calls = append(f.calls, "DeleteObjectTuples")
+	if f.deleteObjTuplesErr != nil {
+		return f.deleteObjTuplesErr
+	}
+	f.deletedTupleObjects = append(f.deletedTupleObjects, objectType+":"+objectID)
 	return nil
 }
 
@@ -2032,6 +2043,152 @@ func TestProcessRow_ResourceDeleted_DrainFailureAndBoundaryPaths(t *testing.T) {
 		}
 		if len(applier.allWrites) != 1 || applier.allWrites[0].User != "user:alice" {
 			t.Fatalf("want alice write applied exactly once, got %+v", applier.allWrites)
+		}
+	})
+
+	t.Run("DELETED then CREATED sweeps stale mirror rows on retry after MirrorResourceChunk failure", func(t *testing.T) {
+		resRepo := &fakeResourceRepo{
+			ownsBackfillType: map[string]bool{"svc-x:svc-x/contract": true},
+			grants: map[string][]permissions.BackfillTupleGrant{
+				"300:svc-x:svc-x/contract": {{RoleID: "role-admin-1", Relation: "can_delete"}},
+			},
+			mirrorErr: errors.New("pg connection reset"),
+		}
+		applier := &fakeApplier{
+			objectTuples: map[string][]client.ClientTupleKey{
+				"svc-x/contract:recreate": makeTuples("svc-x/contract:recreate", 120),
+			},
+		}
+		p := NewProcessor(resRepo, applier, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo, &fakeRoleEnsurer{}))
+
+		row := permissions.ClaimedRow{
+			ID:      "row-recreate-mirror-retry",
+			Service: "svc-x",
+			Payload: encodeResourceEnvelope(t, "300", nil,
+				&messagesv1.ResourceLifecycleEvent{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED, Object: "svc-x/contract:recreate"},
+				&messagesv1.ResourceLifecycleEvent{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "svc-x/contract:recreate"},
+			),
+		}
+
+		// Claim 1: OpenFGA deletes page 1 (100 tuples), then MirrorResourceChunk fails.
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("claim 1 unexpected error: %v", err)
+		}
+		if resRepo.retryCode != "bookkeeping_failed" || resRepo.retryIncAttempt {
+			t.Fatalf("claim 1 expected bookkeeping_failed retry without attempt increment, got code=%q inc=%v",
+				resRepo.retryCode, resRepo.retryIncAttempt)
+		}
+		if len(applier.allWrites) != 0 {
+			t.Fatalf("claim 1 must not write CREATED tuples before drain completes, got %d writes", len(applier.allWrites))
+		}
+
+		// Claim 2: Mirror recovers; drain deletes remaining 20 OpenFGA tuples,
+		// calls DeleteObjectTuples to sweep the unmirrored 100 tuples from claim 1,
+		// and only then writes the fresh CREATED grant.
+		resRepo.mirrorErr = nil
+		resRepo.retryID, resRepo.retryCode = "", ""
+		resRepo.calls = nil
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("claim 2 unexpected error: %v", err)
+		}
+		if resRepo.processedID != "row-recreate-mirror-retry" {
+			t.Fatalf("claim 2 expected processed, got %q", resRepo.processedID)
+		}
+		if len(resRepo.deletedTupleObjects) != 1 || resRepo.deletedTupleObjects[0] != "svc-x/contract:recreate" {
+			t.Fatalf("expected DeleteObjectTuples sweep for svc-x/contract:recreate, got %v", resRepo.deletedTupleObjects)
+		}
+		sweepIdx, recIdx := -1, -1
+		for i, c := range resRepo.calls {
+			if c == "DeleteObjectTuples" && sweepIdx == -1 {
+				sweepIdx = i
+			}
+			if c == "RecordResourceProcessed" {
+				recIdx = i
+			}
+		}
+		if sweepIdx == -1 || recIdx == -1 || sweepIdx >= recIdx {
+			t.Fatalf("expected DeleteObjectTuples before RecordResourceProcessed, calls=%v", resRepo.calls)
+		}
+		if len(applier.allWrites) != 1 || applier.allWrites[0].Object != "svc-x/contract:recreate" {
+			t.Fatalf("expected fresh CREATED write after sweep, got %+v", applier.allWrites)
+		}
+	})
+
+	t.Run("permanent OpenFGA validation error on read fails immediately without retry", func(t *testing.T) {
+		resRepo := &fakeResourceRepo{
+			ownsBackfillType: map[string]bool{"svc-x:svc-x/contract": true},
+		}
+		applier := &fakeApplier{readObjErr: fgaSdk.FgaApiValidationError{}}
+		p := NewProcessor(resRepo, applier, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo, &fakeRoleEnsurer{}))
+
+		row := permissions.ClaimedRow{
+			ID:      "row-drain-read-perm",
+			Service: "svc-x",
+			Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+				Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+				Object: "svc-x/contract:bad",
+			}),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resRepo.failedID != "row-drain-read-perm" || resRepo.failedCode != "object_delete_read_rejected" {
+			t.Fatalf("expected permanent object_delete_read_rejected, got failedID=%q code=%q retryID=%q",
+				resRepo.failedID, resRepo.failedCode, resRepo.retryID)
+		}
+	})
+
+	t.Run("more than 100 writes combined with DELETED passes deletedResources on final chunk", func(t *testing.T) {
+		resRepo := &fakeResourceRepo{
+			ownsBackfillType: map[string]bool{"svc-x:svc-x/contract": true},
+		}
+		applier := &fakeApplier{
+			objectTuples: map[string][]client.ClientTupleKey{
+				"svc-x/contract:gone": makeTuples("svc-x/contract:gone", 5),
+			},
+		}
+		p := NewProcessor(resRepo, applier, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo, &fakeRoleEnsurer{}))
+
+		ops := make([]*messagesv1.PermissionOperation, 120)
+		for i := range ops {
+			ops[i] = &messagesv1.PermissionOperation{
+				Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
+				Subject:  fmt.Sprintf("user:u-%03d", i),
+				Relation: "can_view",
+				Object:   "svc-x/contract:live",
+			}
+		}
+
+		row := permissions.ClaimedRow{
+			ID:      "row-chunked-writes-plus-delete",
+			Service: "svc-x",
+			Payload: encodeResourceEnvelope(t, "300", ops, &messagesv1.ResourceLifecycleEvent{
+				Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+				Object: "svc-x/contract:gone",
+			}),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resRepo.processedID != "row-chunked-writes-plus-delete" {
+			t.Fatalf("expected processed, got %q", resRepo.processedID)
+		}
+		// Chunk 1 (100 writes) mirrored via MirrorResourceChunk; chunk 2 (20 writes) + deletedResources committed via RecordResourceProcessed.
+		if len(resRepo.mirroredWrites) != 2 {
+			// Wait: 1 page delete mirror (0 writes) + 1 intermediate write chunk (100 writes) = 2 MirrorResourceChunk calls.
+			t.Fatalf("expected 2 MirrorResourceChunk calls (delete page + write chunk 1), got %d", len(resRepo.mirroredWrites))
+		}
+		if len(resRepo.mirroredWrites[1]) != 100 {
+			t.Fatalf("expected chunk 1 to mirror 100 writes, got %d", len(resRepo.mirroredWrites[1]))
+		}
+		if len(resRepo.processedWrites) != 20 {
+			t.Fatalf("expected final chunk to commit 20 writes, got %d", len(resRepo.processedWrites))
+		}
+		if len(resRepo.deletedResources) != 1 || resRepo.deletedResources[0].ObjectID != "gone" {
+			t.Fatalf("expected final chunk to commit deletedResources=[gone], got %+v", resRepo.deletedResources)
 		}
 	})
 }

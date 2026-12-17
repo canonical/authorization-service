@@ -10,9 +10,9 @@ Federated services create and delete tenant resources at runtime, and standard t
 - Expose read-only `GET /api/v1/role-types` and `GET /api/v1/role-types/{slug}` discovery endpoints on `serve`, plus `is_system` and `role_types` metadata on role responses.
 - Support an optional `backfill` block in federated `rules.yaml` files mapping each `object_resource_type` to `role_types` relation lists (`admin`, `editor`, `viewer`), validated offline for single-service ownership and `role#assignee` compatibility, and seeded atomically into `role_type_mappings`.
 - Extend `PermissionUpdateEnvelope` (`api/proto/v1/messages.proto`) with additive `ResourceLifecycleEvent` (`CREATED` and `DELETED`) entries (`op`, `object`) without `actor`, single-user, or group backfilling.
-- Materialize protected per-tenant system roles (`is_system = true`) idempotently on `GET /api/v1/roles` and worker `CREATED` processing.
-- Expand `CREATED` events in `worker.Processor` across `roles -> role_role_types -> role_types -> role_type_mappings` into OpenFGA (without `tenant_match`) and `authorization_tuples`, track resources in `authorization_resources`, purge all object tuples on `DELETED`, and chunk OpenFGA writes at `<= 100` tuples.
-- Add `authorization-service backfill --service <slug>` to enqueue chunked backfill work for existing resources.
+- Materialize protected per-tenant system roles (`is_system = true`) idempotently during worker `CREATED` processing while keeping `GET /api/v1/roles` read-only.
+- Expand `CREATED` events in `worker.Processor` across `roles -> role_role_types -> role_types -> role_type_mappings` into OpenFGA (without `tenant_match`) and `authorization_tuples`, track resources in `authorization_resources`, purge all object-side tuples on `DELETED`, and chunk OpenFGA writes at `<= 100` tuples.
+- Add `authorization-service backfill --service <slug>` to enqueue chunked backfill work for tracked resources in `authorization_resources`.
 
 ## Capabilities
 

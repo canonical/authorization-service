@@ -8,7 +8,7 @@ Goals:
 - Let federated services report resource lifecycle events (`CREATED` and `DELETED`) without knowing internal tenant role UUIDs or downstream manual grants.
 - Materialize role permissions (`role:<uuid>#assignee`) into both OpenFGA and `authorization_tuples` while linking tenant `roles` to `role_types` via `role_role_types` (`1 role -> N role_types`) for future GCP-IAM-style composition.
 - Expose read-only `/api/v1/role-types` catalog endpoints on `serve` and protect standard tenant system roles from rename or deletion.
-- Provide `authorization-service backfill --service <slug>` to replay updated mappings safely across tracked resources.
+- Provide `authorization-service backfill --service <slug>` to replay updated mappings across tracked resources (subject to the accepted eventual-consistency races documented in the design).
 
 Non-goals:
 - Backfilling single-user (`actor`) or group permissions on `CREATED` events.

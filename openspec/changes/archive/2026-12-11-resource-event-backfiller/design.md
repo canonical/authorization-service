@@ -84,7 +84,7 @@ flowchart TD
   - Create `role_types` (`id UUID PK`, `slug TEXT UNIQUE`, `service_id UUID NULL REFERENCES federated_service (id) ON DELETE CASCADE`, `description TEXT`, `is_builtin BOOLEAN NOT NULL DEFAULT false`) and seed `admin`, `editor`, and `viewer` (`service_id = NULL`, `is_builtin = true`).
   - Create `role_role_types` (`role_id UUID REFERENCES roles (id) ON DELETE CASCADE`, `role_type_id UUID REFERENCES role_types (id) ON DELETE RESTRICT`, `PRIMARY KEY (role_id, role_type_id)`).
   - Add `is_system BOOLEAN NOT NULL DEFAULT false` to `roles`.
-  - `EnsureSystemRoles(ctx, tenant)` inserts missing built-in system roles (`ON CONFLICT (tenant, name) WHERE deleted_at IS NULL DO NOTHING`) and links each role to its matching `role_type` in `role_role_types` (`ON CONFLICT DO NOTHING`) inside one transaction. Invoke `EnsureSystemRoles` on `GET /api/v1/roles`, before worker `CREATED` expansion, and during `seed` for `tenant = ""`.
+  - `EnsureSystemRoles(ctx, tenant)` inserts missing built-in system roles (`ON CONFLICT (tenant, name) WHERE deleted_at IS NULL DO NOTHING`) and links each role to its matching `role_type` in `role_role_types` (`ON CONFLICT DO NOTHING`) inside one transaction. Invoke `EnsureSystemRoles` before worker `CREATED` expansion while keeping `GET /api/v1/roles` and `seed` free of tenant role provisioning.
   - Update `RebacManagementService` (`UpsertRole`, `DeleteRole`) to return `FailedPrecondition` (`400`) when deleting or renaming a role with `is_system = true`.
 - **Rationale**: Links tenant `roles` to `role_types` through a many-to-many table from day one. Phase 1 binds one built-in `role_type` per system role; future phases can allow federated services to register `<service>/<role-type>` bundles (`service_id != NULL`) and allow custom roles to combine multiple `role_types` like GCP IAM with zero schema migration or worker query changes.
 - **Alternatives Considered**:
@@ -149,22 +149,22 @@ flowchart TD
 ### Decision 5: Worker Roles-Only Expansion, `authorization_resources`, and `<= 100` Chunking
 - **Choice**:
   - For each `CREATED` event in a claimed work row:
-    1. Verify `(row.Service, object_type)` exists in `role_type_mappings` (if unmapped -> permanent `unmapped_resource_type` failure, preventing non-owner services from emitting events for another service's unscoped type such as `tenant`).
+    1. Verify `(row.Service, object_type)` exists in `role_type_mappings` (if unmapped -> log a warning, increment `created_unmapped_skipped`, skip expansion without recording in `authorization_resources`, and continue applying bundled operations; tracked in #182).
     2. Call `EnsureSystemRoles(ctx, env.GetTenant())`.
-    3. Join `roles -> role_role_types -> role_types -> role_type_mappings` for `(r.tenant = env.GetTenant(), r.deleted_at IS NULL, m.service_id, m.object_resource_type = object_type)`, deduplicate `(role:<r.id>#assignee, m.relation, event.Object)`, and emit unconditioned OpenFGA writes (aligned with PR #149's `tenant_match` removal).
-    4. Upsert `(env.GetTenant(), row.Service, object_type, object_id)` into `authorization_resources` inside `RecordProcessed`.
+    3. Join `roles -> role_role_types -> role_types -> role_type_mappings` for `(r.tenant = env.GetTenant(), r.deleted_at IS NULL, m.service_id, m.object_resource_type = object_type)`, deduplicate `(role:<r.id>#assignee, m.relation, event.Object)` (capped at 10,000 expanded writes per row), and emit unconditioned OpenFGA writes (aligned with PR #149's `tenant_match` removal).
+    4. Upsert `(env.GetTenant(), row.Service, object_type, object_id)` into `authorization_resources` inside `RecordResourceProcessed`.
   - For each `DELETED` event:
-    1. Verify `row.Service` owns `object_type` in `role_type_mappings` (or delete safely when `authorization_resources` records `(tenant, service, object_type, object_id)` owned by `row.Service`; reject cross-service deletes as permanent `unauthorized_resource_type` failure).
-    2. Query `authorization_tuples` via `idx_authz_tuples_object_seq` for `(tenant = env.GetTenant(), object = event.Object)` to gather every tuple on the object (both backfilled role tuples and manual UI grants written under `service = "authorization-service"`).
-    3. Delete all matched tuples from OpenFGA and delete matching rows from `authorization_tuples` and `authorization_resources` in `RecordProcessed`.
+    1. Verify `row.Service` owns `object_type` in `role_type_mappings` (or delete when `authorization_resources` records `(tenant, service, object_type, object_id)` owned by `row.Service`; reject cross-service deletes as permanent `unauthorized_resource_type` failure).
+    2. Drain OpenFGA directly via `ReadObjectTuples` in bounded 100-tuple pages (up to 1,000 pages per claim, yielding `object_delete_incomplete`), deleting every tuple whose object is `event.Object` across all tenant labels (both backfilled role tuples and manual UI grants), mirroring each deleted page, and running a final `DeleteObjectTuples` mirror sweep once OpenFGA returns empty (subject-side cleanup tracked in #183).
+    3. Delete matching rows from `authorization_resources` in `RecordResourceProcessed`.
   - Update `openFGAApplier.ApplyTuples` (`internal/service/worker/applier.go`) to execute sequential chunks of at most 100 combined write + delete operations using `ON_DUPLICATE_WRITES_IGNORE` and `ON_MISSING_DELETES_IGNORE`.
-- **Rationale**: Uses `idx_authz_tuples_object_seq` for fast cleanup without OpenFGA `ListObjects`/`ListUsers` round-trips, preserves single-service ownership across both scoped and unscoped types, and stays idempotent across retries.
+- **Rationale**: Draining OpenFGA directly via `ReadObjectTuples` matches `processRoleCleanup` so tuples applied before a prior bookkeeping failure are still removed, preserves single-service ownership across scoped and unscoped types, and stays idempotent across retries.
 - **Alternatives Considered**:
   - *Filtering `DELETED` tuple cleanup by `authorization_tuples.service = row.Service`*: Rejected because Phase 1 manual UI grants are recorded under `service = "authorization-service"` and would remain orphaned on resource deletion.
 
 ### Decision 6: Operator Replay CLI (`authorization-service backfill`)
 - **Choice**: Add `cmd/backfill.go` (`authorization-service backfill --service <slug> [--tenant <tenant>] [--batch-size 25]`) loading `ComponentPostgres` and `ComponentLogging`. It streams `(tenant, object_type, object_id)` from `authorization_resources` ordered by `(tenant, seq_id)` and enqueues chunked `PermissionUpdateEnvelope` rows (`CREATED` events with deterministic idempotency keys incorporating mapping revision and batch cursor) into `permission_update_work`.
-- **Rationale**: Keeps `seed` fast and lets operators replay updated `backfill` mappings safely through the worker queue.
+- **Rationale**: Keeps `seed` fast and lets operators replay updated `backfill` mappings through the worker queue (subject to the accepted async races below).
 - **Alternatives Considered**:
   - *Synchronous OpenFGA writes from CLI*: Rejected to keep all writes flowing through worker retries and `authorization_tuples` bookkeeping.
 
@@ -222,7 +222,7 @@ CREATE TABLE authorization_resources (
     object_type TEXT        NOT NULL,
     object_id   TEXT        NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (tenant, service, object_type, object_id)
+    PRIMARY KEY (service, object_type, object_id, tenant)
 );
 
 CREATE INDEX idx_authorization_resources_service_seq
@@ -261,7 +261,7 @@ DROP TABLE IF EXISTS role_types;
 - **[Risk] Accepted async races across separate work rows** -> **Accepted in Phase 2 (known limitation)**:
   1. **Replay after a delete**: `cmd/backfill.go` reads `svc-x/doc:7` before the service emits `DELETED`. If `DELETED` processes first, the replayed `CREATED` writes role grants back and re-inserts the `authorization_resources` row.
   2. **Retried `CREATED` after `DELETED`**: A live `CREATED` retried after its `DELETED` was already processed similarly re-adds role grants and re-inserts the resource row.
-  3. **Retried `WRITE` after `DELETED`**: A concurrent or retried `WRITE` processed after `DELETED` survives cleanup because `DELETED` read `authorization_tuples` before that write landed.
+  3. **Retried `WRITE` after `DELETED`**: A concurrent or retried `WRITE` processed after `DELETED` survives cleanup because `DELETED` drained OpenFGA before that write landed.
 - **[Risk] Backfilled and manual role grants share `authorization_tuples` without a provenance column** -> **Mitigation**: Documented in `spec.md`; the alternative parent-tenant (`from tenant`) model is tracked in GitHub issue #179.
 - **[Risk] Out-of-order `CREATED` and `DELETED` events in one envelope or batch** -> **Mitigation**: Intra-envelope events fold in order per object in `Processor.buildTuplePlan`, and `Worker.processBatch` sorts claimed rows by `EventTime`.
 
@@ -270,4 +270,4 @@ DROP TABLE IF EXISTS role_types;
 1. Run `authorization-service migrate` to apply `00005_resource_event_backfiller.sql`.
 2. Deploy updated `serve`, `listen`, and `worker` binaries.
 3. Onboard `backfill` sections in service `rules.yaml` files (`authz validate` in CI, `seed` on deploy).
-4. Run `authorization-service backfill --service <slug>` for brownfield services with existing resources.
+4. Run `authorization-service backfill --service <slug>` for services with tracked resources in `authorization_resources`.

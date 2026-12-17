@@ -720,6 +720,21 @@ func TestPermissionWork_MirrorResourceChunk(t *testing.T) {
 	assertObserveQuery(t, metrics, "mirror_resource_chunk", false)
 }
 
+func TestPermissionWork_DeleteObjectTuples(t *testing.T) {
+	mockDB, _ := setupWorkMocks(t)
+	metrics := &fakeQueryMetrics{}
+	repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
+
+	mockDB.EXPECT().
+		Exec(gomock.Any(), gomock.Any(), "svc-x/contract", "1").
+		Return(pgconn.NewCommandTag("DELETE 3"), nil)
+
+	if err := repo.DeleteObjectTuples(context.Background(), "svc-x/contract", "1"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	assertObserveQuery(t, metrics, "delete_object_tuples", false)
+}
+
 func TestPermissionWork_ListResourcesForBackfill(t *testing.T) {
 	t.Run("all tenants keyset pagination", func(t *testing.T) {
 		mockDB, pool := setupWorkMocks(t)

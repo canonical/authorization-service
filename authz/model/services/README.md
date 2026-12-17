@@ -212,14 +212,14 @@ Publish `PermissionUpdateEnvelope` messages (`permissions.<serviceSlug>` Kafka t
 > [!IMPORTANT]
 > **Rolling-upgrade rollout order:** Upgrade all `listen` and `worker` replicas to a version supporting `resource_events` (field 10) **before** producers start emitting `ResourceLifecycleEvent` entries. Older `listen` instances reject envelopes with only `resource_events`, and older `worker` instances ignore field 10 and mark the row processed without backfilling.
 
-- `op: RESOURCE_EVENT_OP_CREATED`, `object: "<type>:<id>"` (with optional `envelope.tenant` defaulting to `""`):
-  1. Checks whether `<service>` owns `<type>` in `role_type_mappings`. If unmapped, `worker` logs a warning, increments `authz_worker_resource_events_total{op="created_unmapped_skipped"}`, skips expanding that event, and still applies any bundled `PermissionOperation` entries in the same envelope.
+- `op: RESOURCE_EVENT_OP_CREATED`, `object: "<type>:<id>"` (at most `100` `resource_events` per envelope; `object` at most `256` bytes; optional `envelope.tenant` defaulting to `""`):
+  1. Checks whether `<service>` owns `<type>` in `role_type_mappings`. If unmapped, `worker` logs a warning, increments `authz_worker_resource_events_total{op="created_unmapped_skipped"}`, skips expansion **without** recording the resource in `authorization_resources` (so `backfill` replay and later unmapped `DELETED` events do not reach it; tracked in #182), and still applies any bundled `PermissionOperation` entries in the same envelope.
   2. Idempotently ensures tenant system roles (`admin`, `editor`, `viewer`) exist and are linked via `role_role_types`.
-  3. Expands `roles -> role_role_types -> role_types -> role_type_mappings` and writes unconditioned `(role:<uuid>#assignee, <relation>, <object>)` tuples to OpenFGA (chunked into sequential batches of at most 100 tuples, mirroring each committed chunk into PostgreSQL) and `authorization_tuples`.
+  3. Expands `roles -> role_role_types -> role_types -> role_type_mappings` (capped at `10,000` expanded writes per work row) and writes unconditioned `(role:<uuid>#assignee, <relation>, <object>)` tuples to OpenFGA (chunked into sequential batches of at most `100` tuples, mirroring each committed chunk into PostgreSQL) and `authorization_tuples`.
   4. Tracks `(tenant, service, object_type, object_id)` in `authorization_resources`.
 - `op: RESOURCE_EVENT_OP_DELETED`, `object: "<type>:<id>"`:
   1. Verifies `<service>` owns `<type>` in `role_type_mappings` or owns `(tenant, service, object_type, object_id)` in `authorization_resources` (cross-service deletes fail permanently).
-  2. Deletes **every** tuple referencing `object` from OpenFGA and `authorization_tuples` across all tenant labels (backfilled role permissions and manual grants written via `/api/v1/*`) and removes matching `authorization_resources` entries for `(service, object_type, object_id)`.
+  2. Deletes every tuple whose **object** is `object` from OpenFGA and `authorization_tuples` across all tenant labels (backfilled role permissions and manual grants written via `/api/v1/*`, bounded to `1,000` pages of `100` tuples per claim with `object_delete_incomplete` retry) and removes matching `authorization_resources` entries for `(service, object_type, object_id)`. Tuples where `object` appears as a subject/userset are not deleted in this phase (tracked in #183).
 
 ### Operator Backfill Replay (`backfill` CLI)
 After updating a service's `backfill` mappings and running `seed`, replay the updated rules across existing live resources in `authorization_resources`:

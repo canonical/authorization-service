@@ -207,12 +207,10 @@ func (p *Processor) ProcessRow(ctx context.Context, row permissions.ClaimedRow) 
 			return err
 		}
 	}
-	if p.resRepo != nil {
-		for _, rec := range plan.deletedResources {
-			done, err := p.drainObjectTuples(ctx, row, rec.ObjectType, rec.ObjectID, &remainingDeleteBatches)
-			if err != nil || !done {
-				return err
-			}
+	for _, rec := range plan.deletedResources {
+		done, err := p.drainObjectTuples(ctx, row, rec.ObjectType, rec.ObjectID, &remainingDeleteBatches)
+		if err != nil || !done {
+			return err
 		}
 	}
 
@@ -330,9 +328,19 @@ func (p *Processor) drainObjectTuples(ctx context.Context, row permissions.Claim
 	for {
 		tuples, err := p.applier.ReadObjectTuples(ctx, obj)
 		if err != nil {
-			return false, p.retryOrFail(ctx, row, "object_delete_read_failed", err)
+			if isTransient(err) {
+				return false, p.retryOrFail(ctx, row, "object_delete_read_failed", err)
+			}
+			return false, p.fail(ctx, row, permanent("object_delete_read_rejected", err))
 		}
 		if len(tuples) == 0 {
+			if sweepErr := p.resRepo.DeleteObjectTuples(ctx, objType, objID); sweepErr != nil {
+				p.logger.ErrorContext(ctx, "Mirror sweep failed after OpenFGA object drain; row remains retryable",
+					"service", row.Service, "message_id", row.MessageID, "row_id", row.ID,
+					"correlation_id", strOrEmpty(row.CorrelationID), "object", obj, "error", sweepErr)
+				p.metrics.IncRetry(row.Service)
+				return false, p.repo.MarkRetry(ctx, row.ID, "bookkeeping_failed", sweepErr.Error(), false)
+			}
 			return true, nil
 		}
 		if *remainingBatches <= 0 {
@@ -373,10 +381,6 @@ func (p *Processor) drainObjectTuples(ctx context.Context, row permissions.Claim
 			return false, p.repo.MarkRetry(ctx, row.ID, "bookkeeping_failed", recordErr.Error(), false)
 		}
 		*remainingBatches--
-
-		if len(tuples) < maxTuplesPerWrite {
-			return true, nil
-		}
 	}
 }
 

@@ -79,7 +79,7 @@ The service SHALL maintain three built-in `role_types` (`admin`, `editor`, `view
 - **THEN** `serve` rejects the request with HTTP `400 Bad Request` / gRPC `FailedPrecondition` and preserves the role
 
 ### Requirement: Roles-Only Resource Creation Expansion and Catalog Tracking
-When the worker processes a `CREATED` `ResourceLifecycleEvent` for `(service, tenant, object)`, it SHALL verify `service` owns a mapping for `object`'s type, ensure tenant system roles exist, join `roles -> role_role_types -> role_types -> role_type_mappings`, write unconditioned `(role:<uuid>#assignee, relation, object)` tuples to OpenFGA and `authorization_tuples`, and record the resource in `authorization_resources`.
+For a `CREATED` `ResourceLifecycleEvent`, the worker SHALL verify `service` owns `object`'s type, ensure tenant system roles exist, join `roles -> role_role_types -> role_types -> role_type_mappings`, write unconditioned `(role:<uuid>#assignee, relation, object)` tuples (capped at 10,000 expanded writes per row), and upsert `authorization_resources`. Unmapped types skip without recording in `authorization_resources` (tracked in #182).
 
 #### Scenario: Expanding a created resource across roles linked to mapped role types
 - **WHEN** `svc-x` ingests a `CREATED` event for `svc-x/contract:1` with `tenant = "300"`, and `svc-x` maps `admin: [can_delete]`, `editor: [can_edit]`, and `viewer: [can_view]`
@@ -87,14 +87,14 @@ When the worker processes a `CREATED` `ResourceLifecycleEvent` for `(service, te
 
 #### Scenario: Skipping unmapped resource type on created event
 - **WHEN** the worker processes a `CREATED` event whose `object` resource type has no seeded `role_type_mappings` row under `envelope.service`
-- **THEN** the worker logs a warning, increments the `created_unmapped_skipped` resource-event metric, skips expanding that event, and still applies any bundled `PermissionOperation` entries in the same envelope
+- **THEN** the worker logs a warning, increments `created_unmapped_skipped`, skips expansion without writing `authorization_resources` (so `backfill` replay and later unmapped `DELETED` events do not reach it; see #182), and applies any bundled `PermissionOperation` entries
 
 ### Requirement: Resource Deletion Full Tuple Cleanup
-When the worker processes a `DELETED` `ResourceLifecycleEvent` for `(service, tenant, object)`, it SHALL verify `service` owns `object`'s resource type (via `role_type_mappings` or `authorization_resources`), remove every tuple referencing `object` across all tenant labels from OpenFGA and `authorization_tuples`, and delete matching `authorization_resources` rows for `(service, object_type, object_id)`.
+For a `DELETED` `ResourceLifecycleEvent`, the worker SHALL verify `service` owns `object`'s type (via `role_type_mappings` or `authorization_resources`), drain every tuple whose object is `object` from OpenFGA and `authorization_tuples` across all tenant labels (up to 1,000 pages of 100 tuples per claim, yielding `object_delete_incomplete`), and delete matching `authorization_resources` rows. Subject-side tuple cleanup is tracked in #183.
 
 #### Scenario: Deleting a resource purges backfilled and manually granted tuples
 - **WHEN** `svc-x/contract:1` has backfilled role permissions in `tenant = "300"` and direct user permissions written under any tenant label, and `svc-x` ingests a `DELETED` event for `svc-x/contract:1`
-- **THEN** the worker deletes all tuples referencing `svc-x/contract:1` from OpenFGA and `authorization_tuples` and removes `(svc-x, svc-x/contract, 1)` rows from `authorization_resources`
+- **THEN** the worker deletes every tuple whose object is `svc-x/contract:1` from OpenFGA and `authorization_tuples` and removes `(svc-x, svc-x/contract, 1)` rows from `authorization_resources`
 
 #### Scenario: Rejecting cross-service deletion of another service's unscoped resource
 - **WHEN** `asset-service` owns `generic-asset` and `svc-x` emits a `DELETED` event for `generic-asset:300`

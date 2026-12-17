@@ -96,6 +96,7 @@ type ResourceWorkRepository interface {
 	ServiceOwnsResource(ctx context.Context, tenant, serviceSlug, objectType, objectID string) (bool, error)
 	ListBackfillGrants(ctx context.Context, serviceSlug, objectType, tenant string) ([]permissions.BackfillTupleGrant, error)
 	MirrorResourceChunk(ctx context.Context, id, service string, writes, deletes []permissions.Tuple, createdResources []permissions.ResourceRecord) error
+	DeleteObjectTuples(ctx context.Context, objectType, objectID string) error
 	RecordResourceProcessed(ctx context.Context, id, service string, writes, deletes []permissions.Tuple, createdResources, deletedResources []permissions.ResourceRecord) error
 	ListResourcesForBackfill(ctx context.Context, serviceSlug, tenant string, afterSeqID int64, limit int) ([]permissions.ResourceRecord, int64, error)
 }
@@ -420,6 +421,22 @@ func (r *PostgresPermissionWorkRepository) MirrorResourceChunk(
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("mirror_resource_chunk", err, time.Since(start)) }()
 	return r.recordProcessed(ctx, id, service, writes, deletes, createdResources, nil, false)
+}
+
+// DeleteObjectTuples removes every mirrored tuple whose object is
+// (objectType, objectID) from authorization_tuples. Used after OpenFGA object
+// drain completes so mirror rows from any earlier failed MirrorResourceChunk
+// attempt are swept before subsequent CREATED writes or completion.
+func (r *PostgresPermissionWorkRepository) DeleteObjectTuples(ctx context.Context, objectType, objectID string) (err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("delete_object_tuples", err, time.Since(start)) }()
+	if _, err = r.db.Exec(ctx, `
+		DELETE FROM authorization_tuples
+		WHERE object_type = $1 AND object_id = $2
+	`, objectType, objectID); err != nil {
+		return fmt.Errorf("failed to delete authorization_tuples for object %s:%s: %w", objectType, objectID, err)
+	}
+	return nil
 }
 
 // RecordResourceProcessed mirrors applied tuples into authorization_tuples,
