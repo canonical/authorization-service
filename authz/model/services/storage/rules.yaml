@@ -1,6 +1,6 @@
 version: "1"
 service: storage
-revision: "2026.12.15.1"
+revision: "2026.12.17.1"
 description: |
   Route protection rules for the storage service, mirroring the Zeus gateway
   resources. The API is served under /gateway/storage (rewritten by the Istio
@@ -20,15 +20,6 @@ rules:
         object_resource_id: portal
 
   # ─── Bucket management (operators) ──────────────────────────────────────────
-  - method: GET
-    match: '/gateway/storage/token'
-    priority: 100
-    tuples:
-      - user_resource_type: user
-        permission: can_access
-        object_resource_type: storage/feature
-        object_resource_id: bucketManagement
-
   - method: GET
     match: '/gateway/storage/bucket/**'
     priority: 500
