@@ -593,7 +593,7 @@ func (s *GRPCServer) ListGroupPermissions(ctx context.Context, req *messagesv1.L
 	if err != nil {
 		return nil, err
 	}
-	if !isValidGroupID(req.GetGroupId()) {
+	if !permissions.ValidateGroupUUID(req.GetGroupId()) {
 		return nil, mapErr(errInvalidArgument)
 	}
 	tenant := c.tenantID
@@ -871,7 +871,7 @@ func (s *GRPCServer) ListGroupRoles(ctx context.Context, req *messagesv1.ListGro
 	if err != nil {
 		return nil, err
 	}
-	if !isValidGroupID(req.GetGroupId()) {
+	if !permissions.ValidateGroupUUID(req.GetGroupId()) {
 		return nil, mapErr(errInvalidArgument)
 	}
 	tenant := c.tenantID
@@ -907,7 +907,7 @@ func (s *GRPCServer) AssignGroupRole(ctx context.Context, req *messagesv1.Assign
 	if err != nil {
 		return nil, err
 	}
-	if !isValidGroupID(req.GetGroupId()) {
+	if !permissions.ValidateGroupUUID(req.GetGroupId()) {
 		return nil, mapErr(errInvalidArgument)
 	}
 	tenant := c.tenantID
@@ -940,7 +940,7 @@ func (s *GRPCServer) RemoveGroupRole(ctx context.Context, req *messagesv1.Remove
 	if err != nil {
 		return nil, err
 	}
-	if !isValidGroupID(req.GetGroupId()) {
+	if !permissions.ValidateGroupUUID(req.GetGroupId()) {
 		return nil, mapErr(errInvalidArgument)
 	}
 	tenant := c.tenantID

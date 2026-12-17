@@ -102,7 +102,7 @@ type PermissionItem struct {
 // identifier (non-empty, not "*", <= 250 bytes, and free of "#", ":", "@",
 // whitespace, and control characters).
 func ValidateUserID(id string) bool {
-	return ValidateGroupID(id) && !strings.ContainsRune(id, '@')
+	return ValidateSubjectID(id) && !strings.ContainsRune(id, '@')
 }
 
 // RoleType describes a built-in or service-defined role template and its
@@ -139,12 +139,39 @@ type BackfillTupleGrant struct {
 	Relation string
 }
 
-// ValidateGroupID reports whether id is a syntactically valid OpenFGA group
+// ValidateSubjectID reports whether id is a syntactically valid STS subject
 // identifier (non-empty, not "*", <= 250 bytes, and free of "#", ":",
-// whitespace, and control characters). It matches the fail-closed validation
-// applied to STS TokenClaims.groups in the external authorization service.
-func ValidateGroupID(id string) bool {
+// whitespace, and control characters). It does not validate UUIDs;
+// TokenClaims.groups are validated with CanonicalGroupUUID/ValidateGroupUUID.
+func ValidateSubjectID(id string) bool {
 	return id != "" && id != "*" && len(id) <= 250 && isValidIDChars(id)
+}
+
+// CanonicalGroupUUID parses id as a UUID and returns its canonical lowercase
+// form. It accepts any spelling that google/uuid.Parse accepts (uppercase,
+// braced, URN, or unhyphenated) and normalizes it. For 38-character inputs,
+// it requires surrounding '{' and '}' braces. It returns false for non-UUID
+// input. Nil UUIDs are accepted, consistent with ParseRoleUUID. Braced, URN,
+// and unhyphenated spellings of one UUID collapse to the same canonical key.
+func CanonicalGroupUUID(id string) (string, bool) {
+	if len(id) == 38 && (id[0] != '{' || id[37] != '}') {
+		return "", false
+	}
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return "", false
+	}
+	return parsed.String(), true
+}
+
+// ValidateGroupUUID reports whether id is already in canonical lowercase UUID
+// form, mirroring ParseRoleUUID. Non-canonical spellings are rejected.
+func ValidateGroupUUID(id string) bool {
+	parsed, err := uuid.Parse(id)
+	if err != nil {
+		return false
+	}
+	return id == parsed.String()
 }
 
 // ValidateObject reports whether typ and id form a syntactically valid OpenFGA

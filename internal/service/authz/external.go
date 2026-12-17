@@ -340,7 +340,8 @@ func buildGroupContextualTuples(userSub string, groups []string) ([]client.Clien
 		if g == "" {
 			continue
 		}
-		if !permissions.ValidateGroupID(g) {
+		canonical, ok := permissions.CanonicalGroupUUID(g)
+		if !ok {
 			return nil, fmt.Errorf("invalid group identifier")
 		}
 		if seen == nil {
@@ -349,17 +350,17 @@ func buildGroupContextualTuples(userSub string, groups []string) ([]client.Clien
 			seen = make(map[string]struct{}, capHint)
 			contextual = make([]client.ClientContextualTupleKey, 0, capHint)
 		}
-		if _, exists := seen[g]; exists {
+		if _, exists := seen[canonical]; exists {
 			continue
 		}
 		if len(contextual) >= maxContextualGroups {
 			return nil, fmt.Errorf("group count exceeds maximum of %d", maxContextualGroups)
 		}
-		seen[g] = struct{}{}
+		seen[canonical] = struct{}{}
 		contextual = append(contextual, client.ClientContextualTupleKey{
 			User:     user,
 			Relation: "member",
-			Object:   "group:" + g,
+			Object:   "group:" + canonical,
 		})
 	}
 

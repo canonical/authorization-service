@@ -169,13 +169,19 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("set model id: %v", err)
 	}
 
+	const (
+		groupAdmins      = "aaaaaaaa-bbbb-cccc-8ddd-eeeeeeeeeeee"
+		groupOtherAdmins = "bbbbbbbb-cccc-dddd-8eee-ffffffffffff"
+		groupOps         = "cccccccc-dddd-eeee-8fff-000000000000"
+	)
+
 	// Seed OpenFGA: a tenant admin group holding can_delete on tenant:acme,
 	// u-alice with can_edit on generic-asset:doc-1 (and member of support/group),
 	// u-bob with only can_view (below baseline), and u-super with can_delete.
 	if _, err := fga.Write(ctx).Body(fgaclient.ClientWriteRequest{
 		Writes: []fgaclient.ClientTupleKey{
-			{User: "group:g-admins#member", Relation: "can_delete", Object: "tenant:acme"},
-			{User: "group:g-other-admins#member", Relation: "can_delete", Object: "tenant:other"},
+			{User: "group:" + groupAdmins + "#member", Relation: "can_delete", Object: "tenant:acme"},
+			{User: "group:" + groupOtherAdmins + "#member", Relation: "can_delete", Object: "tenant:other"},
 			{User: "user:u-global-admin", Relation: "assignee", Object: "role:admin"},
 			{User: "user:u-alice", Relation: "can_edit", Object: "generic-asset:doc-1"},
 			{User: "user:u-alice", Relation: "member", Object: "support/group:g-support"},
@@ -198,12 +204,12 @@ func TestManagement_EndToEnd(t *testing.T) {
 	workRepo := repository.NewPostgresPermissionWorkRepository(pgClient, nil)
 
 	verifier := &stubVerifier{tokens: map[string]map[string]any{
-		"tok-group-admin":  {"sub": "u-alice", "tenant_id": "acme", "groups": []any{"g-admins"}},
-		"tok-group-member": {"sub": "u-bob", "tenant_id": "acme", "groups": []any{"g-ops"}},
+		"tok-group-admin":  {"sub": "u-alice", "tenant_id": "acme", "groups": []any{groupAdmins}},
+		"tok-group-member": {"sub": "u-bob", "tenant_id": "acme", "groups": []any{groupOps}},
 		"tok-plain":        {"sub": "u-bob", "tenant_id": "acme"},
 		"tok-no-tenant":    {"sub": "u-carol"},
 		"tok-other-tenant": {"sub": "u-dave", "tenant_id": "other"},
-		"tok-other-admin":  {"sub": "u-erin", "tenant_id": "other", "groups": []any{"g-other-admins"}},
+		"tok-other-admin":  {"sub": "u-erin", "tenant_id": "other", "groups": []any{groupOtherAdmins}},
 		"tok-super":        {"sub": "u-super", "tenant_id": "acme"},
 		"tok-acme-no-view": {"sub": "u-outsider", "tenant_id": "acme"},
 		"tok-global-admin": {"sub": "u-global-admin"},
@@ -474,22 +480,22 @@ func TestManagement_EndToEnd(t *testing.T) {
 	}
 
 	// ── Group role read gate: member allowed, non-member denied ───────────
-	// u-alice is a contextual member of g-admins.
-	// u-bob holds only can_view on tenant:acme (not admin) and is a contextual member of g-ops.
+	// u-alice is a contextual member of groupAdmins.
+	// u-bob holds only can_view on tenant:acme (not admin) and is a contextual member of groupOps.
 	if _, err := cli.ListGroupRoles(metadata.NewOutgoingContext(ctx, bearer("tok-group-member")), &messagesv1.ListGroupRolesRequest{
-		GroupId: "g-ops",
+		GroupId: groupOps,
 	}); err != nil {
 		t.Fatalf("ListGroupRoles by non-admin contextual member: %v", err)
 	}
-	// Contextual member of g-ops is still denied on g-admins.
+	// Contextual member of groupOps is still denied on groupAdmins.
 	if _, err := cli.ListGroupRoles(metadata.NewOutgoingContext(ctx, bearer("tok-group-member")), &messagesv1.ListGroupRolesRequest{
-		GroupId: "g-admins",
+		GroupId: groupAdmins,
 	}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied for non-member group role read, got %v", err)
 	}
-	// u-bob without g-ops in token is denied on g-ops.
+	// u-bob without groupOps in token is denied on groupOps.
 	if _, err := cli.ListGroupRoles(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListGroupRolesRequest{
-		GroupId: "g-ops",
+		GroupId: groupOps,
 	}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied for non-member group role read, got %v", err)
 	}
@@ -681,7 +687,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 			if _, err := cli.AssignUserRole(ctxOther, &messagesv1.AssignUserRoleRequest{Tenant: tc.tenant, UserId: "u-bob", RoleId: roleID}); status.Code(err) != codes.PermissionDenied {
 				t.Fatalf("AssignUserRole: expected PermissionDenied, got %v", err)
 			}
-			if _, err := cli.AssignGroupRole(ctxOther, &messagesv1.AssignGroupRoleRequest{Tenant: tc.tenant, GroupId: "g-ops", RoleId: roleID}); status.Code(err) != codes.PermissionDenied {
+			if _, err := cli.AssignGroupRole(ctxOther, &messagesv1.AssignGroupRoleRequest{Tenant: tc.tenant, GroupId: groupOps, RoleId: roleID}); status.Code(err) != codes.PermissionDenied {
 				t.Fatalf("AssignGroupRole: expected PermissionDenied, got %v", err)
 			}
 			if _, err := cli.GrantRolePermissions(ctxOther, &messagesv1.GrantRolePermissionsRequest{
@@ -740,7 +746,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("process AssignUserRole role2: %v", err)
 	}
 	if _, err := cli.AssignGroupRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.AssignGroupRoleRequest{
-		GroupId: "g-ops",
+		GroupId: groupOps,
 		RoleId:  role2ID,
 	}); err != nil {
 		t.Fatalf("AssignGroupRole role2: %v", err)
@@ -758,7 +764,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("process RemoveUserRole role2: %v", err)
 	}
 	if _, err := cli.RemoveGroupRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.RemoveGroupRoleAssignmentRequest{
-		GroupId: "g-ops",
+		GroupId: groupOps,
 		RoleId:  role2ID,
 	}); err != nil {
 		t.Fatalf("RemoveGroupRole role2: %v", err)
@@ -768,7 +774,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 	}
 	for _, tc := range []struct{ user, rel, obj string }{
 		{"user:u-bob", "assignee", "role:" + role2ID},
-		{"group:g-ops#member", "assignee", "role:" + role2ID},
+		{"group:" + groupOps + "#member", "assignee", "role:" + role2ID},
 	} {
 		chk, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{User: tc.user, Relation: tc.rel, Object: tc.obj}).Execute()
 		if err != nil || chk.GetAllowed() {
@@ -784,7 +790,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 	}
 	// ── Group assignment + role grant + positive OpenFGA controls before cleanup ─
 	if _, err := cli.AssignGroupRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.AssignGroupRoleRequest{
-		GroupId: "g-ops",
+		GroupId: groupOps,
 		RoleId:  roleID,
 	}); err != nil {
 		t.Fatalf("AssignGroupRole: %v", err)
@@ -873,7 +879,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		Tenant:         new("acme"),
 		Operations: []*messagesv1.PermissionOperation{{
 			Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
-			Subject:  "group:g-ops#member",
+			Subject:  "group:" + groupOps + "#member",
 			Relation: "can_view",
 			Object:   "tenant:acme",
 		}},
@@ -891,13 +897,13 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("process group direct work row: %v", err)
 	}
 	grpPerms, err := cli.ListGroupPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-group-member")), &messagesv1.ListGroupPermissionsRequest{
-		GroupId: "g-ops",
+		GroupId: groupOps,
 	})
 	if err != nil || len(grpPerms.GetPermissions()) != 1 || grpPerms.GetPermissions()[0].GetResourceId() != "acme" {
 		t.Fatalf("expected direct group permission on tenant:acme, got %+v err=%v", grpPerms, err)
 	}
 	if _, err := cli.ListGroupPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListGroupPermissionsRequest{
-		GroupId: "g-ops",
+		GroupId: groupOps,
 	}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied for non-member ListGroupPermissions, got %v", err)
 	}
@@ -934,7 +940,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		name, user, rel, obj string
 	}{
 		{"user assignment", "user:u-bob", "assignee", "role:" + roleID},
-		{"group assignment", "group:g-ops#member", "assignee", "role:" + roleID},
+		{"group assignment", "group:" + groupOps + "#member", "assignee", "role:" + roleID},
 		{"role grant", "role:" + roleID + "#assignee", "can_view", "generic-asset:doc-1"},
 	} {
 		resp, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
@@ -999,7 +1005,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		name, user, rel, obj string
 	}{
 		{"user assignment", "user:u-bob", "assignee", "role:" + roleID},
-		{"group assignment", "group:g-ops#member", "assignee", "role:" + roleID},
+		{"group assignment", "group:" + groupOps + "#member", "assignee", "role:" + roleID},
 		{"role grant", "role:" + roleID + "#assignee", "can_view", "generic-asset:doc-1"},
 	} {
 		resp, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
@@ -1024,7 +1030,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("expected role links to be removed, got %+v", rolesResp.GetRoles())
 	}
 	groupRolesResp, err := cli.ListGroupRoles(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.ListGroupRolesRequest{
-		GroupId: "g-ops",
+		GroupId: groupOps,
 	})
 	if err != nil {
 		t.Fatalf("ListGroupRoles after cleanup: %v", err)
@@ -1100,7 +1106,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("expected PermissionDenied for deleted role, got %v", err)
 	}
 	if _, err := cli.RemoveGroupRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.RemoveGroupRoleAssignmentRequest{
-		GroupId: "g-ops",
+		GroupId: groupOps,
 		RoleId:  roleID,
 	}); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied for deleted role RemoveGroupRole, got %v", err)

@@ -2032,7 +2032,7 @@ func TestExternalAuthzService_Check_ContextualGroups(t *testing.T) {
 	claimsJSON, _ := json.Marshal(map[string]any{
 		"sub":          userSub,
 		"tenant_id":    "canonical",
-		"groups":       []string{"g-eng", "", "g-ops", "g-eng"},
+		"groups":       []string{"11111111-2222-4333-8444-555555555555", "", "22222222-3333-4444-8555-666666666666", "11111111-2222-4333-8444-555555555555"},
 		"future_claim": "ignored",
 	})
 
@@ -2082,8 +2082,8 @@ func TestExternalAuthzService_Check_ContextualGroups(t *testing.T) {
 		t.Fatalf("expected captured BatchCheck body with %d checks, got %#v", len(tuples), reqBody)
 	}
 	wantContextual := []client.ClientContextualTupleKey{
-		{User: "user:" + userSub, Relation: "member", Object: "group:g-eng"},
-		{User: "user:" + userSub, Relation: "member", Object: "group:g-ops"},
+		{User: "user:" + userSub, Relation: "member", Object: "group:11111111-2222-4333-8444-555555555555"},
+		{User: "user:" + userSub, Relation: "member", Object: "group:22222222-3333-4444-8555-666666666666"},
 	}
 	for i, chk := range reqBody.Checks {
 		if chk.Context != nil {
@@ -2160,20 +2160,15 @@ func TestExternalAuthzService_Check_NoGroupsOmitsContextualTuples(t *testing.T) 
 func TestExternalAuthzService_Check_InvalidGroupsDeniedBeforeOpenFGA(t *testing.T) {
 	excessGroups := make([]string, 101)
 	for i := range excessGroups {
-		excessGroups[i] = fmt.Sprintf("g-%03d", i)
+		excessGroups[i] = fmt.Sprintf("%08d-0000-4000-8000-000000000000", i)
 	}
 
 	tests := []struct {
 		name   string
 		groups []string
 	}{
-		{name: "contains hash", groups: []string{"g-eng#member"}},
-		{name: "contains colon", groups: []string{"g:eng"}},
-		{name: "wildcard star", groups: []string{"*"}},
-		{name: "contains space", groups: []string{"g eng"}},
-		{name: "contains control char", groups: []string{"g\x00eng"}},
-		{name: "whitespace only", groups: []string{"   "}},
-		{name: "exceeds 250 bytes", groups: []string{strings.Repeat("a", 251)}},
+		{name: "plain name", groups: []string{"admins"}},
+		{name: "malformed uuid", groups: []string{"x11111111-2222-4333-8444-555555555555#"}},
 		{name: "exceeds 100 unique groups", groups: excessGroups},
 	}
 
@@ -2233,10 +2228,10 @@ func TestExternalAuthzService_Check_Exactly100GroupsAllowed(t *testing.T) {
 
 	groups := make([]string, 100)
 	for i := range groups {
-		groups[i] = fmt.Sprintf("g-%03d", i)
+		groups[i] = fmt.Sprintf("%08d-0000-4000-8000-000000000000", i)
 	}
 	// Append a duplicate to confirm deduplication happens before the 100-item cap.
-	groups = append(groups, "g-000")
+	groups = append(groups, "00000000-0000-4000-8000-000000000000")
 
 	claimsJSON, _ := json.Marshal(map[string]any{
 		"sub":    "u-alice",
@@ -2364,7 +2359,7 @@ func TestExternalAuthzService_Check_RFC7519ArrayAudAndFractionalIat(t *testing.T
 		"iat": 1700000000.5,
 		"exp": 1700003600.25,
 		"tenant_id": "canonical",
-		"groups": ["g-eng"]
+		"groups": ["11111111-2222-4333-8444-555555555555"]
 	}`)
 
 	mockSTS.EXPECT().
@@ -2410,7 +2405,7 @@ func TestExternalAuthzService_Check_RFC7519ArrayAudAndFractionalIat(t *testing.T
 		t.Errorf("expected nil Context, got %#v", reqBody.Checks[0].Context)
 	}
 	want := []client.ClientContextualTupleKey{
-		{User: "user:u-rfc", Relation: "member", Object: "group:g-eng"},
+		{User: "user:u-rfc", Relation: "member", Object: "group:11111111-2222-4333-8444-555555555555"},
 	}
 	if !reflect.DeepEqual(reqBody.Checks[0].ContextualTuples, want) {
 		t.Errorf("ContextualTuples = %#v, want %#v", reqBody.Checks[0].ContextualTuples, want)
@@ -2467,7 +2462,7 @@ func TestExternalAuthzService_Check_MachineBearerToken_WithGroups(t *testing.T) 
 	claimsJSON, _ := json.Marshal(map[string]any{
 		"sub":       clientID,
 		"client_id": clientID,
-		"groups":    []string{"g-service"},
+		"groups":    []string{"77777777-8888-9999-8aaa-bbbbbbbbbbbb"},
 	})
 
 	mockSTS.EXPECT().
@@ -2512,72 +2507,7 @@ func TestExternalAuthzService_Check_MachineBearerToken_WithGroups(t *testing.T) 
 		t.Errorf("expected nil Context, got %#v", reqBody.Checks[0].Context)
 	}
 	want := []client.ClientContextualTupleKey{
-		{User: "user:" + clientID, Relation: "member", Object: "group:g-service"},
-	}
-	if !reflect.DeepEqual(reqBody.Checks[0].ContextualTuples, want) {
-		t.Errorf("ContextualTuples = %#v, want %#v", reqBody.Checks[0].ContextualTuples, want)
-	}
-}
-
-func TestExternalAuthzService_Check_GroupIDMaxBoundaryAccepted(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockSTS := authz.NewMockSecurityTokenServiceClient(ctrl)
-	mockResourceMapper := authz.NewMockResourceMapperInterface(ctrl)
-	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
-	mockVerifier := authz.NewMockoidcVerifier(ctrl)
-
-	maxID := strings.Repeat("a", 250)
-	claimsJSON, _ := json.Marshal(map[string]any{
-		"sub":    "u-boundary",
-		"groups": []string{maxID},
-	})
-
-	mockSTS.EXPECT().
-		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-250"}).
-		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-250"}, nil).
-		Times(1)
-	mockVerifier.EXPECT().
-		Verify(gomock.Any(), "jwt-250").
-		Return(newTestIDToken(t, claimsJSON), nil).
-		Times(1)
-
-	tuples := []client.ClientBatchCheckItem{
-		{User: "user:u-boundary", Relation: "can_view", Object: "generic-asset:1", CorrelationId: "0"},
-	}
-	mockResourceMapper.EXPECT().
-		Map(gomock.Any(), "u-boundary", "GET", "/api/assets").
-		Return(tuples, &rules.RuleWithTuples{Id: "rule-assets"}, nil).
-		Times(1)
-
-	resultMap := map[string]openfga.BatchCheckSingleResult{"0": {Allowed: boolPtr(true)}}
-	batchReqMock := &mockBatchCheckRequest{response: &openfga.BatchCheckResponse{Result: &resultMap}}
-	mockOpenFGA.EXPECT().
-		BatchCheck(gomock.Any()).
-		Return(batchReqMock).
-		Times(1)
-
-	metrics := newMockCheckMetrics(ctrl, 1, 1, 1, "allow", "ok", "cookie")
-	svc := NewExternalAuthzService(mockVerifier, mockSTS, mockResourceMapper, mockOpenFGA, metrics, testLoggerExternal(t), noop.NewTracerProvider().Tracer("test"))
-	resp, err := svc.Check(context.Background(), buildCheckRequest(
-		map[string]string{"cookie": "session_id=sess-250"}, "GET", "/api/assets",
-	))
-	if err != nil {
-		t.Fatalf("Check failed: %v", err)
-	}
-	if resp.Status.Code != int32(codes.OK) {
-		t.Errorf("expected OK, got %d", resp.Status.Code)
-	}
-	reqBody := batchReqMock.GetBody()
-	if reqBody == nil || len(reqBody.Checks) != 1 {
-		t.Fatalf("expected captured BatchCheck body with 1 check, got %#v", reqBody)
-	}
-	if reqBody.Checks[0].Context != nil {
-		t.Errorf("expected nil Context, got %#v", reqBody.Checks[0].Context)
-	}
-	want := []client.ClientContextualTupleKey{
-		{User: "user:u-boundary", Relation: "member", Object: "group:" + maxID},
+		{User: "user:" + clientID, Relation: "member", Object: "group:77777777-8888-9999-8aaa-bbbbbbbbbbbb"},
 	}
 	if !reflect.DeepEqual(reqBody.Checks[0].ContextualTuples, want) {
 		t.Errorf("ContextualTuples = %#v, want %#v", reqBody.Checks[0].ContextualTuples, want)
@@ -2653,7 +2583,7 @@ func TestExternalAuthzService_Check_DuplicateJSONKeyRejectedWithRFC7519Claims(t 
 	mockOpenFGA := authz.NewMockOpenFGAClientInterface(ctrl)
 	mockVerifier := authz.NewMockoidcVerifier(ctrl)
 
-	rawDup := []byte(`{"sub":"u-1","aud":["internal"],"groups":["g-safe"],"groups":["g-other"]}`)
+	rawDup := []byte(`{"sub":"u-1","aud":["internal"],"groups":["44444444-5555-6666-8777-888888888888"],"groups":["33333333-4444-5555-8666-777777777777"]}`)
 	mockSTS.EXPECT().
 		ExchangeSession(gomock.Any(), &stsv1.ExchangeRequest{SessionCookie: "sess-dup"}).
 		Return(&stsv1.ExchangeResponse{AccessToken: "jwt-dup"}, nil).
@@ -2766,5 +2696,21 @@ func TestExternalAuthzService_Check_TokenTenantDiffersFromRuleTenantAllowed(t *t
 	}
 	if reqBody.Checks[0].Context != nil {
 		t.Errorf("expected nil Context when token tenant differs from rule tenant, got %#v", reqBody.Checks[0].Context)
+	}
+}
+
+func TestBuildGroupContextualTuples_NormalizesAndDedups(t *testing.T) {
+	tuples, err := buildGroupContextualTuples("u1", []string{
+		"AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+		"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(tuples) != 1 {
+		t.Fatalf("expected 1 tuple, got %d", len(tuples))
+	}
+	if tuples[0].Object != "group:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" {
+		t.Errorf("Object = %q", tuples[0].Object)
 	}
 }

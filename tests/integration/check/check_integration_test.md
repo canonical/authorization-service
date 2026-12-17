@@ -40,7 +40,7 @@ sequenceDiagram
 ### 1. OpenFGA Container
 - A temporary, real OpenFGA docker container is spawned.
 - The compiled modular authorization model is uploaded to a temporary test store.
-- Relationship tuples `(user:alice, assignee, role:r1)`, `(group:g-eng#member, assignee, role:r-eng)`, and `(role:r-eng#assignee, can_edit, generic-asset:doc-1)` are persisted in OpenFGA without conditions.
+- Relationship tuples `(user:alice, assignee, role:r1)`, `(group:11111111-1111-4111-8111-111111111111#member, assignee, role:r-eng)`, and `(role:r-eng#assignee, can_edit, generic-asset:doc-1)` are persisted in OpenFGA without conditions.
 
 ### 2. Local gRPC Server
 - Authorization-service's `ExternalAuthzService` is instantiated on the host machine.
@@ -65,9 +65,9 @@ The suite verifies four distinct behaviours:
 - **Assertion:** The persisted `(user:alice, assignee, role:r1)` tuple satisfies the OpenFGA check, `allow`/`ok` is recorded, and Envoy returns `200 OK`.
 
 ### Scenario D: Contextual Groups From STS TokenClaims
-- **Setup:** Global tenancy is enabled. The mocked user token contains `"tenant_id": "Canonical"` and `"groups": ["g-eng", "g-eng", "g-other"]`. No `user -> group` tuple is persisted in OpenFGA.
+- **Setup:** Global tenancy is enabled. The mocked user token contains `"tenant_id": "Canonical"` and `"groups": ["11111111-1111-4111-8111-111111111111", "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"]`. No `user -> group` tuple is persisted in OpenFGA.
 - **Action:** An HTTP request for `/ready` is sent to Envoy.
-- **Assertion:** Authorization-service deduplicates the groups, injects `(user:charlie@example.com, member, group:g-eng)` and `(user:charlie@example.com, member, group:g-other)` as contextual tuples, resolves `group:g-eng#member -> role:r-eng#assignee -> generic-asset:doc-1`, records `allow`/`ok`, and Envoy returns `200 OK`.
+- **Assertion:** Authorization-service deduplicates the groups, injects `(user:charlie@example.com, member, group:11111111-1111-4111-8111-111111111111)` and `(user:charlie@example.com, member, group:22222222-2222-4222-8222-222222222222)` as contextual tuples, resolves `group:11111111-1111-4111-8111-111111111111#member -> role:r-eng#assignee -> generic-asset:doc-1`, records `allow`/`ok`, and Envoy returns `200 OK`.
 
 ### Scenario E: Omitted Groups Claim
 - **Setup:** The mocked user token omits `groups`.
@@ -75,6 +75,6 @@ The suite verifies four distinct behaviours:
 - **Assertion:** No contextual tuples are injected, `deny`/`openfga_denied` is recorded, and Envoy returns `403 Forbidden`.
 
 ### Scenario F: Malformed or Excessive Groups Claim
-- **Setup:** The mocked user token contains `"groups": ["g-eng#member"]` or 101 unique groups.
+- **Setup:** The mocked user token contains `"groups": ["11111111-1111-4111-8111-111111111111", "g-eng"]` or 101 unique groups.
 - **Action:** An HTTP request for `/ready` is sent to Envoy.
 - **Assertion:** Authorization-service denies the request fail-closed with `403 Forbidden` (`invalid_groups_claim`) before calling OpenFGA.

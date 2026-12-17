@@ -87,11 +87,11 @@ func TestParseRoleUUID(t *testing.T) {
 func TestValidateUserID_Validation(t *testing.T) {
 	testIdentifierValidation(t, ValidateUserID)
 	assert.False(t, ValidateUserID("alice@example.com"))
-	assert.True(t, ValidateGroupID("alice@example.com"))
+	assert.True(t, ValidateSubjectID("alice@example.com"))
 }
 
-func TestValidateGroupID_UnicodeAndControls(t *testing.T) {
-	testIdentifierValidation(t, ValidateGroupID)
+func TestValidateSubjectID_UnicodeAndControls(t *testing.T) {
+	testIdentifierValidation(t, ValidateSubjectID)
 }
 
 func testIdentifierValidation(t *testing.T, validate func(string) bool) {

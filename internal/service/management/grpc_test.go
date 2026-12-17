@@ -538,10 +538,10 @@ func TestGRPCServer_ReviewSecurityFixes(t *testing.T) {
 		srv, _, _, _ := newHandlerTestServer(t, map[string]any{
 			"sub":       "u-member",
 			"tenant_id": "t1",
-			"groups":    []any{"g-1"},
+			"groups":    []any{"55555555-6666-7777-8888-999999999999"},
 		}, func(client.ClientBatchCheckItem) bool { return false })
 		other := "t2"
-		_, err := srv.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{Tenant: &other, GroupId: "g-1"})
+		_, err := srv.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{Tenant: &other, GroupId: "55555555-6666-7777-8888-999999999999"})
 		assert.Equal(t, codes.PermissionDenied, status.Code(err))
 	})
 
@@ -627,13 +627,31 @@ func TestGRPCServer_ReviewSecurityFixes(t *testing.T) {
 		_, err = srv.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{GroupId: "g:1"})
 		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 
-		// Valid group IDs with '@' remain accepted on group endpoints.
-		_, err = srv.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: "team@org"})
-		require.NoError(t, err)
+		// Group IDs must be canonical lowercase UUIDs; non-UUID and non-canonical values are rejected.
+		for _, badGroupID := range []string{
+			"team@org",
+			"AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+			"{11111111-2222-4333-8444-555555555555}",
+			"urn:uuid:11111111-2222-4333-8444-555555555555",
+			"11111111222243338444555555555555",
+		} {
+			_, err = srv.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: badGroupID})
+			assert.Equal(t, codes.InvalidArgument, status.Code(err), "group_id=%q", badGroupID)
+		}
 
 		_, err = srv.ListRoles(incomingBearer("tok"), &messagesv1.ListRolesRequest{After: "-1"})
 		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 	})
+}
+
+func TestGRPCServer_MixedCaseGroupReadGate(t *testing.T) {
+	srvMember, _, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-member", "tenant_id": "t1", "groups": []any{"66666666-7777-8888-8999-AAAAAAAAAAAA"}}, func(item client.ClientBatchCheckItem) bool {
+		return item.Relation == "can_view" && item.Object == "tenant:t1"
+	})
+	_, err := srvMember.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: "66666666-7777-8888-8999-aaaaaaaaaaaa"})
+	require.NoError(t, err)
+	_, err = srvMember.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{GroupId: "66666666-7777-8888-8999-aaaaaaaaaaaa"})
+	require.NoError(t, err)
 }
 
 func TestGRPCServer_AdditionalHandlersAndAuthBranches(t *testing.T) {
@@ -699,7 +717,7 @@ func TestGRPCServer_AdditionalHandlersAndAuthBranches(t *testing.T) {
 		assert.Equal(t, codes.PermissionDenied, status.Code(err))
 		_, err = srvNonAdmin.ListUserRoles(incomingBearer("tok"), &messagesv1.ListUserRolesRequest{UserId: "u-other"})
 		assert.Equal(t, codes.PermissionDenied, status.Code(err))
-		_, err = srvNonAdmin.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: "g-other"})
+		_, err = srvNonAdmin.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: "33333333-4444-5555-8666-777777777777"})
 		assert.Equal(t, codes.PermissionDenied, status.Code(err))
 
 		srvAdmin, _, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-admin", "tenant_id": "t1"}, func(client.ClientBatchCheckItem) bool { return true })
@@ -709,10 +727,10 @@ func TestGRPCServer_AdditionalHandlersAndAuthBranches(t *testing.T) {
 		require.NoError(t, err)
 
 		// Contextual group member with tenant read access can read ListGroupPermissions.
-		srvMember, _, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-member", "tenant_id": "t1", "groups": []any{"g-team"}}, func(item client.ClientBatchCheckItem) bool {
+		srvMember, _, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-member", "tenant_id": "t1", "groups": []any{"66666666-7777-8888-8999-aaaaaaaaaaaa"}}, func(item client.ClientBatchCheckItem) bool {
 			return item.Relation == "can_view" && item.Object == "tenant:t1"
 		})
-		_, err = srvMember.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: "g-team"})
+		_, err = srvMember.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: "66666666-7777-8888-8999-aaaaaaaaaaaa"})
 		require.NoError(t, err)
 	})
 

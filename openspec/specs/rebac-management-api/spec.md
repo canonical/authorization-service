@@ -78,10 +78,10 @@ The published OpenAPI contract SHALL declare bearer authentication, documented s
 - **THEN** each management operation declares bearer authentication and its success response, and each asynchronous mutation declares `Idempotency-Key`, `202 Accepted`, and `Location`
 
 ### Requirement: STS Bearer Token Authentication, Contextual Groups, and Tenant Scoping
-Every `/api/v1/*` endpoint SHALL verify the `Bearer` JWT via STS JWKS, decode `sts.v1.TokenClaims` (`sub`, `tenant_id`, `groups`), and resolve `tenant` using optional field presence (omitted defaults to `tenant_id` or `""`; explicit `""` selects global scope). `serve` SHALL validate and deduplicate `groups` and inject `(user:{sub}, member, group:{group_id})` contextual tuples on every management `BatchCheck`.
+Every `/api/v1/*` endpoint SHALL verify the `Bearer` JWT via STS JWKS and decode `sts.v1.TokenClaims`. Each endpoint SHALL resolve `tenant` by field presence (omitted defaults to `tenant_id` or `""`; explicit `""` selects global). `serve` SHALL accept standard, braced, URN, or unhyphenated UUIDs (any version, including nil), lowercase and deduplicate `groups` (max 100), and inject `(user:{sub}, member, group:{group_uuid})` tuples on each `BatchCheck`.
 
 #### Scenario: Rejecting missing, invalid, or malformed-group Bearer tokens
-- **WHEN** a client calls any `/api/v1/*` endpoint without a `Bearer` token, with an expired or invalid token, with an empty `sub` claim, or with a malformed or oversized `groups` claim
+- **WHEN** a client calls any `/api/v1/*` endpoint without a `Bearer` token, with an expired or invalid token, with an empty `sub` claim, or with a malformed or non-UUID `groups` claim
 - **THEN** `serve` rejects the request with HTTP `401 Unauthorized` / gRPC `Unauthenticated` before calling OpenFGA
 
 #### Scenario: Defaulting target tenant from STS token tenant_id claim
@@ -97,8 +97,8 @@ Every `/api/v1/*` endpoint SHALL verify the `Bearer` JWT via STS JWKS, decode `s
 - **THEN** `serve` authenticates the caller and evaluates authorization gates against the resolved target `tenant`
 
 #### Scenario: Authorizing a group-backed caller via contextual tuples
-- **WHEN** a caller's verified token carries `groups = ["{group_id}"]`, OpenFGA stores `(group:{group_id}#member, assignee, role:{role_id})` granting admin or `can_edit` access, and no `user -> group` tuple exists in OpenFGA
-- **THEN** `serve` attaches `(user:{sub}, member, group:{group_id})` as a contextual tuple to its management `BatchCheck` calls and authorizes the request
+- **WHEN** a caller's verified token carries `groups = ["11111111-2222-4333-8444-555555555555"]`, OpenFGA stores `(group:11111111-2222-4333-8444-555555555555#member, assignee, role:{role_id})` granting admin or `can_edit` access, and no `user -> group` tuple exists in OpenFGA
+- **THEN** `serve` attaches `(user:{sub}, member, group:11111111-2222-4333-8444-555555555555)` as a contextual tuple to its management `BatchCheck` calls and authorizes the request
 
 ### Requirement: Canonical Role Identifiers
 Role IDs used in management requests and role-assignment tuples SHALL use the canonical lowercase UUID form. Non-canonical UUID spellings SHALL NOT alias a different OpenFGA role object.
@@ -273,6 +273,10 @@ The service SHALL expose read-only `GET /api/v1/groups/{group_id}/permissions` r
 - **WHEN** a caller who is neither a contextual `member` of `group:{group_id}` with tenant read access nor an authorized tenant or platform admin invokes `GET /api/v1/groups/{group_id}/permissions`
 - **THEN** `serve` rejects the request with HTTP `403 Forbidden` / gRPC `PermissionDenied`
 
+#### Scenario: Rejecting non-canonical group_id on group permission read
+- **WHEN** a caller invokes `GET /api/v1/groups/{group_id}/permissions` with a `group_id` that is not a canonical lowercase UUID
+- **THEN** `serve` rejects the request with HTTP `400 Bad Request` / gRPC `InvalidArgument`
+
 ### Requirement: User Role Assignment Management
 The service SHALL expose `GET /api/v1/users/{user_id}/roles`, `POST /api/v1/users/{user_id}/roles`, and `DELETE /api/v1/users/{user_id}/roles/{role_id}` within the target `tenant`. Assignment and removal SHALL verify an active role and require `can_edit` on `tenant:{tenant}` (or `assignee` on `role:admin` when `tenant == ""`). Only assignment SHALL verify `can_view` on `tenant:{tenant}` for `user_id` when `tenant != ""`; removal SHALL NOT require current tenant membership.
 
@@ -293,7 +297,7 @@ The service SHALL expose `GET /api/v1/users/{user_id}/roles`, `POST /api/v1/user
 - **THEN** `serve` returns HTTP `200 OK` with cursor-paginated active roles persisted in `user_roles` for `user_id` in the target `tenant`
 
 ### Requirement: Group Role Assignment Management
-The service SHALL expose `GET /api/v1/groups/{group_id}/roles`, `POST /api/v1/groups/{group_id}/roles`, and `DELETE /api/v1/groups/{group_id}/roles/{role_id}` in the target `tenant`, persisting `group -> role` links while `user -> group` stays ephemeral. Reads SHALL require contextual `member` on `group:{group_id}` with tenant read access, or tenant/global admin (until #153). Writes SHALL validate `group_id`, verify an active role in `tenant`, and require tenant/global admin.
+The service SHALL expose `GET`, `POST`, and `DELETE` on `/api/v1/groups/{group_id}/roles` and `/roles/{role_id}`. It SHALL persist `group -> role` links while keeping `user -> group` ephemeral. Reads SHALL require contextual `member` on `group:{group_id}` with tenant read access, or tenant/global admin (until #153). Reads and writes SHALL require a canonical lowercase UUID `group_id`. Writes SHALL verify an active role and require tenant/global admin.
 
 #### Scenario: Assigning an active role to a group
 - **WHEN** an authorized admin invokes `POST /api/v1/groups/{group_id}/roles` with a valid `group_id` and a `role_id` belonging to an active role in the target `tenant`
@@ -304,7 +308,7 @@ The service SHALL expose `GET /api/v1/groups/{group_id}/roles`, `POST /api/v1/gr
 - **THEN** `serve` enqueues the `(group:{group_id}#member, assignee, role:{role_id})` delete operation and returns HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` and `operation_id`
 
 #### Scenario: Rejecting malformed group_id on group assignment
-- **WHEN** a caller invokes `POST` or `DELETE` on `/api/v1/groups/{group_id}/roles` with an invalid `group_id` (empty, `*`, >250 bytes, or containing `#`, `:`, whitespace, or control characters)
+- **WHEN** a caller invokes `POST` or `DELETE` on `/api/v1/groups/{group_id}/roles` with a `group_id` that is not a canonical lowercase UUID
 - **THEN** `serve` rejects the request with HTTP `400 Bad Request` / gRPC `InvalidArgument` before accessing the work queue
 
 #### Scenario: Denying group role mutation by unauthorized caller or inactive role
@@ -333,3 +337,10 @@ Every queued management mutation SHALL return HTTP `202 Accepted` with `Location
 #### Scenario: Hiding operations from unauthorized callers, other tenants, or unknown IDs
 - **WHEN** an authenticated caller who is neither the operation creator nor authorized to read the target `tenant` invokes `GET /api/v1/operations/{operation_id}`, or invokes it for a nonexistent ID, a non-management work row, or a different `tenant`
 - **THEN** `serve` returns HTTP `404 Not Found` / gRPC `NotFound`
+
+### Requirement: Canonical Group Identifiers
+The `group_id` path parameter on group endpoints SHALL use the canonical lowercase UUID form. Non-canonical UUID spellings SHALL NOT alias a different OpenFGA group object.
+
+#### Scenario: Rejecting a non-canonical group_id path parameter
+- **WHEN** a caller invokes a group endpoint with a `group_id` that is an uppercase, braced, URN, or unhyphenated UUID
+- **THEN** `serve` rejects the request with HTTP `400 Bad Request` / gRPC `InvalidArgument`
