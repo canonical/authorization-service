@@ -1536,6 +1536,10 @@
     {
       "description": "RebacManagementService exposes domain-level ReBAC management over gRPC and\nthe REST gateway (/api/v1/*). All endpoints authenticate an STS Bearer JWT,\nresolve an optional tenant scope, and authorize payloads before queueing\nasynchronous permission-update work.",
       "name": "RebacManagementService"
+    },
+    {
+      "description": "RuleIngestionService provides internal gRPC endpoints for validating, applying,\nand inspecting federated service endpoint route rules.\nPhase 1 runs on the shared internal gRPC listener (:9091) without application\ncredentials, intended for the in-pod CLI (via Juju action/relation) with\nGRPCRoute disabled. Any workload reaching port 9091 can call these RPCs.",
+      "name": "RuleIngestionService"
     }
   ]
 }

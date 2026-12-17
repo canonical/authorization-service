@@ -162,7 +162,7 @@ Example output:
 > You can also use `./bin/app seed --dry-run` which behaves identically and is also fully independent of environment variables and configurations.
 
 ### Full Authorization Model & Route Rules Validation (No environment, DB, or OpenFGA required)
-To validate the modular OpenFGA model (`fga.mod` and `*.fga`), detect orphan `.fga` files not listed in `fga.mod`, validate `rules.yaml` syntax and scoped namespace alignment (`<serviceSlug>/<type>` and `<tenant>/<serviceSlug>/<type>`), and cross-check every `rules.yaml` tuple against the compiled OpenFGA model:
+To validate the modular OpenFGA model (`fga.mod` and `*.fga`), detect orphan `.fga` files not listed in `fga.mod`, validate `rules.yaml` syntax and scoped namespace alignment (`<serviceSlug>/<type>`; 3-segment multitenant types removed in #154), and cross-check every `rules.yaml` tuple against the compiled OpenFGA model:
 
 To validate embedded model and rules:
 ```bash
@@ -227,3 +227,58 @@ After updating a service's `backfill` mappings and running `seed`, replay the up
 ./bin/app backfill --service <service-slug> [--tenant <tenant>] [--batch-size 25] [--run-id <id>]
 ```
 This streams tracked resources grouped by `(tenant, object_type)` and enqueues chunked idempotent `CREATED` rows into `permission_update_work` for `worker` to apply. Pass a fresh `--run-id` to re-enqueue batches after fixing a failed run at the same mapping revision.
+
+---
+
+## 7. Dynamic Rule Ingestion over gRPC
+
+Operators and Juju charm actions/relations can validate, apply, and inspect route rules at runtime against `serve` (`RuleIngestionService` on gRPC `:9091`) via the `authz rules` CLI without restarting `authorization-service`.
+
+### Access model
+
+Phase 1 runs `RuleIngestionService` on the shared internal gRPC listener (`0.0.0.0:9091`) alongside Envoy `ext_authz`, with `GRPCRoute` disabled and no public ingress or REST exposure. Callers do not present application credentials, and the service performs no authentication or authorization for rule ingestion.
+
+Because port `9091` is shared with `ext_authz` and gRPC reflection is enabled unconditionally, **any workload that can reach port `9091` can list the service, read every service's rules, and replace any service's rules (including with `--force`)**. This exposure is accepted for phase 1 while `GRPCRoute` remains disabled; application-level authorization is phase 2. Phase 1 has no TLS, so run the CLI inside the pod (`localhost:9091`) or over a private network path only.
+
+Operators own path partitioning across services. The service returns advisory warnings (capped at 50) when an incoming rule may overlap another service's active rules. Warnings do not block the write. When overlapping rules match an incoming request, `FindCandidates` breaks ties deterministically by `segment_count DESC, priority ASC, length(static_prefix) DESC, service slug ASC, CASE WHEN r.match LIKE '%**' THEN 1 ELSE 0 END ASC, match ASC, id ASC`.
+
+### CLI examples
+
+```bash
+# Dry-run validate against the live OpenFGA model
+./bin/app authz rules apply -f authz/model/services/<service>/rules.yaml --dry-run --grpc-addr localhost:9091
+
+# Apply rules (rollforward by default)
+./bin/app authz rules apply -f authz/model/services/<service>/rules.yaml --grpc-addr localhost:9091
+
+# Overwrite the active rule set, including seed-written rules
+./bin/app authz rules apply -f authz/model/services/<service>/rules.yaml --grpc-addr localhost:9091 --force
+
+# Inspect active rules for a service (positional arg or --service flag)
+./bin/app authz rules get <service> --grpc-addr localhost:9091
+./bin/app authz rules get --service <service> --grpc-addr localhost:9091
+```
+
+`apply` prints the ingestion status and any overlap warnings. `--force` bypasses only the revision check. Validation always runs. If the YAML file declares a `backfill:` section, `authz rules apply` fails before dialing and directs the operator to `seed` (backfill parity in `RuleIngestionService` is tracked in #185).
+
+### Seed and dynamic writers
+
+`seed` remains the deployment-time writer. Dynamic ingestion and `seed` both use the same natural revision comparison, with one behavioral difference: `seed` skips any service whose file revision is equal to or lower than the stored revision without comparing content (logging the skipped service and revisions), whereas `IngestServiceRules` rejects a same-revision content change with `FailedPrecondition` (`REJECTED_SAME_REVISION`).
+
+- If dynamic ingestion advances `authorization_rule.revision` above the embedded `rules.yaml` revision, later `seed` runs skip updating that service's route rules (and, for services that have not yet seeded `role_type_mappings`, also skip initial `backfill` insertion until `file.Revision >= ruleRev`).
+- A higher `seed` revision can replace dynamic rules.
+- Operators can use `authz rules apply --force` to overwrite seed-written or newer dynamic rules.
+
+### Legacy rows
+
+The migration adds `authorization_rule.match` with an empty default. It cannot reconstruct the original path template for existing rows. `GetServiceRules` returns `FailedPrecondition` for these rows until the service is re-seeded or re-applied.
+
+### Rollout sequence
+
+1. Run `authz-service migrate up` to add `authorization_rule.match`.
+2. Verify that `GRPCRoute` is disabled and no public ingress or REST route exposes rule ingestion.
+3. Deploy the updated `serve` instances.
+4. Re-seed or re-apply services that have legacy rows with an empty `match`.
+5. Verify credential-free `authz rules` CLI access inside the pod, overlap warnings, forced overwrite, and REST 404 responses.
+
+Juju service integration and application-level authentication are phase 2.

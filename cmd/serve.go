@@ -84,6 +84,9 @@ func serve(cmd *cobra.Command, args []string) error {
 	if services.BatchCheck != nil {
 		grpcOpts = append(grpcOpts, grpc.WithBatchCheckService(services.BatchCheck))
 	}
+	if services.RuleIngestion != nil {
+		grpcOpts = append(grpcOpts, grpc.WithRuleIngestionService(services.RuleIngestion))
+	}
 	grpcServer, err := grpc.NewServer(
 		cfg.Server,
 		logger,

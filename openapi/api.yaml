@@ -1155,3 +1155,9 @@ tags:
         resolve an optional tenant scope, and authorize payloads before queueing
         asynchronous permission-update work.
       name: RebacManagementService
+    - description: |-
+        RuleIngestionService provides internal programmatic gRPC endpoints for
+        validating, applying, and inspecting federated service endpoint route rules.
+        The deployment network is the access-control boundary. Callers do not
+        present application credentials.
+      name: RuleIngestionService

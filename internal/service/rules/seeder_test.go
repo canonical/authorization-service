@@ -48,6 +48,9 @@ func TestCompareRevision(t *testing.T) {
 		{"1.0", "1", 0},
 		{"1.0.0", "1", 0},
 		{"1.0.1", "1", 1},
+		{"1.0.0", "1.0.0-1", -1},
+		{"1.0.0-1", "1.0.0-alpha", 1},
+		{"1.0.0-alpha", "1.0.0-alpha.1", -1},
 		{"release-2026-rc2", "release-2026-rc1", 1},
 		{"release_2026", "release-2025", 1},
 		{"v1", "v2", -1},
@@ -366,7 +369,7 @@ func TestValidateSeedFile(t *testing.T) {
 		assert.NoError(t, ValidateSeedFile(sf))
 	})
 
-	t.Run("scoped 3-segment multitenant resource type matching service passes", func(t *testing.T) {
+	t.Run("scoped 3-segment multitenant resource type is rejected after multitenancy removal", func(t *testing.T) {
 		sf := rules.SeedFile{
 			Version:  "1",
 			Service:  "support",
@@ -381,11 +384,12 @@ func TestValidateSeedFile(t *testing.T) {
 				},
 			},
 		}
-		assert.NoError(t, ValidateSeedFile(sf))
+		err := ValidateSeedFile(sf)
+		assert.ErrorContains(t, err, `must be <type> or <service>/<type>`)
 	})
 
 	t.Run("cross-service scoped resource types fail", func(t *testing.T) {
-		for _, badType := range []string{"billing/invoice", "tenantX/billing/invoice"} {
+		for _, badType := range []string{"billing/invoice"} {
 			sf := rules.SeedFile{
 				Version:  "1",
 				Service:  "support",
@@ -940,7 +944,8 @@ func TestSeedAll_RevisionGatesAndRollback(t *testing.T) {
 
 		res, err := seeder.SeedAll(ctx, []rules.SeedFile{sf})
 		require.NoError(t, err)
-		assert.Equal(t, SeedAllResult{Succeeded: 0, Skipped: 1}, res)
+		assert.Equal(t, 0, res.Succeeded)
+		assert.Equal(t, 1, res.Skipped)
 		assert.Equal(t, 0, repo.replacedRulesCalls)
 		assert.Equal(t, 0, repo.replacedBackfillCalls)
 		assert.NoError(t, pool.ExpectationsWereMet())
@@ -964,7 +969,8 @@ func TestSeedAll_RevisionGatesAndRollback(t *testing.T) {
 
 		res, err := seeder.SeedAll(ctx, []rules.SeedFile{baseSF})
 		require.NoError(t, err)
-		assert.Equal(t, SeedAllResult{Succeeded: 0, Skipped: 1}, res)
+		assert.Equal(t, 0, res.Succeeded)
+		assert.Equal(t, 1, res.Skipped)
 		assert.Equal(t, 0, repo.replacedBackfillCalls)
 		assert.NoError(t, pool.ExpectationsWereMet())
 	})

@@ -112,6 +112,17 @@ func TestInitServiceRegistry_And_NewOIDCVerifier(t *testing.T) {
 	assert.NotNil(t, verifier)
 }
 
+func TestInitializeServices_RuleIngestionHasNoAuthDependencies(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	integrations := &Integrations{}
+
+	services, err := integrations.InitializeServices(noop.NewTracerProvider().Tracer("test"), logger, metrics.NewRegistry(), ServiceOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, services.RuleIngestion)
+	assert.Empty(t, integrations.jwkSetUrl)
+	assert.Nil(t, integrations.STS)
+}
+
 func TestInitializeIntegrations_ComponentScoped(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tracer := noop.NewTracerProvider().Tracer("test")

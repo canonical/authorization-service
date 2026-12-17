@@ -34,3 +34,22 @@ type RuleWithTuples struct {
 
 // RegexMatches maps named capture group identifiers to their captured values.
 type RegexMatches map[string]string
+
+// StoredServiceRules represents the persisted rule set for a federated service.
+type StoredServiceRules struct {
+	Service     string
+	Revision    string
+	Description string
+	Rules       []SeedRule
+}
+
+// RuleMetadata is the path-matching metadata for one active rule. It is used
+// for advisory cross-service overlap warnings.
+type RuleMetadata struct {
+	ServiceSlug  string
+	Method       string
+	Match        string
+	StaticPrefix string
+	SegmentCount int
+	RuleIndex    int
+}
