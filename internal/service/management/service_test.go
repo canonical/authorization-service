@@ -6,7 +6,6 @@ package management
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -18,6 +17,9 @@ import (
 	"github.com/openfga/language/pkg/go/transformer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
@@ -106,6 +108,8 @@ func (f *fakeOpenFGA) BatchCheck(context.Context) client.SdkClientBatchCheckRequ
 type mgmtRepo struct {
 	roles      map[string]*permissions.Role
 	softDelete func(ctx context.Context, tenant, id string, buildWork func() (permissions.WorkRow, error)) (string, bool, error)
+	roleTypes  []permissions.RoleType
+	ensured    []string
 }
 
 func (m *mgmtRepo) UpsertRole(_ context.Context, r *permissions.Role) (bool, error) {
@@ -113,8 +117,12 @@ func (m *mgmtRepo) UpsertRole(_ context.Context, r *permissions.Role) (bool, err
 		m.roles = map[string]*permissions.Role{}
 	}
 	existing := m.roles[r.Tenant+":"+r.ID]
-	if existing != nil && existing.Name != r.Name {
-		return false, errors.New("conflict")
+	if existing != nil {
+		if existing.IsSystem && existing.Name != r.Name {
+			return false, nil
+		}
+		r.IsSystem = existing.IsSystem
+		r.RoleTypes = existing.RoleTypes
 	}
 	r.CreatedAt = time.Now()
 	r.UpdatedAt = time.Now()
@@ -132,6 +140,43 @@ func (m *mgmtRepo) SoftDeleteRole(ctx context.Context, tenant, id string, buildW
 		return m.softDelete(ctx, tenant, id, buildWork)
 	}
 	return "", false, nil
+}
+func (m *mgmtRepo) EnsureSystemRoles(_ context.Context, tenant string) error {
+	m.ensured = append(m.ensured, tenant)
+	return nil
+}
+func (m *mgmtRepo) ListRoleTypes(_ context.Context, service, resourceType string) ([]permissions.RoleType, error) {
+	var out []permissions.RoleType
+	for _, rt := range m.roleTypes {
+		if service != "" && rt.Service != service {
+			continue
+		}
+		if resourceType != "" {
+			var matched []permissions.RoleTypeRule
+			for _, r := range rt.Rules {
+				if r.ObjectResourceType == resourceType {
+					matched = append(matched, r)
+				}
+			}
+			if len(matched) == 0 {
+				continue
+			}
+			cp := rt
+			cp.Rules = matched
+			out = append(out, cp)
+			continue
+		}
+		out = append(out, rt)
+	}
+	return out, nil
+}
+func (m *mgmtRepo) GetRoleType(_ context.Context, slug string) (*permissions.RoleType, error) {
+	for i := range m.roleTypes {
+		if m.roleTypes[i].Slug == slug {
+			return &m.roleTypes[i], nil
+		}
+	}
+	return nil, nil
 }
 func (m *mgmtRepo) ListUserRoles(context.Context, string, string, int64, int) ([]permissions.Role, int64, error) {
 	return nil, 0, nil
@@ -636,4 +681,82 @@ func TestSoftDeleteRole_IdempotentReplayAndConflict(t *testing.T) {
 		RoleId: "00000000-0000-7000-8000-0000000000a2",
 	})
 	require.ErrorIs(t, err, errAlreadyExists)
+}
+
+func TestGRPCServer_RoleTypesAndSystemRoles(t *testing.T) {
+	repo := &mgmtRepo{
+		roles: map[string]*permissions.Role{
+			"t1:00000000-0000-0000-0000-000000000001": {
+				ID:        "00000000-0000-0000-0000-000000000001",
+				Tenant:    "t1",
+				Name:      "admin",
+				IsSystem:  true,
+				RoleTypes: []string{"admin"},
+			},
+		},
+		roleTypes: []permissions.RoleType{
+			{
+				ID:        "rt-1",
+				Slug:      "admin",
+				IsBuiltin: true,
+				Rules:     []permissions.RoleTypeRule{{ObjectResourceType: "svc-x/contract", Relations: []string{"can_delete"}}},
+			},
+		},
+	}
+	svc := NewService(
+		&fakeVerifier{claims: map[string]any{"sub": "u1", "tenant_id": "t1"}},
+		&fakeOpenFGA{req: &fakeBatchCheckRequest{allowed: true}},
+		repo,
+		&workRepo{},
+		buildTestInspector(t),
+		noopRecorder{},
+		slog.Default(),
+	)
+	srv := NewGRPCServer(svc)
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer tok"))
+
+	listRT, err := srv.ListRoleTypes(ctx, &messagesv1.ListRoleTypesRequest{ResourceType: "svc-x/contract"})
+	require.NoError(t, err)
+	require.Len(t, listRT.GetRoleTypes(), 1)
+	assert.Equal(t, "admin", listRT.GetRoleTypes()[0].GetSlug())
+
+	gotRT, err := srv.GetRoleType(ctx, &messagesv1.GetRoleTypeRequest{Slug: "admin"})
+	require.NoError(t, err)
+	assert.True(t, gotRT.GetRoleType().GetIsBuiltin())
+
+	_, err = srv.GetRoleType(ctx, &messagesv1.GetRoleTypeRequest{Slug: "missing"})
+	assert.Equal(t, codes.NotFound, status.Code(err))
+
+	_, err = srv.ListRoles(ctx, &messagesv1.ListRolesRequest{})
+	require.NoError(t, err)
+	assert.Empty(t, repo.ensured, "ListRoles must stay strictly read-only")
+
+	_, err = srv.UpsertRole(ctx, &messagesv1.UpsertRoleRequest{
+		RoleId: "00000000-0000-0000-0000-000000000001",
+		Name:   "renamed-admin",
+	})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+
+	// Updating description on a system role while keeping its name succeeds.
+	updated, err := srv.UpsertRole(ctx, &messagesv1.UpsertRoleRequest{
+		RoleId:      "00000000-0000-0000-0000-000000000001",
+		Name:        "admin",
+		Description: "Updated built-in description",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Updated built-in description", updated.GetRole().GetDescription())
+
+	// Custom roles cannot claim reserved built-in system role names.
+	for _, reserved := range []string{"admin", "editor", "viewer", "ADMIN"} {
+		_, err = srv.UpsertRole(ctx, &messagesv1.UpsertRoleRequest{
+			RoleId: "00000000-0000-0000-0000-000000000099",
+			Name:   reserved,
+		})
+		assert.Equal(t, codes.FailedPrecondition, status.Code(err), "reserved name %q must be rejected", reserved)
+	}
+
+	_, err = srv.DeleteRole(ctx, &messagesv1.DeleteRoleRequest{
+		RoleId: "00000000-0000-0000-0000-000000000001",
+	})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 }

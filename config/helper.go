@@ -163,19 +163,7 @@ func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Trace
 	// Initialize Postgres
 	if cfg.Postgres != nil && cfg.HasComponent(ComponentPostgres) {
 		integrations.Postgres, err = postgres.NewClient(
-			postgres.Config{
-				Host:            cfg.Postgres.Host,
-				Port:            cfg.Postgres.Port,
-				User:            cfg.Postgres.User,
-				Password:        cfg.Postgres.Password,
-				DBName:          cfg.Postgres.DBName,
-				SSLMode:         cfg.Postgres.SSLMode,
-				MaxOpenConns:    cfg.Postgres.MaxOpenConns,
-				MaxIdleConns:    cfg.Postgres.MaxIdleConns,
-				ConnMaxLifetime: cfg.Postgres.ConnMaxLifetime,
-				ConnMaxIdleTime: cfg.Postgres.ConnMaxIdleTime,
-				ConnectTimeout:  cfg.Postgres.ConnectTimeout,
-			},
+			cfg.Postgres.ToClientConfig(),
 			logger,
 			tracer,
 		)

@@ -5,6 +5,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -23,6 +24,20 @@ func (r *PostgresRuleRepository) GetCurrentRevision(ctx context.Context, tx pgx.
 	}
 	if err != nil {
 		return "", false, fmt.Errorf("failed to get current revision: %w", err)
+	}
+	return revision, true, nil
+}
+
+// GetCurrentBackfillRevision retrieves the current role_type_mappings revision
+// from the DB for a service. Returns (revision, found, error).
+func (r *PostgresRuleRepository) GetCurrentBackfillRevision(ctx context.Context, tx pgx.Tx, serviceID string) (string, bool, error) {
+	var revision string
+	err := tx.QueryRow(ctx, "SELECT revision FROM role_type_mappings WHERE service_id = $1 LIMIT 1", serviceID).Scan(&revision)
+	if err == pgx.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("failed to get current backfill revision: %w", err)
 	}
 	return revision, true, nil
 }
@@ -87,4 +102,73 @@ func (r *PostgresRuleRepository) ReplaceServiceRules(ctx context.Context, tx pgx
 	}
 
 	return nil
+}
+
+// DeleteBackfillMappings removes all role_type_mappings rows owned by serviceID.
+func (r *PostgresRuleRepository) DeleteBackfillMappings(ctx context.Context, tx pgx.Tx, serviceID string) error {
+	if _, err := tx.Exec(ctx, "DELETE FROM role_type_mappings WHERE service_id = $1", serviceID); err != nil {
+		return fmt.Errorf("failed to delete existing role_type_mappings: %w", err)
+	}
+	return nil
+}
+
+// InsertBackfillMappings inserts compiled role_type_mappings rows for serviceID.
+func (r *PostgresRuleRepository) InsertBackfillMappings(ctx context.Context, tx pgx.Tx, serviceID, revision string, mappings []rules.CompiledBackfillMapping) error {
+	for _, m := range mappings {
+		id, err := uuid.NewV7()
+		if err != nil {
+			return fmt.Errorf("failed to generate UUIDv7 for role_type_mapping: %w", err)
+		}
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO role_type_mappings (id, service_id, revision, object_resource_type, role_type_id, relation)
+			SELECT $1, $2, $3, $4, rt.id, $5
+			FROM role_types rt
+			WHERE rt.slug = $6
+		`, id.String(), serviceID, revision, m.ObjectResourceType, m.Relation, m.RoleTypeSlug)
+		if err != nil {
+			return fmt.Errorf("failed to insert role_type_mapping (%s, %s, %s): %w", m.ObjectResourceType, m.RoleTypeSlug, m.Relation, err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("role_type slug %q not found", m.RoleTypeSlug)
+		}
+	}
+	return nil
+}
+
+// PruneBackfillMappingsExcept deletes role_type_mappings for any service whose
+// ID is not in keepServiceIDs (used when reconciling the full embedded catalog).
+func (r *PostgresRuleRepository) PruneBackfillMappingsExcept(ctx context.Context, tx pgx.Tx, keepServiceIDs []string) error {
+	if len(keepServiceIDs) == 0 {
+		if _, err := tx.Exec(ctx, "DELETE FROM role_type_mappings"); err != nil {
+			return fmt.Errorf("failed to prune role_type_mappings: %w", err)
+		}
+		return nil
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM role_type_mappings WHERE NOT (service_id = ANY($1))", keepServiceIDs); err != nil {
+		return fmt.Errorf("failed to prune role_type_mappings for removed services: %w", err)
+	}
+	return nil
+}
+
+// VerifyBackfillOwnership enforces that every object_resource_type in
+// role_type_mappings is owned by at most one service.
+func (r *PostgresRuleRepository) VerifyBackfillOwnership(ctx context.Context, tx pgx.Tx) error {
+	var conflictType string
+	var owners []string
+	err := tx.QueryRow(ctx, `
+		SELECT rtm.object_resource_type, array_agg(DISTINCT fs.slug ORDER BY fs.slug)
+		FROM role_type_mappings rtm
+		JOIN federated_service fs ON fs.id = rtm.service_id
+		GROUP BY rtm.object_resource_type
+		HAVING count(DISTINCT rtm.service_id) > 1
+		ORDER BY rtm.object_resource_type ASC
+		LIMIT 1
+	`).Scan(&conflictType, &owners)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to verify backfill ownership: %w", err)
+	}
+	return fmt.Errorf("backfill objectResourceType %q is claimed by multiple services: %v", conflictType, owners)
 }

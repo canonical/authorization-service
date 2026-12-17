@@ -716,8 +716,17 @@ func TestManagement_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListRoles other tenant: %v", err)
 	}
-	if len(otherRoles.GetRoles()) != 1 || otherRoles.GetRoles()[0].GetRoleId() != otherRoleID {
-		t.Fatalf("expected only other tenant's role, got %+v", otherRoles.GetRoles())
+	var sawOtherEditors bool
+	for _, r := range otherRoles.GetRoles() {
+		if r.GetTenant() != "other" {
+			t.Fatalf("expected only tenant 'other' roles, got %+v", r)
+		}
+		if r.GetRoleId() == otherRoleID {
+			sawOtherEditors = true
+		}
+	}
+	if !sawOtherEditors || len(otherRoles.GetRoles()) != 1 {
+		t.Fatalf("expected only other tenant's custom role from read-only ListRoles, got %+v", otherRoles.GetRoles())
 	}
 
 	// ── Active-role RemoveUserRole / RemoveGroupRole end-to-end ─────────────
@@ -1109,6 +1118,108 @@ func TestManagement_EndToEnd(t *testing.T) {
 		},
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("expected InvalidArgument for wildcard user id, got %v", err)
+	}
+
+	// ── Role-types catalog & system-role protection ──────────────────────
+	// Seed a federated service and role_type_mappings to verify filtering on real PostgreSQL.
+	const catalogSvcID = "00000000-0000-7000-8000-0000000000d1"
+	if _, err := pgClient.Exec(ctx, `
+		INSERT INTO federated_service (id, slug, description, tenant)
+		VALUES ($1, 'catalog-svc', 'Catalog test service', 'acme')
+		ON CONFLICT (slug) DO NOTHING
+	`, catalogSvcID); err != nil {
+		t.Fatalf("seed federated_service for role-types catalog: %v", err)
+	}
+	if _, err := pgClient.Exec(ctx, `
+		INSERT INTO role_type_mappings (id, service_id, revision, object_resource_type, role_type_id, relation)
+		SELECT '00000000-0000-7000-8000-0000000000d2', $1, '1.0', 'generic-asset', rt.id, 'can_delete'
+		FROM role_types rt WHERE rt.slug = 'admin'
+		ON CONFLICT DO NOTHING
+	`, catalogSvcID); err != nil {
+		t.Fatalf("seed role_type_mappings for role-types catalog: %v", err)
+	}
+
+	allRT, err := cli.ListRoleTypes(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListRoleTypesRequest{})
+	if err != nil {
+		t.Fatalf("ListRoleTypes (unfiltered): %v", err)
+	}
+	if len(allRT.GetRoleTypes()) < 3 {
+		t.Fatalf("expected at least 3 built-in role types, got %d", len(allRT.GetRoleTypes()))
+	}
+
+	filteredBySvc, err := cli.ListRoleTypes(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListRoleTypesRequest{
+		Service: "catalog-svc",
+	})
+	if err != nil {
+		t.Fatalf("ListRoleTypes (service filter): %v", err)
+	}
+	if len(filteredBySvc.GetRoleTypes()) != 1 || filteredBySvc.GetRoleTypes()[0].GetSlug() != "admin" {
+		t.Fatalf("unexpected service-filtered role types: %+v", filteredBySvc.GetRoleTypes())
+	}
+
+	filteredByType, err := cli.ListRoleTypes(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListRoleTypesRequest{
+		ResourceType: "generic-asset",
+	})
+	if err != nil {
+		t.Fatalf("ListRoleTypes (resource_type filter): %v", err)
+	}
+	if len(filteredByType.GetRoleTypes()) != 1 || len(filteredByType.GetRoleTypes()[0].GetRules()) != 1 {
+		t.Fatalf("unexpected resource_type-filtered role types: %+v", filteredByType.GetRoleTypes())
+	}
+
+	gotAdminRT, err := cli.GetRoleType(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.GetRoleTypeRequest{
+		Slug: "admin",
+	})
+	if err != nil {
+		t.Fatalf("GetRoleType(admin): %v", err)
+	}
+	if !gotAdminRT.GetRoleType().GetIsBuiltin() || len(gotAdminRT.GetRoleType().GetRules()) == 0 {
+		t.Fatalf("unexpected GetRoleType(admin): %+v", gotAdminRT.GetRoleType())
+	}
+
+	if _, err := cli.GetRoleType(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.GetRoleTypeRequest{
+		Slug: "does-not-exist",
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for missing role type, got %v", err)
+	}
+
+	// Custom roles cannot claim reserved built-in system role names.
+	if _, err := cli.UpsertRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.UpsertRoleRequest{
+		RoleId: "00000000-0000-7000-8000-0000000000d9",
+		Name:   "admin",
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition for custom role using reserved name, got %v", err)
+	}
+
+	// Provisioned system roles (created by worker CREATED processing) are exposed by ListRoles
+	// with is_system=true and cannot be renamed or deleted.
+	if err := mgmtRepo.EnsureSystemRoles(ctx, "acme"); err != nil {
+		t.Fatalf("EnsureSystemRoles acme: %v", err)
+	}
+	listedRoles, err := cli.ListRoles(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.ListRolesRequest{})
+	if err != nil {
+		t.Fatalf("ListRoles for system roles: %v", err)
+	}
+	var sysAdminID string
+	for _, r := range listedRoles.GetRoles() {
+		if r.GetIsSystem() && r.GetName() == "admin" {
+			sysAdminID = r.GetRoleId()
+			break
+		}
+	}
+	if sysAdminID == "" {
+		t.Fatal("expected ListRoles to expose provisioned built-in system admin role")
+	}
+	if _, err := cli.UpsertRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.UpsertRoleRequest{
+		RoleId: sysAdminID,
+		Name:   "renamed-admin",
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition renaming system role, got %v", err)
+	}
+	if _, err := cli.DeleteRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.DeleteRoleRequest{
+		RoleId: sysAdminID,
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("expected FailedPrecondition deleting system role, got %v", err)
 	}
 
 	// Verify management and worker metrics were recorded.

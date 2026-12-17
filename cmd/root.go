@@ -89,4 +89,5 @@ func init() {
 	rootCmd.AddCommand(workerCmd)
 	rootCmd.AddCommand(reaperCmd)
 	rootCmd.AddCommand(seedCmd)
+	rootCmd.AddCommand(backfillCmd)
 }

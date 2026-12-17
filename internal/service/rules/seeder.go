@@ -4,27 +4,50 @@
 package rules
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 
+	"github.com/jackc/pgx/v5"
 	"gopkg.in/yaml.v3"
 
 	"github.com/canonical/authorization-service/internal/integration/postgres"
+	"github.com/canonical/authorization-service/internal/model/permissions"
 	"github.com/canonical/authorization-service/internal/model/rules"
-	"github.com/canonical/authorization-service/internal/repository"
 )
+
+// RuleSeedRepository defines the persistence operations required by RuleSeeder.
+type RuleSeedRepository interface {
+	UpsertFederatedService(ctx context.Context, tx pgx.Tx, slug, description string) (string, error)
+	GetCurrentRevision(ctx context.Context, tx pgx.Tx, serviceID string) (string, bool, error)
+	GetCurrentBackfillRevision(ctx context.Context, tx pgx.Tx, serviceID string) (string, bool, error)
+	ReplaceServiceRules(ctx context.Context, tx pgx.Tx, serviceID, revision string, compiledRules []rules.CompiledRuleWithTuples) error
+	DeleteBackfillMappings(ctx context.Context, tx pgx.Tx, serviceID string) error
+	InsertBackfillMappings(ctx context.Context, tx pgx.Tx, serviceID, revision string, mappings []rules.CompiledBackfillMapping) error
+	PruneBackfillMappingsExcept(ctx context.Context, tx pgx.Tx, keepServiceIDs []string) error
+	VerifyBackfillOwnership(ctx context.Context, tx pgx.Tx) error
+}
+
+// SeedAllResult summarizes a multi-file SeedAll transaction.
+type SeedAllResult struct {
+	Succeeded int
+	Skipped   int
+}
 
 type RuleSeeder struct {
 	db   postgres.DBClientInterface
-	repo *repository.PostgresRuleRepository
+	repo RuleSeedRepository
 }
 
-func NewRuleSeeder(db postgres.DBClientInterface, repo *repository.PostgresRuleRepository) *RuleSeeder {
+func NewRuleSeeder(db postgres.DBClientInterface, repo RuleSeedRepository) *RuleSeeder {
 	return &RuleSeeder{
 		db:   db,
 		repo: repo,
@@ -49,7 +72,9 @@ func LoadSeedFilesFromFS(fsys fs.FS, root string) ([]rules.SeedFile, error) {
 				return fmt.Errorf("failed to read seed file %s: %w", path, err)
 			}
 			var sf rules.SeedFile
-			if err := yaml.Unmarshal(content, &sf); err != nil {
+			dec := yaml.NewDecoder(bytes.NewReader(content))
+			dec.KnownFields(true)
+			if err := dec.Decode(&sf); err != nil && !errors.Is(err, io.EOF) {
 				return fmt.Errorf("failed to parse YAML in %s: %w", path, err)
 			}
 			sf.FilePath = path
@@ -211,6 +236,110 @@ func ValidateSeedFile(f rules.SeedFile) error {
 		}
 	}
 
+	disallowedBackfillTypes := map[string]bool{
+		"tenant":  true,
+		"user":    true,
+		"group":   true,
+		"role":    true,
+		"service": true,
+	}
+	seenBackfillTypes := make(map[string]bool)
+	for bIdx, b := range f.Backfill {
+		if b.ObjectResourceType == "" {
+			errs = append(errs, fmt.Errorf("objectResourceType cannot be empty at backfill[%d] in file %s", bIdx, f.FilePath))
+		} else {
+			if seenBackfillTypes[b.ObjectResourceType] {
+				errs = append(errs, fmt.Errorf("duplicate backfill objectResourceType %q at backfill[%d] in file %s", b.ObjectResourceType, bIdx, f.FilePath))
+			}
+			seenBackfillTypes[b.ObjectResourceType] = true
+
+			if disallowedBackfillTypes[b.ObjectResourceType] {
+				errs = append(errs, fmt.Errorf("backfill objectResourceType %q at backfill[%d] in file %s is a reserved container or core type and cannot be backfilled", b.ObjectResourceType, bIdx, f.FilePath))
+			} else if f.Service != "" {
+				if err := validateBackfillResourceTypeScope(f.Service, b.ObjectResourceType); err != nil {
+					errs = append(errs, fmt.Errorf("invalid backfill objectResourceType %q at backfill[%d] in file %s: %w", b.ObjectResourceType, bIdx, f.FilePath, err))
+				}
+			}
+		}
+
+		if len(b.RoleTypes) == 0 {
+			errs = append(errs, fmt.Errorf("backfill[%d] (%q) in file %s must define at least one role_types entry", bIdx, b.ObjectResourceType, f.FilePath))
+			continue
+		}
+
+		roleTypeKeys := make([]string, 0, len(b.RoleTypes))
+		for rt := range b.RoleTypes {
+			roleTypeKeys = append(roleTypeKeys, rt)
+		}
+		sort.Strings(roleTypeKeys)
+
+		for _, roleType := range roleTypeKeys {
+			if !permissions.IsBuiltinRoleType(roleType) {
+				errs = append(errs, fmt.Errorf("invalid role_type %q at backfill[%d] (%q) in file %s: must be one of %s", roleType, bIdx, b.ObjectResourceType, f.FilePath, strings.Join(permissions.BuiltinRoleTypes, ", ")))
+			}
+
+			relations := b.RoleTypes[roleType]
+			if len(relations) == 0 {
+				errs = append(errs, fmt.Errorf("role_type %q at backfill[%d] (%q) in file %s must define at least one relation", roleType, bIdx, b.ObjectResourceType, f.FilePath))
+				continue
+			}
+
+			seenRelations := make(map[string]bool)
+			for rIdx, rel := range relations {
+				if strings.TrimSpace(rel) == "" {
+					errs = append(errs, fmt.Errorf("relation at index %d for role_type %q in backfill[%d] (%q) in file %s cannot be empty", rIdx, roleType, bIdx, b.ObjectResourceType, f.FilePath))
+					continue
+				}
+				if strings.ContainsFunc(rel, unicode.IsSpace) {
+					errs = append(errs, fmt.Errorf("relation %q for role_type %q in backfill[%d] (%q) in file %s cannot contain whitespace", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))
+				}
+				if seenRelations[rel] {
+					errs = append(errs, fmt.Errorf("duplicate relation %q for role_type %q at backfill[%d] (%q) in file %s", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))
+				}
+				seenRelations[rel] = true
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return &ValidationErrors{Errors: errs}
+	}
+	return nil
+}
+
+// ValidateCrossFileBackfillOwnership verifies that no two services declare backfill mappings
+// for the same object_resource_type across seedFiles.
+func ValidateCrossFileBackfillOwnership(seedFiles []rules.SeedFile) error {
+	type ownerInfo struct {
+		service  string
+		filePath string
+	}
+
+	owners := make(map[string]ownerInfo)
+	var errs []error
+
+	for _, sf := range seedFiles {
+		for _, b := range sf.Backfill {
+			if b.ObjectResourceType == "" {
+				continue
+			}
+			prev, exists := owners[b.ObjectResourceType]
+			if !exists {
+				owners[b.ObjectResourceType] = ownerInfo{
+					service:  sf.Service,
+					filePath: sf.FilePath,
+				}
+				continue
+			}
+			if prev.service != sf.Service {
+				errs = append(errs, fmt.Errorf(
+					"backfill objectResourceType %q is declared by multiple services: %q (%s) and %q (%s)",
+					b.ObjectResourceType, prev.service, prev.filePath, sf.Service, sf.FilePath,
+				))
+			}
+		}
+	}
+
 	if len(errs) > 0 {
 		return &ValidationErrors{Errors: errs}
 	}
@@ -257,6 +386,27 @@ func validateResourceTypeScope(serviceSlug, resourceType string) error {
 	}
 }
 
+func validateBackfillResourceTypeScope(serviceSlug, resourceType string) error {
+	parts := strings.Split(resourceType, "/")
+	for _, part := range parts {
+		if !isValidResourceTypeSegment(part) {
+			return fmt.Errorf("malformed scoped resource type %q", resourceType)
+		}
+	}
+
+	switch len(parts) {
+	case 1:
+		return nil
+	case 2:
+		if parts[0] != serviceSlug {
+			return fmt.Errorf("scoped namespace %q does not match service %q", parts[0], serviceSlug)
+		}
+		return nil
+	default:
+		return fmt.Errorf("backfill resource type %q must be <type> or <service>/<type>", resourceType)
+	}
+}
+
 func checkWellFormedPlaceholders(match string) error {
 	inBrace := false
 	var currentName strings.Builder
@@ -300,48 +450,135 @@ func classifyObjectID(id string) (string, bool) {
 	return id, false
 }
 
-// SeedService runs the seeding process for a single service SeedFile.
-func (s *RuleSeeder) SeedService(ctx context.Context, file rules.SeedFile) (inserted bool, skipped bool, err error) {
-	if err := ValidateSeedFile(file); err != nil {
-		return false, false, fmt.Errorf("validation failed: %w", err)
+// SeedAll seeds all provided SeedFiles atomically in a single PostgreSQL
+// transaction. Outgoing backfill mappings and mappings belonging to services
+// absent from files are cleared before new mappings are inserted so moving a
+// resource type from one service to another never fails mid-loop. Cross-service
+// ownership is verified once at the end of the transaction before commit.
+func (s *RuleSeeder) SeedAll(ctx context.Context, files []rules.SeedFile) (SeedAllResult, error) {
+	if err := ValidateCrossFileBackfillOwnership(files); err != nil {
+		return SeedAllResult{}, fmt.Errorf("validation failed: %w", err)
+	}
+
+	ordered := append([]rules.SeedFile(nil), files...)
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].Service < ordered[j].Service
+	})
+
+	for _, f := range ordered {
+		if err := ValidateSeedFile(f); err != nil {
+			return SeedAllResult{}, fmt.Errorf("validation failed for service %s: %w", f.Service, err)
+		}
 	}
 
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return false, false, fmt.Errorf("failed to begin transaction: %w", err)
+		return SeedAllResult{}, fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 1. Upsert federated_service
-	serviceID, err := s.repo.UpsertFederatedService(ctx, tx, file.Service, file.Description)
-	if err != nil {
-		return false, false, fmt.Errorf("failed to upsert service: %w", err)
-	}
-
-	// 2. Read current revision
-	dbRevision, found, err := s.repo.GetCurrentRevision(ctx, tx, serviceID)
-	if err != nil {
-		return false, false, fmt.Errorf("failed to get current revision: %w", err)
+	type pendingBackfill struct {
+		service   string
+		serviceID string
+		revision  string
+		mappings  []rules.CompiledBackfillMapping
 	}
 
-	// 3. Compare revisions
-	if found {
-		cmp := CompareRevision(file.Revision, dbRevision)
-		if cmp <= 0 {
-			// YAML revision is less than or equal to DB revision. Skip!
-			return false, true, nil
+	var res SeedAllResult
+	seededServiceIDs := make([]string, 0, len(ordered))
+	var pendingInserts []pendingBackfill
+
+	// Pass 1: Upsert services, replace updated route rules, and clear outgoing
+	// backfill mappings for every service whose backfill revision advances.
+	for _, file := range ordered {
+		serviceID, err := s.repo.UpsertFederatedService(ctx, tx, file.Service, file.Description)
+		if err != nil {
+			return SeedAllResult{}, fmt.Errorf("failed to upsert service %s: %w", file.Service, err)
+		}
+		seededServiceIDs = append(seededServiceIDs, serviceID)
+
+		ruleRev, hasRules, err := s.repo.GetCurrentRevision(ctx, tx, serviceID)
+		if err != nil {
+			return SeedAllResult{}, fmt.Errorf("failed to get current revision for %s: %w", file.Service, err)
+		}
+		backfillRev, hasBackfill, err := s.repo.GetCurrentBackfillRevision(ctx, tx, serviceID)
+		if err != nil {
+			return SeedAllResult{}, fmt.Errorf("failed to get current backfill revision for %s: %w", file.Service, err)
+		}
+
+		updateRules := !hasRules || CompareRevision(file.Revision, ruleRev) > 0
+		var updateBackfill bool
+		if hasBackfill {
+			updateBackfill = CompareRevision(file.Revision, backfillRev) > 0
+		} else if len(file.Backfill) > 0 {
+			updateBackfill = !hasRules || CompareRevision(file.Revision, ruleRev) >= 0
+		}
+
+		if !updateRules && !updateBackfill {
+			res.Skipped++
+			continue
+		}
+
+		if updateRules {
+			compiledRules, err := compileSeedRules(file)
+			if err != nil {
+				return SeedAllResult{}, fmt.Errorf("service %s: %w", file.Service, err)
+			}
+			if err := s.repo.ReplaceServiceRules(ctx, tx, serviceID, file.Revision, compiledRules); err != nil {
+				return SeedAllResult{}, fmt.Errorf("failed to replace service rules for %s: %w", file.Service, err)
+			}
+		}
+
+		if updateBackfill {
+			if err := s.repo.DeleteBackfillMappings(ctx, tx, serviceID); err != nil {
+				return SeedAllResult{}, fmt.Errorf("failed to clear backfill mappings for %s: %w", file.Service, err)
+			}
+			if compiled := compileSeedBackfill(file); len(compiled) > 0 {
+				pendingInserts = append(pendingInserts, pendingBackfill{
+					service:   file.Service,
+					serviceID: serviceID,
+					revision:  file.Revision,
+					mappings:  compiled,
+				})
+			}
+		}
+
+		res.Succeeded++
+	}
+
+	// Reconcile removed services before inserting new mappings so types vacated
+	// by a deleted rules.yaml can be claimed cleanly in Pass 2.
+	if err := s.repo.PruneBackfillMappingsExcept(ctx, tx, seededServiceIDs); err != nil {
+		return SeedAllResult{}, fmt.Errorf("failed to prune removed services' backfill mappings: %w", err)
+	}
+
+	// Pass 2: Insert new backfill mappings after all outgoing rows are cleared.
+	for _, p := range pendingInserts {
+		if err := s.repo.InsertBackfillMappings(ctx, tx, p.serviceID, p.revision, p.mappings); err != nil {
+			return SeedAllResult{}, fmt.Errorf("failed to insert backfill mappings for %s: %w", p.service, err)
 		}
 	}
 
-	// 4. Compile rules
-	var compiledRules []rules.CompiledRuleWithTuples
+	// Pass 3: Verify single-service ownership across the entire table once.
+	if err := s.repo.VerifyBackfillOwnership(ctx, tx); err != nil {
+		return SeedAllResult{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return SeedAllResult{}, fmt.Errorf("failed to commit transaction: %w", err)
+	}
+	return res, nil
+}
+
+func compileSeedRules(file rules.SeedFile) ([]rules.CompiledRuleWithTuples, error) {
+	compiledRules := make([]rules.CompiledRuleWithTuples, 0, len(file.Rules))
 	for _, r := range file.Rules {
 		cp, err := CompileMatch(r.Match)
 		if err != nil {
-			return false, false, fmt.Errorf("failed to compile match %q: %w", r.Match, err)
+			return nil, fmt.Errorf("failed to compile match %q: %w", r.Match, err)
 		}
 
-		var tuples []rules.CompiledRuleTuple
+		tuples := make([]rules.CompiledRuleTuple, 0, len(r.Tuples))
 		for _, t := range r.Tuples {
 			paramName, isDynamic := classifyObjectID(t.ObjectResourceId)
 			dbObjID := t.ObjectResourceId
@@ -366,19 +603,28 @@ func (s *RuleSeeder) SeedService(ctx context.Context, file rules.SeedFile) (inse
 			Tuples:       tuples,
 		})
 	}
+	return compiledRules, nil
+}
 
-	// 5. Replace rules and tuples
-	err = s.repo.ReplaceServiceRules(ctx, tx, serviceID, file.Revision, compiledRules)
-	if err != nil {
-		return false, false, fmt.Errorf("failed to replace service rules: %w", err)
+func compileSeedBackfill(file rules.SeedFile) []rules.CompiledBackfillMapping {
+	var compiledBackfill []rules.CompiledBackfillMapping
+	for _, b := range file.Backfill {
+		roleTypeKeys := make([]string, 0, len(b.RoleTypes))
+		for rt := range b.RoleTypes {
+			roleTypeKeys = append(roleTypeKeys, rt)
+		}
+		sort.Strings(roleTypeKeys)
+		for _, rt := range roleTypeKeys {
+			for _, rel := range b.RoleTypes[rt] {
+				compiledBackfill = append(compiledBackfill, rules.CompiledBackfillMapping{
+					ObjectResourceType: b.ObjectResourceType,
+					RoleTypeSlug:       rt,
+					Relation:           rel,
+				})
+			}
+		}
 	}
-
-	// Commit transaction
-	if err := tx.Commit(ctx); err != nil {
-		return false, false, fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	return true, false, nil
+	return compiledBackfill
 }
 
 type revisionTokenKind int

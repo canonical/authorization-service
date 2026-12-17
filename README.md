@@ -177,12 +177,11 @@ Provides subcommands for managing and inspecting Kafka permission-update topics:
   Prints the resolved `permissions.<slug>` Kafka topic names derived from the federated service registry (according to the `FEDERATED_SERVICES_STRATEGY`) to standard output.
 
 ### `seed` - Seeding & Validation of Route Rules
-Handles loading, verifying, and seeding versioned `rules.yaml` routing rules:
+Handles loading, verifying, and seeding versioned `rules.yaml` routing rules and `backfill` role-type mappings:
 ```bash
 ./bin/app seed
 ```
-Seeds embedded rules into the PostgreSQL database. Compares and replaces revisions atomically.
-
+Seeds embedded rules and `role_type_mappings` into the PostgreSQL database (comparing and replacing revisions atomically).
 - **`validate` Subcommand**:
   Validates route rules syntax and structure without requiring an active database or environment variables:
   ```bash
@@ -199,6 +198,13 @@ Seeds embedded rules into the PostgreSQL database. Compares and replaces revisio
   ./bin/app seed --dry-run
   ```
 
+
+### `backfill` - Replay Role-Type Mappings for Tracked Resources
+Replays current `role_type_mappings` for live resources recorded in `authorization_resources` by enqueueing chunked `CREATED` `ResourceLifecycleEvent` envelopes into `permission_update_work`:
+```bash
+./bin/app backfill --service <service-slug> [--tenant <tenant>] [--batch-size 25]
+```
+Run this after seeding updated `backfill` mappings in `rules.yaml` so existing tracked resources receive newly added role permissions asynchronously via `worker`.
 ### `authz` - Authorization Model Management
 Provides utilities for checking permissions and writing models to OpenFGA directly:
 
@@ -377,6 +383,7 @@ View the results by opening `coverage.html` in your browser.
 ### gRPC Service Endpoints (Port `9091`)
 - **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService`
   - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`, `ListRoleUsers`
+  - Role types catalog: `ListRoleTypes`, `GetRoleType`
   - Permission catalog: `ListAvailablePermissions`
   - Direct permissions: `ListRolePermissions`, `GrantRolePermissions`, `RevokeRolePermissions`, `ListUserPermissions`, `GrantUserPermissions`, `RevokeUserPermissions`, `ListGroupPermissions` (read-only)
   - Role assignments: `ListUserRoles`, `AssignUserRole`, `RemoveUserRole`, `ListGroupRoles`, `AssignGroupRole`, `RemoveGroupRole`
@@ -387,7 +394,6 @@ View the results by opening `coverage.html` in your browser.
   - `BatchCheck` — raw gRPC-only OpenFGA `BatchCheck` endpoint for internal backend search filtering (`1..50` checks per request, `subject`/`relation`/`object` tuples, up to `100` deduplicated `contextual_tuples` per check, positional results with per-item `error` and `error_code`). Access currently relies on private-network reachability to `:9091` (not exposed over REST; no database or OpenFGA model migration required). Follow-ups: caller authentication and object-type scoping ([#171](https://github.com/canonical/authorization-service/issues/171)), caller `contextual_tuples` restrictions ([#172](https://github.com/canonical/authorization-service/issues/172)), and condition `context` support ([#173](https://github.com/canonical/authorization-service/issues/173)).
 - **Envoy External Authorization**: `envoy.service.auth.v3.Authorization`
   - `Check`
-- **gRPC Server Reflection**: `grpc.reflection.v1alpha.ServerReflection` / `grpc.reflection.v1.ServerReflection` is enabled unconditionally on internal gRPC servers (`serve` and `listen`).
 
 ### ReBAC Management REST API (`/api/v1/*`, Port `8070`)
 
@@ -408,7 +414,8 @@ is synchronous and returns `200 OK`. Send `Idempotency-Key` (max 255 bytes, no
 control characters; scoped per caller, RPC, and target tenant) on asynchronous
 mutations to replay the original operation safely after authorization succeeds;
 reusing a key with a different request returns `409 Conflict`.
-- Roles: `GET /api/v1/roles`, `GET|PUT|DELETE /api/v1/roles/{role_id}`
+- Roles: `GET /api/v1/roles`, `GET|PUT|DELETE /api/v1/roles/{role_id}` (returns `isSystem` and `roleTypes`; tenant system roles `admin`, `editor`, `viewer` are provisioned lazily and protected against rename or deletion)
+- Role types catalog: `GET /api/v1/role-types` (optional `service`, `resource_type` filters), `GET /api/v1/role-types/{slug}`
 - Permission catalog: `GET /api/v1/permissions`
 - Direct permissions (keyset-paginated, `resource_type`/`resource_id`/`permission_type`/`exact` filters):
   - `GET|POST|DELETE /api/v1/roles/{role_id}/permissions`
@@ -462,6 +469,11 @@ the permissions they hold):
 
 ### HTTP & Health Check Endpoints (Default Port `8070`)
 - `GET /healthz` - Liveness/readiness health check exposed across `serve`, `listen`, and `worker` via `internal/health` (returning `200 OK` with `Content-Type: application/json` and body `{"status":"SERVING"}`).
+
+### Event Ingestion (`PermissionUpdateEnvelope`)
+Federated services publish `authorization.service.api.v1.PermissionUpdateEnvelope` messages (via Kafka `permissions.<slug>` or gRPC `PermissionIngestionService`) carrying:
+- `operations`: atomic `PermissionOperation` tuple writes/deletes (`tenant` optional on envelope, defaulting to `""` global).
+- `resource_events`: `ResourceLifecycleEvent` entries (`RESOURCE_EVENT_OP_CREATED` / `RESOURCE_EVENT_OP_DELETED`, `object` as `"<type>:<id>"`) for roles-only permission backfill on creation, full object tuple cleanup (including manually granted permissions) on deletion, and live catalog tracking in `authorization_resources`.
 
 ---
 

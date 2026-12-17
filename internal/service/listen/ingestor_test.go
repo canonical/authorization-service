@@ -74,8 +74,9 @@ func (f *fakeRepo) ReclaimStale(context.Context, time.Duration) (int64, error) {
 
 // countingMetrics records permanent-failure calls.
 type countingMetrics struct {
-	ingested map[string]int
-	calls    []struct{ service, messageID, code string }
+	ingested       map[string]int
+	resourceEvents []struct{ service, op string }
+	calls          []struct{ service, messageID, code string }
 }
 
 func (m *countingMetrics) IncIngested(service string) {
@@ -91,6 +92,10 @@ func (m *countingMetrics) IncPermanentFailure(service, messageID, code string) {
 }
 
 func (m *countingMetrics) ObserveIngestDuration(string, time.Duration) {}
+
+func (m *countingMetrics) IncResourceEvent(service, op string) {
+	m.resourceEvents = append(m.resourceEvents, struct{ service, op string }{service, op})
+}
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -469,5 +474,99 @@ func TestIngestEnvelope_PreservesTenantAndRoleLinkOps(t *testing.T) {
 	}
 	if stored.GetOperations()[0].GetSubject() != "user:u1" || stored.GetOperations()[1].GetSubject() != "group:g1#member" {
 		t.Errorf("unexpected stored role-link operations: %+v", stored.GetOperations())
+	}
+}
+
+func TestIngest_ResourceEventOnly_HappyPath(t *testing.T) {
+	repo := &fakeRepo{}
+	metrics := &countingMetrics{}
+	ing := newIngestor(t, repo, metrics)
+
+	env := &messagesv1.PermissionUpdateEnvelope{
+		Version:        "1",
+		Service:        "payments",
+		MessageId:      "msg-re-1",
+		IdempotencyKey: "idem-re-1",
+		Tenant:         proto.String("300"),
+		ResourceEvents: []*messagesv1.ResourceLifecycleEvent{
+			{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "payments/invoice:inv-1"},
+			{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED, Object: "payments/invoice:inv-0"},
+		},
+	}
+
+	if err := ing.Ingest(context.Background(), msg("permissions.payments", marshalEnvelope(t, env))); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(repo.inserted) != 1 {
+		t.Fatalf("expected 1 inserted row, got %d", len(repo.inserted))
+	}
+	if metrics.ingested["payments"] != 1 {
+		t.Errorf("ingested metric = %d, want 1", metrics.ingested["payments"])
+	}
+	wantEvents := []struct{ service, op string }{
+		{service: "payments", op: "created"},
+		{service: "payments", op: "deleted"},
+	}
+	if len(metrics.resourceEvents) != len(wantEvents) || metrics.resourceEvents[0] != wantEvents[0] || metrics.resourceEvents[1] != wantEvents[1] {
+		t.Errorf("resourceEvents = %+v, want %+v", metrics.resourceEvents, wantEvents)
+	}
+
+	// Duplicate ingestion must not double-count resource events.
+	repo.err = repository.ErrDuplicate
+	if err := ing.Ingest(context.Background(), msg("permissions.payments", marshalEnvelope(t, env))); err != nil {
+		t.Fatalf("unexpected error on duplicate: %v", err)
+	}
+	if len(metrics.resourceEvents) != len(wantEvents) {
+		t.Errorf("duplicate incremented resourceEvents: %+v", metrics.resourceEvents)
+	}
+}
+
+func TestIngest_ChunkedOperationsCarryResourceEventsOnlyOnFirstChunk(t *testing.T) {
+	repo := &fakeRepo{}
+	metrics := &countingMetrics{}
+	ing := newIngestor(t, repo, metrics)
+
+	ops := make([]*messagesv1.PermissionOperation, 101)
+	for i := range ops {
+		ops[i] = &messagesv1.PermissionOperation{
+			Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
+			Subject:  "user:u1",
+			Relation: "can_view",
+			Object:   "payments/invoice:inv-1",
+		}
+	}
+	env := &messagesv1.PermissionUpdateEnvelope{
+		Version:        "1",
+		Service:        "payments",
+		MessageId:      "msg-chunked-re",
+		IdempotencyKey: "idem-chunked-re",
+		Operations:     ops,
+		ResourceEvents: []*messagesv1.ResourceLifecycleEvent{
+			{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED, Object: "payments/invoice:inv-0"},
+		},
+	}
+
+	if err := ing.Ingest(context.Background(), msg("permissions.payments", marshalEnvelope(t, env))); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(repo.inserted) != 2 {
+		t.Fatalf("expected 2 chunked rows, got %d", len(repo.inserted))
+	}
+
+	var chunk1, chunk2 messagesv1.PermissionUpdateEnvelope
+	if err := proto.Unmarshal(repo.inserted[0].Payload, &chunk1); err != nil {
+		t.Fatalf("unmarshal chunk1: %v", err)
+	}
+	if err := proto.Unmarshal(repo.inserted[1].Payload, &chunk2); err != nil {
+		t.Fatalf("unmarshal chunk2: %v", err)
+	}
+	if len(chunk1.GetOperations()) != 100 || len(chunk1.GetResourceEvents()) != 1 {
+		t.Fatalf("chunk1 got (%d ops, %d events), want (100, 1)", len(chunk1.GetOperations()), len(chunk1.GetResourceEvents()))
+	}
+	if len(chunk2.GetOperations()) != 1 || len(chunk2.GetResourceEvents()) != 0 {
+		t.Fatalf("chunk2 got (%d ops, %d events), want (1, 0)", len(chunk2.GetOperations()), len(chunk2.GetResourceEvents()))
+	}
+	if len(metrics.resourceEvents) != 1 || metrics.resourceEvents[0].op != "deleted" {
+		t.Fatalf("resourceEvents = %+v, want 1 deleted event", metrics.resourceEvents)
 	}
 }

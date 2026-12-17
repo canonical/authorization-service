@@ -66,7 +66,7 @@ To isolate authorization models and resource types to a specific service scope a
 
 Rollout for the management schema (`migrations/00004_rebac_management_schema.sql`: `roles`, `user_roles`, `group_roles`, decomposed `authorization_tuples`, `permission_update_work.request_hash`, `permission_update_work.cleanup_role_id`):
 1. Run `./bin/app migrate` to apply the schema before deploying new binaries.
-2. Publish the updated model with `./bin/app authz write-model <store-id>`.
+2. Publish the updated model with `./bin/app authz write-model <store-id>` and seed with `./bin/app seed`.
 3. Deploy `worker` and `serve` with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
 4. Track route-level `rules.yaml` design (`#159`) and `service:authorization-service` `can_access` portal bootstrap onboarding (`#158`) before enabling mesh route gating for `/api/v1/*`.
 
@@ -177,3 +177,53 @@ To validate a custom physical directory containing `fga.mod` and `services/`:
 > [!TIP]
 > `./bin/app authz write-model --dry-run` (optionally with `--dir <path>`) runs the exact same offline validation pipeline without requiring a `<store-id>` or OpenFGA configuration.
 
+
+---
+
+## 6. Roles-Only `backfill` Mappings & `ResourceLifecycleEvent` Ingestion
+
+Federated services can declaratively map resource types to built-in `role_types` (`admin`, `editor`, `viewer`) in `rules.yaml` so `worker` automatically grants role permissions when resources are created and purges all tuples when resources are deleted.
+
+### `rules.yaml` `backfill` Block
+Add an optional `backfill` section (supporting both `snake_case` and `camelCase` keys) to `authz/model/services/<service-slug>/rules.yaml`:
+
+```yaml
+backfill:
+  - object_resource_type: support/ticket
+    role_types:
+      admin:
+        - can_delete
+      editor:
+        - can_edit
+      viewer:
+        - can_view
+```
+
+**Validation & Ownership Rules (`seed validate` & `authz validate`):**
+- **Roles-Only**: `backfill` accepts `role_types` keys in `{"admin", "editor", "viewer"}` with non-empty, duplicate-free relation lists. Single-user (`actor_permission`) or group templates are not allowed in `backfill`; producers that need creator-specific grants emit standard `PermissionOperation` items alongside `ResourceLifecycleEvent` in the same `PermissionUpdateEnvelope`.
+- **Reserved Types Excluded**: Container and core types (`tenant`, `user`, `group`, `role`, `service`) cannot be declared in `backfill`. Tenant container ownership is granted directly to the creator rather than backfilled across tenant roles.
+- **Namespace & Model Assignability**: Scoped types must match `<serviceSlug>/<type>`, every mapped `object_resource_type` must exist in the compiled OpenFGA model, and every listed relation must accept `role#assignee`.
+- **Single-Service Ownership**: Only one federated service may declare `backfill` mappings for any given `object_resource_type` (including unscoped resource types such as `generic-asset`). Both `authz validate` and PostgreSQL (`role_type_mappings`) reject duplicate ownership across services.
+- **Revision Gating**: `seed` compares `authorization_rule.revision` and `role_type_mappings.revision` independently inside the same transaction so route-only updates (e.g., dynamic gRPC rule ingestion) do not block backfill mapping updates, while clearing prior mappings when `backfill` is omitted at a newer revision.
+
+### `ResourceLifecycleEvent` Ingestion Contract
+Publish `PermissionUpdateEnvelope` messages (`permissions.<serviceSlug>` Kafka topic or gRPC `PermissionIngestionService`) with `resource_events`:
+
+> [!IMPORTANT]
+> **Rolling-upgrade rollout order:** Upgrade all `listen` and `worker` replicas to a version supporting `resource_events` (field 10) **before** producers start emitting `ResourceLifecycleEvent` entries. Older `listen` instances reject envelopes with only `resource_events`, and older `worker` instances ignore field 10 and mark the row processed without backfilling.
+
+- `op: RESOURCE_EVENT_OP_CREATED`, `object: "<type>:<id>"` (at most `100` `resource_events` per envelope; `object` at most `256` bytes; optional `envelope.tenant` defaulting to `""`):
+  1. Checks whether `<service>` owns `<type>` in `role_type_mappings`. If unmapped, `worker` logs a warning, increments `authz_worker_resource_events_total{op="created_unmapped_skipped"}`, skips expansion **without** recording the resource in `authorization_resources` (so `backfill` replay and later unmapped `DELETED` events do not reach it; tracked in #182), and still applies any bundled `PermissionOperation` entries in the same envelope.
+  2. Idempotently ensures tenant system roles (`admin`, `editor`, `viewer`) exist and are linked via `role_role_types`.
+  3. Expands `roles -> role_role_types -> role_types -> role_type_mappings` (capped at `10,000` expanded writes per work row) and writes unconditioned `(role:<uuid>#assignee, <relation>, <object>)` tuples to OpenFGA (chunked into sequential batches of at most `100` tuples, mirroring each committed chunk into PostgreSQL) and `authorization_tuples`.
+  4. Tracks `(tenant, service, object_type, object_id)` in `authorization_resources`.
+- `op: RESOURCE_EVENT_OP_DELETED`, `object: "<type>:<id>"`:
+  1. Verifies `<service>` owns `<type>` in `role_type_mappings` or owns `(tenant, service, object_type, object_id)` in `authorization_resources` (cross-service deletes fail permanently).
+  2. Deletes every tuple whose **object** is `object` from OpenFGA and `authorization_tuples` across all tenant labels (backfilled role permissions and manual grants written via `/api/v1/*`, bounded to `1,000` pages of `100` tuples per claim with `object_delete_incomplete` retry) and removes matching `authorization_resources` entries for `(service, object_type, object_id)`. Tuples where `object` appears as a subject/userset are not deleted in this phase (tracked in #183).
+
+### Operator Backfill Replay (`backfill` CLI)
+After updating a service's `backfill` mappings and running `seed`, replay the updated rules across existing live resources in `authorization_resources`:
+```bash
+./bin/app backfill --service <service-slug> [--tenant <tenant>] [--batch-size 25] [--run-id <id>]
+```
+This streams tracked resources grouped by `(tenant, object_type)` and enqueues chunked idempotent `CREATED` rows into `permission_update_work` for `worker` to apply. Pass a fresh `--run-id` to re-enqueue batches after fixing a failed run at the same mapping revision.

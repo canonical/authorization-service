@@ -6,9 +6,18 @@ package listen
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/internal/model/permissions"
+)
+
+const (
+	// maxResourceEventsPerEnvelope bounds the number of lifecycle events accepted
+	// in a single envelope so worker expansion stays bounded.
+	maxResourceEventsPerEnvelope = 100
+	// maxTypeIDLength caps "type:id" object identifiers before OpenFGA rejects them.
+	maxTypeIDLength = 256
 )
 
 // Validator validates a decoded PermissionUpdateEnvelope against the ingestion
@@ -35,13 +44,22 @@ func (v *Validator) Validate(env *messagesv1.PermissionUpdateEnvelope, topicSlug
 	if env.GetIdempotencyKey() == "" {
 		return fmt.Errorf("envelope idempotency_key must not be empty")
 	}
-	if len(env.GetOperations()) == 0 {
-		return fmt.Errorf("envelope must contain at least one operation")
+	if len(env.GetOperations())+len(env.GetResourceEvents()) == 0 {
+		return fmt.Errorf("envelope must contain at least one operation or resource event")
+	}
+	if len(env.GetResourceEvents()) > maxResourceEventsPerEnvelope {
+		return fmt.Errorf("envelope contains %d resource events; maximum allowed is %d", len(env.GetResourceEvents()), maxResourceEventsPerEnvelope)
 	}
 
 	for i, op := range env.GetOperations() {
-		if err := validateOperation(op); err != nil {
+		if err := validateOperation(op, env.GetService()); err != nil {
 			return fmt.Errorf("operation %d: %w", i, err)
+		}
+	}
+
+	for i, ev := range env.GetResourceEvents() {
+		if err := validateResourceEvent(ev, env.GetService()); err != nil {
+			return fmt.Errorf("resource event %d: %w", i, err)
 		}
 	}
 
@@ -50,7 +68,7 @@ func (v *Validator) Validate(env *messagesv1.PermissionUpdateEnvelope, topicSlug
 
 // validateOperation checks a single operation is well-formed: a set op type and
 // "type:id" subject/object with a relation.
-func validateOperation(op *messagesv1.PermissionOperation) error {
+func validateOperation(op *messagesv1.PermissionOperation, serviceSlug string) error {
 	switch op.GetOp() {
 	case messagesv1.PermissionOp_PERMISSION_OP_WRITE, messagesv1.PermissionOp_PERMISSION_OP_DELETE:
 	default:
@@ -62,20 +80,24 @@ func validateOperation(op *messagesv1.PermissionOperation) error {
 	if err := validateSubjectTypeID(op.GetSubject()); err != nil {
 		return fmt.Errorf("subject: %w", err)
 	}
-	if err := validateObjectTypeID(op.GetObject()); err != nil {
+	if err := validateObjectTypeID(op.GetObject(), serviceSlug); err != nil {
 		return fmt.Errorf("object: %w", err)
 	}
 	return nil
 }
 
-// validateObjectTypeID checks a value has the "type:id" shape with non-empty parts
-// and rejects persisted writes targeting the core "group" type (core group
-// memberships are ephemeral contextual tuples derived from STS TokenClaims.groups).
-func validateObjectTypeID(v string) error {
-	if err := validateTypeID(v); err != nil {
-		return err
+// validateResourceEvent checks a single ResourceLifecycleEvent has a supported
+// operation and a well-formed, service-aligned "type:id" object.
+func validateResourceEvent(ev *messagesv1.ResourceLifecycleEvent, serviceSlug string) error {
+	switch ev.GetOp() {
+	case messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED:
+	default:
+		return fmt.Errorf("unspecified or unknown resource event op %q", ev.GetOp())
 	}
-	return permissions.ValidatePersistedObject(v)
+	if err := validateObjectTypeID(ev.GetObject(), serviceSlug); err != nil {
+		return fmt.Errorf("object: %w", err)
+	}
+	return nil
 }
 
 // validateSubjectTypeID checks a value has the "type:id" or "type:id#relation" shape with non-empty parts.
@@ -91,11 +113,64 @@ func validateSubjectTypeID(v string) error {
 	return nil
 }
 
-// validateTypeID checks a value has the "type:id" shape with non-empty parts.
+// validateTypeID checks a value has a well-formed "type:id" shape accepted by
+// OpenFGA: non-empty type and id, bounded length, no wildcard "*", no extra
+// ":" or "#", and no whitespace or control characters.
 func validateTypeID(v string) error {
+	if len(v) > maxTypeIDLength {
+		return fmt.Errorf("%q exceeds maximum length of %d bytes", v, maxTypeIDLength)
+	}
 	typ, id, ok := strings.Cut(v, ":")
 	if !ok || typ == "" || id == "" {
 		return fmt.Errorf("%q is not in \"type:id\" form", v)
 	}
+	if id == "*" {
+		return fmt.Errorf("%q must not use wildcard object id '*'", v)
+	}
+	if strings.ContainsAny(typ, "#") || strings.ContainsAny(id, ":#") {
+		return fmt.Errorf("%q contains disallowed ':' or '#' character", v)
+	}
+	for _, r := range v {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("%q contains whitespace or control characters", v)
+		}
+	}
 	return nil
+}
+
+// validateObjectTypeID checks a value has the "type:id" shape with non-empty
+// parts, rejects persisted writes targeting the core "group" type, and enforces
+// namespace == serviceSlug for scoped types.
+func validateObjectTypeID(v, serviceSlug string) error {
+	if err := validateTypeID(v); err != nil {
+		return err
+	}
+	if err := permissions.ValidatePersistedObject(v); err != nil {
+		return err
+	}
+
+	typ, _, _ := strings.Cut(v, ":")
+	parts := strings.Split(typ, "/")
+	for _, part := range parts {
+		if part == "" {
+			return fmt.Errorf("malformed scoped resource type %q", typ)
+		}
+	}
+
+	switch len(parts) {
+	case 1:
+		return nil
+	case 2:
+		if parts[0] != serviceSlug {
+			return fmt.Errorf("scoped namespace %q does not match service %q", parts[0], serviceSlug)
+		}
+		return nil
+	case 3:
+		if parts[1] != serviceSlug {
+			return fmt.Errorf("scoped namespace %q does not match service %q", parts[1], serviceSlug)
+		}
+		return nil
+	default:
+		return fmt.Errorf("malformed scoped resource type %q: too many '/' segments", typ)
+	}
 }

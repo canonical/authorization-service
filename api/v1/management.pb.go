@@ -36,6 +36,8 @@ type Role struct {
 	Description   string                 `protobuf:"bytes,4,opt,name=description,proto3" json:"description,omitempty"`
 	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	IsSystem      bool                   `protobuf:"varint,7,opt,name=is_system,json=isSystem,proto3" json:"is_system,omitempty"`
+	RoleTypes     []string               `protobuf:"bytes,8,rep,name=role_types,json=roleTypes,proto3" json:"role_types,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -108,6 +110,20 @@ func (x *Role) GetCreatedAt() *timestamppb.Timestamp {
 func (x *Role) GetUpdatedAt() *timestamppb.Timestamp {
 	if x != nil {
 		return x.UpdatedAt
+	}
+	return nil
+}
+
+func (x *Role) GetIsSystem() bool {
+	if x != nil {
+		return x.IsSystem
+	}
+	return false
+}
+
+func (x *Role) GetRoleTypes() []string {
+	if x != nil {
+		return x.RoleTypes
 	}
 	return nil
 }
@@ -2032,11 +2048,331 @@ func (x *GetOperationResponse) GetError() string {
 	return ""
 }
 
+type RoleTypeRule struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	ObjectResourceType string                 `protobuf:"bytes,1,opt,name=object_resource_type,json=objectResourceType,proto3" json:"object_resource_type,omitempty"`
+	Relations          []string               `protobuf:"bytes,2,rep,name=relations,proto3" json:"relations,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *RoleTypeRule) Reset() {
+	*x = RoleTypeRule{}
+	mi := &file_v1_management_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoleTypeRule) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoleTypeRule) ProtoMessage() {}
+
+func (x *RoleTypeRule) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_management_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoleTypeRule.ProtoReflect.Descriptor instead.
+func (*RoleTypeRule) Descriptor() ([]byte, []int) {
+	return file_v1_management_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *RoleTypeRule) GetObjectResourceType() string {
+	if x != nil {
+		return x.ObjectResourceType
+	}
+	return ""
+}
+
+func (x *RoleTypeRule) GetRelations() []string {
+	if x != nil {
+		return x.Relations
+	}
+	return nil
+}
+
+type RoleType struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Slug          string                 `protobuf:"bytes,2,opt,name=slug,proto3" json:"slug,omitempty"`
+	Service       string                 `protobuf:"bytes,3,opt,name=service,proto3" json:"service,omitempty"`
+	Description   string                 `protobuf:"bytes,4,opt,name=description,proto3" json:"description,omitempty"`
+	IsBuiltin     bool                   `protobuf:"varint,5,opt,name=is_builtin,json=isBuiltin,proto3" json:"is_builtin,omitempty"`
+	Rules         []*RoleTypeRule        `protobuf:"bytes,6,rep,name=rules,proto3" json:"rules,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RoleType) Reset() {
+	*x = RoleType{}
+	mi := &file_v1_management_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoleType) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoleType) ProtoMessage() {}
+
+func (x *RoleType) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_management_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoleType.ProtoReflect.Descriptor instead.
+func (*RoleType) Descriptor() ([]byte, []int) {
+	return file_v1_management_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *RoleType) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *RoleType) GetSlug() string {
+	if x != nil {
+		return x.Slug
+	}
+	return ""
+}
+
+func (x *RoleType) GetService() string {
+	if x != nil {
+		return x.Service
+	}
+	return ""
+}
+
+func (x *RoleType) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *RoleType) GetIsBuiltin() bool {
+	if x != nil {
+		return x.IsBuiltin
+	}
+	return false
+}
+
+func (x *RoleType) GetRules() []*RoleTypeRule {
+	if x != nil {
+		return x.Rules
+	}
+	return nil
+}
+
+type ListRoleTypesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Service       string                 `protobuf:"bytes,1,opt,name=service,proto3" json:"service,omitempty"`
+	ResourceType  string                 `protobuf:"bytes,2,opt,name=resource_type,json=resourceType,proto3" json:"resource_type,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRoleTypesRequest) Reset() {
+	*x = ListRoleTypesRequest{}
+	mi := &file_v1_management_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRoleTypesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRoleTypesRequest) ProtoMessage() {}
+
+func (x *ListRoleTypesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_management_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRoleTypesRequest.ProtoReflect.Descriptor instead.
+func (*ListRoleTypesRequest) Descriptor() ([]byte, []int) {
+	return file_v1_management_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *ListRoleTypesRequest) GetService() string {
+	if x != nil {
+		return x.Service
+	}
+	return ""
+}
+
+func (x *ListRoleTypesRequest) GetResourceType() string {
+	if x != nil {
+		return x.ResourceType
+	}
+	return ""
+}
+
+type ListRoleTypesResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RoleTypes     []*RoleType            `protobuf:"bytes,1,rep,name=role_types,json=roleTypes,proto3" json:"role_types,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListRoleTypesResponse) Reset() {
+	*x = ListRoleTypesResponse{}
+	mi := &file_v1_management_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListRoleTypesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListRoleTypesResponse) ProtoMessage() {}
+
+func (x *ListRoleTypesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_management_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListRoleTypesResponse.ProtoReflect.Descriptor instead.
+func (*ListRoleTypesResponse) Descriptor() ([]byte, []int) {
+	return file_v1_management_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *ListRoleTypesResponse) GetRoleTypes() []*RoleType {
+	if x != nil {
+		return x.RoleTypes
+	}
+	return nil
+}
+
+type GetRoleTypeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Slug          string                 `protobuf:"bytes,1,opt,name=slug,proto3" json:"slug,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRoleTypeRequest) Reset() {
+	*x = GetRoleTypeRequest{}
+	mi := &file_v1_management_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRoleTypeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRoleTypeRequest) ProtoMessage() {}
+
+func (x *GetRoleTypeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_management_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRoleTypeRequest.ProtoReflect.Descriptor instead.
+func (*GetRoleTypeRequest) Descriptor() ([]byte, []int) {
+	return file_v1_management_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *GetRoleTypeRequest) GetSlug() string {
+	if x != nil {
+		return x.Slug
+	}
+	return ""
+}
+
+type GetRoleTypeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RoleType      *RoleType              `protobuf:"bytes,1,opt,name=role_type,json=roleType,proto3" json:"role_type,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRoleTypeResponse) Reset() {
+	*x = GetRoleTypeResponse{}
+	mi := &file_v1_management_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRoleTypeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRoleTypeResponse) ProtoMessage() {}
+
+func (x *GetRoleTypeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_v1_management_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRoleTypeResponse.ProtoReflect.Descriptor instead.
+func (*GetRoleTypeResponse) Descriptor() ([]byte, []int) {
+	return file_v1_management_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *GetRoleTypeResponse) GetRoleType() *RoleType {
+	if x != nil {
+		return x.RoleType
+	}
+	return nil
+}
+
 var File_v1_management_proto protoreflect.FileDescriptor
 
 const file_v1_management_proto_rawDesc = "" +
 	"\n" +
-	"\x13v1/management.proto\x12\x1cauthorization.service.api.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\xe3\x01\n" +
+	"\x13v1/management.proto\x12\x1cauthorization.service.api.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a.protoc-gen-openapiv2/options/annotations.proto\"\x9f\x02\n" +
 	"\x04Role\x12\x17\n" +
 	"\arole_id\x18\x01 \x01(\tR\x06roleId\x12\x16\n" +
 	"\x06tenant\x18\x02 \x01(\tR\x06tenant\x12\x12\n" +
@@ -2045,7 +2381,10 @@ const file_v1_management_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\x7f\n" +
+	"updated_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x1b\n" +
+	"\tis_system\x18\a \x01(\bR\bisSystem\x12\x1d\n" +
+	"\n" +
+	"role_types\x18\b \x03(\tR\troleTypes\"\x7f\n" +
 	"\x0ePermissionItem\x12#\n" +
 	"\rresource_type\x18\x01 \x01(\tR\fresourceType\x12\x1f\n" +
 	"\vresource_id\x18\x02 \x01(\tR\n" +
@@ -2206,7 +2545,28 @@ const file_v1_management_proto_rawDesc = "" +
 	"created_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
 	"updated_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12\x14\n" +
-	"\x05error\x18\x05 \x01(\tR\x05error2\x8d\"\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error\"^\n" +
+	"\fRoleTypeRule\x120\n" +
+	"\x14object_resource_type\x18\x01 \x01(\tR\x12objectResourceType\x12\x1c\n" +
+	"\trelations\x18\x02 \x03(\tR\trelations\"\xcb\x01\n" +
+	"\bRoleType\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04slug\x18\x02 \x01(\tR\x04slug\x12\x18\n" +
+	"\aservice\x18\x03 \x01(\tR\aservice\x12 \n" +
+	"\vdescription\x18\x04 \x01(\tR\vdescription\x12\x1d\n" +
+	"\n" +
+	"is_builtin\x18\x05 \x01(\bR\tisBuiltin\x12@\n" +
+	"\x05rules\x18\x06 \x03(\v2*.authorization.service.api.v1.RoleTypeRuleR\x05rules\"U\n" +
+	"\x14ListRoleTypesRequest\x12\x18\n" +
+	"\aservice\x18\x01 \x01(\tR\aservice\x12#\n" +
+	"\rresource_type\x18\x02 \x01(\tR\fresourceType\"^\n" +
+	"\x15ListRoleTypesResponse\x12E\n" +
+	"\n" +
+	"role_types\x18\x01 \x03(\v2&.authorization.service.api.v1.RoleTypeR\troleTypes\"(\n" +
+	"\x12GetRoleTypeRequest\x12\x12\n" +
+	"\x04slug\x18\x01 \x01(\tR\x04slug\"Z\n" +
+	"\x13GetRoleTypeResponse\x12C\n" +
+	"\trole_type\x18\x01 \x01(\v2&.authorization.service.api.v1.RoleTypeR\broleType2\xbc$\n" +
 	"\x16RebacManagementService\x12\x83\x01\n" +
 	"\tListRoles\x12..authorization.service.api.v1.ListRolesRequest\x1a/.authorization.service.api.v1.ListRolesResponse\"\x15\x82\xd3\xe4\x93\x02\x0f\x12\r/api/v1/roles\x12\x87\x01\n" +
 	"\aGetRole\x12,.authorization.service.api.v1.GetRoleRequest\x1a-.authorization.service.api.v1.GetRoleResponse\"\x1f\x82\xd3\xe4\x93\x02\x19\x12\x17/api/v1/roles/{role_id}\x12\x9f\x01\n" +
@@ -2247,7 +2607,9 @@ const file_v1_management_proto_rawDesc = "" +
 	"\x0fRemoveGroupRole\x12>.authorization.service.api.v1.RemoveGroupRoleAssignmentRequest\x1a..authorization.service.api.v1.MutationAccepted\"\x9a\x01\x92Afrd\n" +
 	"b\n" +
 	"\x0fIdempotency-Key\x12MUnique key for safe retries; identical replays return the original operation.\x18\x01\x82\xd3\xe4\x93\x02+*)/api/v1/groups/{group_id}/roles/{role_id}\x12\xa0\x01\n" +
-	"\fGetOperation\x121.authorization.service.api.v1.GetOperationRequest\x1a2.authorization.service.api.v1.GetOperationResponse\")\x82\xd3\xe4\x93\x02#\x12!/api/v1/operations/{operation_id}B\xff\x01\n" +
+	"\fGetOperation\x121.authorization.service.api.v1.GetOperationRequest\x1a2.authorization.service.api.v1.GetOperationResponse\")\x82\xd3\xe4\x93\x02#\x12!/api/v1/operations/{operation_id}\x12\x94\x01\n" +
+	"\rListRoleTypes\x122.authorization.service.api.v1.ListRoleTypesRequest\x1a3.authorization.service.api.v1.ListRoleTypesResponse\"\x1a\x82\xd3\xe4\x93\x02\x14\x12\x12/api/v1/role-types\x12\x95\x01\n" +
+	"\vGetRoleType\x120.authorization.service.api.v1.GetRoleTypeRequest\x1a1.authorization.service.api.v1.GetRoleTypeResponse\"!\x82\xd3\xe4\x93\x02\x1b\x12\x19/api/v1/role-types/{slug}B\xff\x01\n" +
 	" com.authorization.service.api.v1B\x0fManagementProtoP\x01Z7github.com/canonical/authorization-service/api/proto/v1\xa2\x02\x03ASA\xaa\x02\x1cAuthorization.Service.Api.V1\xca\x02\x1cAuthorization\\Service\\Api\\V1\xe2\x02(Authorization\\Service\\Api\\V1\\GPBMetadata\xea\x02\x1fAuthorization::Service::Api::V1b\x06proto3"
 
 var (
@@ -2262,7 +2624,7 @@ func file_v1_management_proto_rawDescGZIP() []byte {
 	return file_v1_management_proto_rawDescData
 }
 
-var file_v1_management_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
+var file_v1_management_proto_msgTypes = make([]protoimpl.MessageInfo, 38)
 var file_v1_management_proto_goTypes = []any{
 	(*Role)(nil),                              // 0: authorization.service.api.v1.Role
 	(*PermissionItem)(nil),                    // 1: authorization.service.api.v1.PermissionItem
@@ -2296,11 +2658,17 @@ var file_v1_management_proto_goTypes = []any{
 	(*RemoveGroupRoleAssignmentRequest)(nil),  // 29: authorization.service.api.v1.RemoveGroupRoleAssignmentRequest
 	(*GetOperationRequest)(nil),               // 30: authorization.service.api.v1.GetOperationRequest
 	(*GetOperationResponse)(nil),              // 31: authorization.service.api.v1.GetOperationResponse
-	(*timestamppb.Timestamp)(nil),             // 32: google.protobuf.Timestamp
+	(*RoleTypeRule)(nil),                      // 32: authorization.service.api.v1.RoleTypeRule
+	(*RoleType)(nil),                          // 33: authorization.service.api.v1.RoleType
+	(*ListRoleTypesRequest)(nil),              // 34: authorization.service.api.v1.ListRoleTypesRequest
+	(*ListRoleTypesResponse)(nil),             // 35: authorization.service.api.v1.ListRoleTypesResponse
+	(*GetRoleTypeRequest)(nil),                // 36: authorization.service.api.v1.GetRoleTypeRequest
+	(*GetRoleTypeResponse)(nil),               // 37: authorization.service.api.v1.GetRoleTypeResponse
+	(*timestamppb.Timestamp)(nil),             // 38: google.protobuf.Timestamp
 }
 var file_v1_management_proto_depIdxs = []int32{
-	32, // 0: authorization.service.api.v1.Role.created_at:type_name -> google.protobuf.Timestamp
-	32, // 1: authorization.service.api.v1.Role.updated_at:type_name -> google.protobuf.Timestamp
+	38, // 0: authorization.service.api.v1.Role.created_at:type_name -> google.protobuf.Timestamp
+	38, // 1: authorization.service.api.v1.Role.updated_at:type_name -> google.protobuf.Timestamp
 	0,  // 2: authorization.service.api.v1.ListRolesResponse.roles:type_name -> authorization.service.api.v1.Role
 	0,  // 3: authorization.service.api.v1.GetRoleResponse.role:type_name -> authorization.service.api.v1.Role
 	0,  // 4: authorization.service.api.v1.UpsertRoleResponse.role:type_name -> authorization.service.api.v1.Role
@@ -2310,53 +2678,60 @@ var file_v1_management_proto_depIdxs = []int32{
 	1,  // 8: authorization.service.api.v1.RevokeRolePermissionsRequest.items:type_name -> authorization.service.api.v1.PermissionItem
 	1,  // 9: authorization.service.api.v1.GrantUserPermissionsRequest.items:type_name -> authorization.service.api.v1.PermissionItem
 	1,  // 10: authorization.service.api.v1.RevokeUserPermissionsRequest.items:type_name -> authorization.service.api.v1.PermissionItem
-	32, // 11: authorization.service.api.v1.GetOperationResponse.created_at:type_name -> google.protobuf.Timestamp
-	32, // 12: authorization.service.api.v1.GetOperationResponse.updated_at:type_name -> google.protobuf.Timestamp
-	5,  // 13: authorization.service.api.v1.RebacManagementService.ListRoles:input_type -> authorization.service.api.v1.ListRolesRequest
-	7,  // 14: authorization.service.api.v1.RebacManagementService.GetRole:input_type -> authorization.service.api.v1.GetRoleRequest
-	14, // 15: authorization.service.api.v1.RebacManagementService.ListRoleUsers:input_type -> authorization.service.api.v1.ListRoleUsersRequest
-	9,  // 16: authorization.service.api.v1.RebacManagementService.UpsertRole:input_type -> authorization.service.api.v1.UpsertRoleRequest
-	11, // 17: authorization.service.api.v1.RebacManagementService.DeleteRole:input_type -> authorization.service.api.v1.DeleteRoleRequest
-	12, // 18: authorization.service.api.v1.RebacManagementService.ListAvailablePermissions:input_type -> authorization.service.api.v1.ListAvailablePermissionsRequest
-	16, // 19: authorization.service.api.v1.RebacManagementService.ListRolePermissions:input_type -> authorization.service.api.v1.ListRolePermissionsRequest
-	20, // 20: authorization.service.api.v1.RebacManagementService.GrantRolePermissions:input_type -> authorization.service.api.v1.GrantRolePermissionsRequest
-	21, // 21: authorization.service.api.v1.RebacManagementService.RevokeRolePermissions:input_type -> authorization.service.api.v1.RevokeRolePermissionsRequest
-	17, // 22: authorization.service.api.v1.RebacManagementService.ListUserPermissions:input_type -> authorization.service.api.v1.ListUserPermissionsRequest
-	22, // 23: authorization.service.api.v1.RebacManagementService.GrantUserPermissions:input_type -> authorization.service.api.v1.GrantUserPermissionsRequest
-	23, // 24: authorization.service.api.v1.RebacManagementService.RevokeUserPermissions:input_type -> authorization.service.api.v1.RevokeUserPermissionsRequest
-	18, // 25: authorization.service.api.v1.RebacManagementService.ListGroupPermissions:input_type -> authorization.service.api.v1.ListGroupPermissionsRequest
-	24, // 26: authorization.service.api.v1.RebacManagementService.ListUserRoles:input_type -> authorization.service.api.v1.ListUserRolesRequest
-	26, // 27: authorization.service.api.v1.RebacManagementService.AssignUserRole:input_type -> authorization.service.api.v1.AssignUserRoleRequest
-	28, // 28: authorization.service.api.v1.RebacManagementService.RemoveUserRole:input_type -> authorization.service.api.v1.RemoveRoleAssignmentRequest
-	25, // 29: authorization.service.api.v1.RebacManagementService.ListGroupRoles:input_type -> authorization.service.api.v1.ListGroupRolesRequest
-	27, // 30: authorization.service.api.v1.RebacManagementService.AssignGroupRole:input_type -> authorization.service.api.v1.AssignGroupRoleRequest
-	29, // 31: authorization.service.api.v1.RebacManagementService.RemoveGroupRole:input_type -> authorization.service.api.v1.RemoveGroupRoleAssignmentRequest
-	30, // 32: authorization.service.api.v1.RebacManagementService.GetOperation:input_type -> authorization.service.api.v1.GetOperationRequest
-	6,  // 33: authorization.service.api.v1.RebacManagementService.ListRoles:output_type -> authorization.service.api.v1.ListRolesResponse
-	8,  // 34: authorization.service.api.v1.RebacManagementService.GetRole:output_type -> authorization.service.api.v1.GetRoleResponse
-	15, // 35: authorization.service.api.v1.RebacManagementService.ListRoleUsers:output_type -> authorization.service.api.v1.ListRoleUsersResponse
-	10, // 36: authorization.service.api.v1.RebacManagementService.UpsertRole:output_type -> authorization.service.api.v1.UpsertRoleResponse
-	4,  // 37: authorization.service.api.v1.RebacManagementService.DeleteRole:output_type -> authorization.service.api.v1.MutationAccepted
-	13, // 38: authorization.service.api.v1.RebacManagementService.ListAvailablePermissions:output_type -> authorization.service.api.v1.ListAvailablePermissionsResponse
-	19, // 39: authorization.service.api.v1.RebacManagementService.ListRolePermissions:output_type -> authorization.service.api.v1.ListManagementPermissionsResponse
-	4,  // 40: authorization.service.api.v1.RebacManagementService.GrantRolePermissions:output_type -> authorization.service.api.v1.MutationAccepted
-	4,  // 41: authorization.service.api.v1.RebacManagementService.RevokeRolePermissions:output_type -> authorization.service.api.v1.MutationAccepted
-	19, // 42: authorization.service.api.v1.RebacManagementService.ListUserPermissions:output_type -> authorization.service.api.v1.ListManagementPermissionsResponse
-	4,  // 43: authorization.service.api.v1.RebacManagementService.GrantUserPermissions:output_type -> authorization.service.api.v1.MutationAccepted
-	4,  // 44: authorization.service.api.v1.RebacManagementService.RevokeUserPermissions:output_type -> authorization.service.api.v1.MutationAccepted
-	19, // 45: authorization.service.api.v1.RebacManagementService.ListGroupPermissions:output_type -> authorization.service.api.v1.ListManagementPermissionsResponse
-	6,  // 46: authorization.service.api.v1.RebacManagementService.ListUserRoles:output_type -> authorization.service.api.v1.ListRolesResponse
-	4,  // 47: authorization.service.api.v1.RebacManagementService.AssignUserRole:output_type -> authorization.service.api.v1.MutationAccepted
-	4,  // 48: authorization.service.api.v1.RebacManagementService.RemoveUserRole:output_type -> authorization.service.api.v1.MutationAccepted
-	6,  // 49: authorization.service.api.v1.RebacManagementService.ListGroupRoles:output_type -> authorization.service.api.v1.ListRolesResponse
-	4,  // 50: authorization.service.api.v1.RebacManagementService.AssignGroupRole:output_type -> authorization.service.api.v1.MutationAccepted
-	4,  // 51: authorization.service.api.v1.RebacManagementService.RemoveGroupRole:output_type -> authorization.service.api.v1.MutationAccepted
-	31, // 52: authorization.service.api.v1.RebacManagementService.GetOperation:output_type -> authorization.service.api.v1.GetOperationResponse
-	33, // [33:53] is the sub-list for method output_type
-	13, // [13:33] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	38, // 11: authorization.service.api.v1.GetOperationResponse.created_at:type_name -> google.protobuf.Timestamp
+	38, // 12: authorization.service.api.v1.GetOperationResponse.updated_at:type_name -> google.protobuf.Timestamp
+	32, // 13: authorization.service.api.v1.RoleType.rules:type_name -> authorization.service.api.v1.RoleTypeRule
+	33, // 14: authorization.service.api.v1.ListRoleTypesResponse.role_types:type_name -> authorization.service.api.v1.RoleType
+	33, // 15: authorization.service.api.v1.GetRoleTypeResponse.role_type:type_name -> authorization.service.api.v1.RoleType
+	5,  // 16: authorization.service.api.v1.RebacManagementService.ListRoles:input_type -> authorization.service.api.v1.ListRolesRequest
+	7,  // 17: authorization.service.api.v1.RebacManagementService.GetRole:input_type -> authorization.service.api.v1.GetRoleRequest
+	14, // 18: authorization.service.api.v1.RebacManagementService.ListRoleUsers:input_type -> authorization.service.api.v1.ListRoleUsersRequest
+	9,  // 19: authorization.service.api.v1.RebacManagementService.UpsertRole:input_type -> authorization.service.api.v1.UpsertRoleRequest
+	11, // 20: authorization.service.api.v1.RebacManagementService.DeleteRole:input_type -> authorization.service.api.v1.DeleteRoleRequest
+	12, // 21: authorization.service.api.v1.RebacManagementService.ListAvailablePermissions:input_type -> authorization.service.api.v1.ListAvailablePermissionsRequest
+	16, // 22: authorization.service.api.v1.RebacManagementService.ListRolePermissions:input_type -> authorization.service.api.v1.ListRolePermissionsRequest
+	20, // 23: authorization.service.api.v1.RebacManagementService.GrantRolePermissions:input_type -> authorization.service.api.v1.GrantRolePermissionsRequest
+	21, // 24: authorization.service.api.v1.RebacManagementService.RevokeRolePermissions:input_type -> authorization.service.api.v1.RevokeRolePermissionsRequest
+	17, // 25: authorization.service.api.v1.RebacManagementService.ListUserPermissions:input_type -> authorization.service.api.v1.ListUserPermissionsRequest
+	22, // 26: authorization.service.api.v1.RebacManagementService.GrantUserPermissions:input_type -> authorization.service.api.v1.GrantUserPermissionsRequest
+	23, // 27: authorization.service.api.v1.RebacManagementService.RevokeUserPermissions:input_type -> authorization.service.api.v1.RevokeUserPermissionsRequest
+	18, // 28: authorization.service.api.v1.RebacManagementService.ListGroupPermissions:input_type -> authorization.service.api.v1.ListGroupPermissionsRequest
+	24, // 29: authorization.service.api.v1.RebacManagementService.ListUserRoles:input_type -> authorization.service.api.v1.ListUserRolesRequest
+	26, // 30: authorization.service.api.v1.RebacManagementService.AssignUserRole:input_type -> authorization.service.api.v1.AssignUserRoleRequest
+	28, // 31: authorization.service.api.v1.RebacManagementService.RemoveUserRole:input_type -> authorization.service.api.v1.RemoveRoleAssignmentRequest
+	25, // 32: authorization.service.api.v1.RebacManagementService.ListGroupRoles:input_type -> authorization.service.api.v1.ListGroupRolesRequest
+	27, // 33: authorization.service.api.v1.RebacManagementService.AssignGroupRole:input_type -> authorization.service.api.v1.AssignGroupRoleRequest
+	29, // 34: authorization.service.api.v1.RebacManagementService.RemoveGroupRole:input_type -> authorization.service.api.v1.RemoveGroupRoleAssignmentRequest
+	30, // 35: authorization.service.api.v1.RebacManagementService.GetOperation:input_type -> authorization.service.api.v1.GetOperationRequest
+	34, // 36: authorization.service.api.v1.RebacManagementService.ListRoleTypes:input_type -> authorization.service.api.v1.ListRoleTypesRequest
+	36, // 37: authorization.service.api.v1.RebacManagementService.GetRoleType:input_type -> authorization.service.api.v1.GetRoleTypeRequest
+	6,  // 38: authorization.service.api.v1.RebacManagementService.ListRoles:output_type -> authorization.service.api.v1.ListRolesResponse
+	8,  // 39: authorization.service.api.v1.RebacManagementService.GetRole:output_type -> authorization.service.api.v1.GetRoleResponse
+	15, // 40: authorization.service.api.v1.RebacManagementService.ListRoleUsers:output_type -> authorization.service.api.v1.ListRoleUsersResponse
+	10, // 41: authorization.service.api.v1.RebacManagementService.UpsertRole:output_type -> authorization.service.api.v1.UpsertRoleResponse
+	4,  // 42: authorization.service.api.v1.RebacManagementService.DeleteRole:output_type -> authorization.service.api.v1.MutationAccepted
+	13, // 43: authorization.service.api.v1.RebacManagementService.ListAvailablePermissions:output_type -> authorization.service.api.v1.ListAvailablePermissionsResponse
+	19, // 44: authorization.service.api.v1.RebacManagementService.ListRolePermissions:output_type -> authorization.service.api.v1.ListManagementPermissionsResponse
+	4,  // 45: authorization.service.api.v1.RebacManagementService.GrantRolePermissions:output_type -> authorization.service.api.v1.MutationAccepted
+	4,  // 46: authorization.service.api.v1.RebacManagementService.RevokeRolePermissions:output_type -> authorization.service.api.v1.MutationAccepted
+	19, // 47: authorization.service.api.v1.RebacManagementService.ListUserPermissions:output_type -> authorization.service.api.v1.ListManagementPermissionsResponse
+	4,  // 48: authorization.service.api.v1.RebacManagementService.GrantUserPermissions:output_type -> authorization.service.api.v1.MutationAccepted
+	4,  // 49: authorization.service.api.v1.RebacManagementService.RevokeUserPermissions:output_type -> authorization.service.api.v1.MutationAccepted
+	19, // 50: authorization.service.api.v1.RebacManagementService.ListGroupPermissions:output_type -> authorization.service.api.v1.ListManagementPermissionsResponse
+	6,  // 51: authorization.service.api.v1.RebacManagementService.ListUserRoles:output_type -> authorization.service.api.v1.ListRolesResponse
+	4,  // 52: authorization.service.api.v1.RebacManagementService.AssignUserRole:output_type -> authorization.service.api.v1.MutationAccepted
+	4,  // 53: authorization.service.api.v1.RebacManagementService.RemoveUserRole:output_type -> authorization.service.api.v1.MutationAccepted
+	6,  // 54: authorization.service.api.v1.RebacManagementService.ListGroupRoles:output_type -> authorization.service.api.v1.ListRolesResponse
+	4,  // 55: authorization.service.api.v1.RebacManagementService.AssignGroupRole:output_type -> authorization.service.api.v1.MutationAccepted
+	4,  // 56: authorization.service.api.v1.RebacManagementService.RemoveGroupRole:output_type -> authorization.service.api.v1.MutationAccepted
+	31, // 57: authorization.service.api.v1.RebacManagementService.GetOperation:output_type -> authorization.service.api.v1.GetOperationResponse
+	35, // 58: authorization.service.api.v1.RebacManagementService.ListRoleTypes:output_type -> authorization.service.api.v1.ListRoleTypesResponse
+	37, // 59: authorization.service.api.v1.RebacManagementService.GetRoleType:output_type -> authorization.service.api.v1.GetRoleTypeResponse
+	38, // [38:60] is the sub-list for method output_type
+	16, // [16:38] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_v1_management_proto_init() }
@@ -2389,7 +2764,7 @@ func file_v1_management_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_v1_management_proto_rawDesc), len(file_v1_management_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   32,
+			NumMessages:   38,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

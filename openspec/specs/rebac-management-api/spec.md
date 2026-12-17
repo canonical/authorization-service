@@ -126,7 +126,7 @@ Every asynchronous management mutation SHALL accept an `Idempotency-Key` header 
 - **THEN** `serve` rejects the request with HTTP `409 Conflict` / gRPC `AlreadyExists` and leaves the original operation unchanged
 
 ### Requirement: Role Lifecycle Management
-The service SHALL expose `GET /api/v1/roles`, `GET /api/v1/roles/{role_id}`, `PUT /api/v1/roles/{role_id}`, and `DELETE /api/v1/roles/{role_id}` within the target `tenant`. Reads SHALL require tenant read access, mutations SHALL require `can_edit` on `tenant:{tenant}` (or `assignee` on `role:admin` when `tenant == ""`), and `DELETE` SHALL soft-delete the role immediately and enqueue asynchronous cleanup.
+The service SHALL expose `GET /api/v1/roles`, `GET /api/v1/roles/{role_id}`, `PUT /api/v1/roles/{role_id}`, and `DELETE /api/v1/roles/{role_id}` within `tenant`. Reads require tenant read access; mutations require `can_edit` on `tenant:{tenant}` (or `assignee` on `role:admin` when `tenant == ""`). `DELETE` SHALL soft-delete non-system roles immediately with async cleanup and reject system roles (`is_system = true`) with HTTP `400`/`FailedPrecondition`.
 
 #### Scenario: Upserting and reading a role
 - **WHEN** an authorized caller sends `PUT /api/v1/roles/{role_id}` with a canonical UUID `role_id` and non-empty `name`
@@ -137,7 +137,7 @@ The service SHALL expose `GET /api/v1/roles`, `GET /api/v1/roles/{role_id}`, `PU
 - **THEN** `serve` rejects the request with HTTP `409 Conflict` / gRPC `AlreadyExists`
 
 #### Scenario: Allowing identical role names in different tenants
-- **WHEN** tenant `A` and tenant `B` each create a role named `editor` with distinct UUIDs
+- **WHEN** tenant `A` and tenant `B` each create a custom role named `support-agent` with distinct UUIDs
 - **THEN** `serve` stores both roles without conflict and `GET /api/v1/roles` for each tenant returns only that tenant's roles using cursor pagination
 
 #### Scenario: Denying role mutation by unauthorized caller

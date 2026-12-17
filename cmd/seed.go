@@ -62,46 +62,36 @@ func runSeedCmd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	ctx := cmd.Context()
 	logger := cfg.Logging.SetupLogger(cfg.Telemetry.ServiceName, version.Version)
-	logger.Info("Starting database seed command")
+	logger.InfoContext(ctx, "Starting database seed command")
 
-	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(cmd.Context(), logger)
+	tracer, tracerShutdown, err := cfg.Telemetry.SetupTelemetry(ctx, logger)
 	if err != nil {
 		return fmt.Errorf("telemetry setup failed: %w", err)
 	}
 
-	logger.Info("Scanning for embedded route rules")
+	logger.InfoContext(ctx, "Scanning for embedded route rules")
 	seedFiles, err := ruleservice.LoadSeedFilesFromFS(model.ModelFS, "services")
 	if err != nil {
-		logger.Error("Failed to scan embedded filesystem for rules.yaml files", "error", err)
+		logger.ErrorContext(ctx, "Failed to scan embedded filesystem for rules.yaml files", "error", err)
 		return err
 	}
 
 	if len(seedFiles) == 0 {
-		logger.Info("No rules.yaml files found to seed")
+		logger.InfoContext(ctx, "No rules.yaml files found to seed")
 		return nil
 	}
 
+	if err := ruleservice.ValidateCrossFileBackfillOwnership(seedFiles); err != nil {
+		logger.ErrorContext(ctx, "Cross-file backfill ownership validation failed", "error", err)
+		return err
+	}
+
 	// Initialize Postgres Client manually to avoid needing other services (like Valkey/OpenFGA) to be online.
-	pgClient, err := postgres.NewClient(
-		postgres.Config{
-			Host:            cfg.Postgres.Host,
-			Port:            cfg.Postgres.Port,
-			User:            cfg.Postgres.User,
-			Password:        cfg.Postgres.Password,
-			DBName:          cfg.Postgres.DBName,
-			SSLMode:         cfg.Postgres.SSLMode,
-			MaxOpenConns:    cfg.Postgres.MaxOpenConns,
-			MaxIdleConns:    cfg.Postgres.MaxIdleConns,
-			ConnMaxLifetime: cfg.Postgres.ConnMaxLifetime,
-			ConnMaxIdleTime: cfg.Postgres.ConnMaxIdleTime,
-			ConnectTimeout:  cfg.Postgres.ConnectTimeout,
-		},
-		logger,
-		tracer,
-	)
+	pgClient, err := postgres.NewClient(cfg.Postgres.ToClientConfig(), logger, tracer)
 	if err != nil {
-		logger.Error("Failed to initialize database client", "error", err)
+		logger.ErrorContext(ctx, "Failed to initialize database client", "error", err)
 		return fmt.Errorf("postgres client initialization failed: %w", err)
 	}
 	defer pgClient.Close()
@@ -110,28 +100,18 @@ func runSeedCmd(cmd *cobra.Command, args []string) error {
 	repo := repository.NewPostgresRuleRepository(pgClient, nil)
 	seeder := ruleservice.NewRuleSeeder(pgClient, repo)
 
-	var succeeded, skipped, failed int
-	for _, sf := range seedFiles {
-		logger.Info("Processing rules file", "path", sf.FilePath, "service", sf.Service, "revision", sf.Revision)
-
-		inserted, isSkipped, err := seeder.SeedService(cmd.Context(), sf)
-		if err != nil {
-			logger.Error("Failed to seed service", "service", sf.Service, "path", sf.FilePath, "error", err)
-			failed++
-			// Fail completely if any file fails validation or execution, rollback is handled per-service
-			return fmt.Errorf("seeding failed for service %s: %w", sf.Service, err)
-		}
-
-		if isSkipped {
-			logger.Info("Skipped seeding service (current or newer revision already exists in DB)", "service", sf.Service, "revision", sf.Revision)
-			skipped++
-		} else if inserted {
-			logger.Info("Successfully seeded service", "service", sf.Service, "revision", sf.Revision)
-			succeeded++
-		}
+	// Reconcile the full embedded catalog atomically in one transaction and
+	// prune role_type_mappings for any service whose rules.yaml was removed.
+	result, err := seeder.SeedAll(ctx, seedFiles)
+	if err != nil {
+		logger.ErrorContext(ctx, "Database seeding transaction failed", "total_files", len(seedFiles), "error", err)
+		return fmt.Errorf("seeding failed: %w", err)
 	}
 
-	logger.Info("Database seeding run completed", "total_files", len(seedFiles), "succeeded", succeeded, "skipped", skipped, "failed", failed)
+	logger.InfoContext(ctx, "Database seeding run completed",
+		"total_files", len(seedFiles),
+		"succeeded", result.Succeeded,
+		"skipped", result.Skipped)
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.Server.GracefulShutdownTimeout)
 	defer shutdownCancel()
