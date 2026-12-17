@@ -8,9 +8,9 @@ Provides deterministic, offline validation for Authorization-service's modular O
 - **Non-goals**: Runtime OpenFGA tuple evaluation, dynamic gRPC ingestion of route rules, or modifying database schemas.
 - **Key Decisions**:
   - Mirror the existing `seed` / `seed validate` / `seed --dry-run` UX by adding `authz validate` and `authz write-model --dry-run` rather than introducing a separate top-level command group.
-  - Support both 2-segment (`<serviceSlug>/<type>`) and 3-segment multitenant (`<tenant>/<serviceSlug>/<type>`) scoped resource types alongside unscoped global types, falling back to `<serviceSlug>/<type>` during OpenFGA model cross-checks when a tenant prefix is present.
+  - Support 2-segment (`<serviceSlug>/<type>`) scoped resource types alongside unscoped global types. Three-segment multitenant types are no longer accepted after removal of multitenancy (#154).
   - Collect and report all validation issues across orphan `.fga` detection, route rules loading/validation, and cross-checks rather than failing on the first error (model compilation errors stop early because cross-checking requires a compiled model).
-- **Backward Compatibility**: All existing `seed validate` and `seed --dry-run` invocations remain supported and automatically inherit the stricter `rules.yaml` checks (whitespace and scoped namespace alignment). All existing embedded models and `rules.yaml` files remain valid.
+- **Backward Compatibility**: All existing `seed validate` and `seed --dry-run` invocations remain supported and automatically inherit the stricter `rules.yaml` checks (whitespace and scoped namespace alignment). All existing embedded models and `rules.yaml` files remain valid. Three-segment multitenant resource types are no longer accepted.
 
 ## Requirements
 
@@ -60,16 +60,16 @@ The route rules validator (shared by `seed validate`, `seed --dry-run`, `authz v
 - **WHEN** a tuple in a service with `service: support` declares `objectResourceType: support/feature`
 - **THEN** namespace scoping validation accepts the type
 
-#### Scenario: Accepting 3-segment multitenant scoped resource types matching service slug
-- **WHEN** a tuple in a service with `service: support` declares `objectResourceType: tenantX/support/feature` with non-empty tenant and type segments
-- **THEN** namespace scoping validation accepts the type
+#### Scenario: Rejecting 3-segment multitenant scoped resource types
+- **WHEN** a tuple in a service with `service: support` declares `objectResourceType: tenantX/support/feature`
+- **THEN** namespace scoping validation rejects the type as unsupported (must be `<type>` or `<service>/<type>`)
 
 #### Scenario: Rejecting cross-service scoped resource types
-- **WHEN** a tuple in a service with `service: support` declares `objectResourceType: billing/invoice` or `tenantX/billing/invoice`
+- **WHEN** a tuple in a service with `service: support` declares `objectResourceType: billing/invoice`
 - **THEN** namespace scoping validation fails with an error stating that the scoped namespace `billing` does not match service `support`
 
 #### Scenario: Rejecting malformed scoped resource types
-- **WHEN** a tuple declares a resource type with empty segments or more than two `/` separators (e.g., `/feature`, `support/`, `a//b`, `a/b/c/d`)
+- **WHEN** a tuple declares a resource type with empty segments or more than one `/` separator (e.g., `/feature`, `support/`, `a//b`, `a/b/c`)
 - **THEN** namespace scoping validation fails with an error indicating a malformed resource type
 
 #### Scenario: Reporting multiple validation errors in a single pass
@@ -80,12 +80,16 @@ The route rules validator (shared by `seed validate`, `seed --dry-run`, `authz v
 When validating via `authz validate` or `authz write-model --dry-run`, the validator SHALL cross-check every tuple in every discovered `rules.yaml` against the compiled OpenFGA authorization model.
 
 #### Scenario: Validating existing types and relations across model and rules
-- **WHEN** every tuple's `userResourceType` and `objectResourceType` exist as type definitions in the compiled OpenFGA model and `permission` exists as a relation on `objectResourceType`
+- **WHEN** every tuple's `userResourceType` and `objectResourceType` exist as type definitions in the compiled OpenFGA model, `permission` exists as a relation on `objectResourceType`, and `userResourceType` is an allowed subject type for `permission`
 - **THEN** cross-validation succeeds
 
-#### Scenario: Resolving 3-segment multitenant type against OpenFGA model
-- **WHEN** a tuple declares a 3-segment `objectResourceType` `<tenant>/<serviceSlug>/<type>` and the compiled OpenFGA model defines `<serviceSlug>/<type>` (without the tenant prefix)
-- **THEN** cross-validation checks literal `<tenant>/<serviceSlug>/<type>` first and falls back to `<serviceSlug>/<type>` before checking the relation
+#### Scenario: Rejecting disallowed userResourceType for permission
+- **WHEN** a tuple references a `userResourceType` that is not an allowed subject type resolved from the compiled OpenFGA model for `permission` on `objectResourceType`
+- **THEN** cross-validation fails with an error identifying the file, rule, tuple, user type, permission, and object type
+
+#### Scenario: Rejecting 3-segment multitenant type
+- **WHEN** a tuple declares a 3-segment `objectResourceType` `<tenant>/<serviceSlug>/<type>`
+- **THEN** cross-validation rejects the type as unsupported (multitenancy removed in #154)
 
 #### Scenario: Rejecting unknown objectResourceType in rules.yaml
 - **WHEN** a tuple references an `objectResourceType` that does not exist in the compiled OpenFGA model

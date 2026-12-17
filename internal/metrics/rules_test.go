@@ -22,25 +22,26 @@ func TestRuleIngestRecorder(t *testing.T) {
 	families, err := reg.Gather()
 	require.NoError(t, err)
 
-	var foundTotal, foundDuration bool
+	totalByResult := make(map[string]float64)
+	durationCountByResult := make(map[string]uint64)
 	for _, mf := range families {
 		switch mf.GetName() {
 		case "authz_rule_ingest_total":
-			foundTotal = true
 			require.Len(t, mf.GetMetric(), 2)
 			for _, metric := range mf.GetMetric() {
 				require.Len(t, metric.GetLabel(), 1)
 				assert.Equal(t, "result", metric.GetLabel()[0].GetName())
+				totalByResult[metric.GetLabel()[0].GetValue()] = metric.GetCounter().GetValue()
 			}
 		case "authz_rule_ingest_duration_seconds":
-			foundDuration = true
 			require.Len(t, mf.GetMetric(), 2)
 			for _, metric := range mf.GetMetric() {
 				require.Len(t, metric.GetLabel(), 1)
 				assert.Equal(t, "result", metric.GetLabel()[0].GetName())
+				durationCountByResult[metric.GetLabel()[0].GetValue()] = metric.GetHistogram().GetSampleCount()
 			}
 		}
 	}
-	assert.True(t, foundTotal, "authz_rule_ingest_total should be registered")
-	assert.True(t, foundDuration, "authz_rule_ingest_duration_seconds should be registered")
+	assert.Equal(t, map[string]float64{"applied": 1, "skipped": 1}, totalByResult)
+	assert.Equal(t, map[string]uint64{"applied": 1, "skipped": 1}, durationCountByResult)
 }

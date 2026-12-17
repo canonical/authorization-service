@@ -4,16 +4,15 @@
 
 See `proposal.md` - Why. The `serve` process already hosts internal gRPC services. It also has STS and OpenFGA machinery for Envoy external authorization. Phase 1 deliberately does not reuse that machinery for rule ingestion.
 
-The deployment manager is the sole intended dynamic writer. It reaches the Kubernetes Service through a private, access-controlled network path. Callers do not present application credentials. The deployment controls which clients can reach the endpoint.
+An operator or Juju charm action/relation runs the `authz rules` CLI inside the pod (with `GRPCRoute` disabled and no public ingress). Callers do not present application credentials. Because `RuleIngestionService` shares port `9091` with Envoy `ext_authz` in phase 1, any workload that can reach port `9091` can call the service.
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- Expose validated, rollforward-only rule ingestion and retrieval on the private gRPC endpoint.
-- Make the deployment network boundary the only access-control mechanism in phase 1.
-- Keep existing ext_authz, permission-ingestion, worker, and seed behavior unchanged.
-- Keep the CLI usable by operators that have network access, without credential distribution.
+- Expose validated, rollforward-only rule ingestion and retrieval on the internal gRPC endpoint.
+- Keep phase 1 credential-free for operators and Juju charm actions/relations running the CLI in the pod, with `GRPCRoute` disabled.
+- Keep existing ext_authz, permission-ingestion, worker, and seed behavior unchanged (except rejecting 3-segment multitenant types and enforcing model-driven subject types in validation).
 - Record enough request information for operations without inventing a caller identity.
 
 **Non-Goals:**
@@ -28,9 +27,9 @@ The deployment manager is the sole intended dynamic writer. It reaches the Kuber
 
 ```mermaid
 flowchart LR
-    DM[Deployment Manager] -->|gRPC over private network<br/>no application credentials| GRPC[RuleIngestionService]
+    CLI[CLI in pod / Juju action] -->|gRPC on internal :9091<br/>no application credentials| GRPC[RuleIngestionService]
     GRPC -->|validate syntax and namespace| V[Validation]
-    GRPC -->|read type and relation definitions| FGA[(OpenFGA)]
+    GRPC -->|read type, relation, and rewrite definitions| FGA[(OpenFGA)]
     GRPC -->|transactional upsert and rollforward| PG[(PostgreSQL)]
     GRPC -->|structured result logs and metrics| OBS[Observability]
 ```
@@ -42,26 +41,28 @@ OpenFGA is read only for live-model validation. Rule ingestion does not send aut
 ### 1. Service Definition: Standalone Proto Without REST Bindings
 
 - **Decision**: Define `RuleIngestionService` in a new `api/proto/v1/rules.proto` with no `google.api.http` annotations. Register it only on the internal gRPC server in `server/grpc/server.go`. Do not register it in `server/rest/gateway.go`.
-- **Rationale**: The deployment manager uses gRPC. REST exposure would add an unintended public attack surface.
+- **Rationale**: The CLI and internal gRPC clients use gRPC. REST exposure would add an unintended public attack surface.
 - **Alternatives considered**:
   - Add the RPCs to `AuthorizationService`. Rejected because it couples route-rule administration to the ext_authz service and its generated gateway.
   - Add REST annotations. Rejected because no REST consumer exists.
-- **Generated artifacts**: `generate_unbound_methods=true` can still produce gateway stubs and OpenAPI entries for a proto without annotations. Commit the complete `make protogen` output, or explicitly exclude this proto from those plugins. Verify that the REST gateway returns 404 for both RPCs.
+- **Generated artifacts**: `rules.proto` has no `google.api.http` options and `buf.gen.yaml` disables `generate_unbound_methods`, so `make protogen` generates `api/v1/rules.pb.go` and `api/v1/rules_grpc.pb.go` without `rules.pb.gw.go`. Verify that the REST gateway returns 404 for both RPCs.
 
-### 2. Access Control: Deployment Network Boundary Only
+### 2. Access Control: Shared Internal Listener and Accepted Phase 1 Exposure
 
 - **Decision**:
   - Do not require or evaluate application credentials for `IngestServiceRules` or `GetServiceRules`.
   - Do not call STS, the OIDC verifier, or OpenFGA authorization checks for rule ingestion.
-  - Expose `RuleIngestionService` on the existing internal gRPC server address/port alongside Envoy `ext_authz` in phase 1; application-level authorization will be added in a subsequent phase.
-  - Allow any caller that reaches the internal gRPC endpoint to manage rules for any service slug. Do not add public ingress or REST routes.
-  - Make the deployment manager responsible for path partitioning across services. The service does not reject a rule only because another service uses the same path.
-- **Rationale**: The deployment manager is the sole dynamic writer. It must first obtain access to the Kubernetes cluster and the private Service. This model avoids coupling the first delivery to an unresolved identity and authorization design.
+  - Expose `RuleIngestionService` on the existing internal gRPC listener (`0.0.0.0:9091`) alongside Envoy `ext_authz` (`Check`) in phase 1; application-level authorization will be added in a subsequent phase.
+  - Disable `GRPCRoute` and do not add public ingress or REST routes.
+  - Allow any caller that reaches the internal gRPC port `9091` to manage rules for any service slug.
+  - Make the operator/deployment manager responsible for path partitioning across services. The service does not reject a rule only because another service uses the same path.
+- **Rationale**: In phase 1, the `authz rules` CLI runs inside the pod (from a Juju action or relation) and `GRPCRoute` is disabled. Keeping the shared listener avoids adding a separate port or coupling phase 1 to an unresolved identity and authorization design.
 - **Alternatives considered**:
-  - STS authentication plus OpenFGA `can_manage_rules` or `role:admin`: rejected for phase 1. It requires caller identities, grants, and rollout steps before the deployment manager can write. It also mixes service administration with user and tenant identity.
+  - Separate `127.0.0.1` listener: deferred; acceptable to share `:9091` in phase 1 until application-level authorization is added.
+  - STS authentication plus OpenFGA `can_manage_rules` or `role:admin`: rejected for phase 1. It requires caller identities, grants, and rollout steps before dynamic ingestion can run.
   - Juju integration credentials: deferred to phase 2. The relation and credential model does not exist yet.
   - A shared static token: rejected. It still requires application credential distribution and rotation, and it does not identify the caller.
-- **Consequences**: Any caller that reaches the endpoint can read and replace every service's rules. Syntax, namespace, live-model validation, and default rollforward checks protect against malformed and stale writes. They do not protect against a malicious caller with network access.
+- **Consequences (accepted phase 1 exposure)**: Because `RuleIngestionService` shares port `9091` with `ext_authz` and gRPC reflection is enabled unconditionally, **any workload that can reach port `9091` (including Envoy sidecars, gateways, or applications that receive the internal gRPC address) can list the service, read every service's rules via `GetServiceRules`, and replace or overwrite any service's rules (including with `force: true`) to open or deny routes**. The team accepts this exposure for phase 1 while `GRPCRoute` remains disabled. Syntax, namespace, live-model validation, and default rollforward checks protect against malformed and stale writes, not against a malicious workload with access to port `9091`.
 
 ### 3. Rollforward Revision Comparison and Forced Overwrite
 
@@ -73,7 +74,7 @@ OpenFGA is read only for live-model validation. Rule ingestion does not send aut
 - **Alternatives considered**:
   - Last-write-wins with timestamps. Rejected because clock skew and retries can overwrite newer rules.
   - A writer-ownership column that limits force to seed-written rules. Rejected because it adds schema and policy for an admin-only setup. `force` overwrites whatever is active, including another dynamic writer.
-- **Writer coexistence**: The deployment manager is the sole dynamic writer. The `seed` command remains the deployment-time writer. A higher seed revision can replace dynamic rules. The deployment manager can use `force` to take precedence. Document both behaviors in `authz/model/services/README.md`.
+- **Writer coexistence**: The deployment manager is the sole dynamic writer. The `seed` command remains the deployment-time writer. A higher seed revision can replace dynamic rules. The deployment manager can use `force` to take precedence. `seed` skips any service whose file revision is equal to or lower than the stored revision without comparing content; ingestion rejects a same-revision content change with `FailedPrecondition`. Document both behaviors in `authz/model/services/README.md`.
 
 ### 4. Validation: Reuse Existing Seed Validation and Live Model Check
 
@@ -94,7 +95,7 @@ OpenFGA is read only for live-model validation. Rule ingestion does not send aut
   - Identify both service slugs and rule indexes or match templates.
   - Apply the rule set even when warnings exist.
 - **Rationale**: The deployment manager owns path partitioning, but operators need visibility into likely conflicts. The existing static-prefix and segment-count metadata catches common template and wildcard conflicts without a regex-intersection engine.
-- **Deterministic tie-breaking**: Because overlapping rules remain allowed, `FindCandidates` orders candidate rules by `segment_count DESC, priority ASC, length(static_prefix) DESC, s.slug ASC, r.match ASC, r.id ASC`. Re-ingesting colliding rules (which generates new random UUIDs) never flips the winning rule, and literal paths beat parameterized paths at equal segment count and priority.
+- **Deterministic tie-breaking**: Because overlapping rules remain allowed, `FindCandidates` orders candidate rules by `segment_count DESC, priority ASC, length(static_prefix) DESC, s.slug ASC, CASE WHEN r.match LIKE '%**' THEN 1 ELSE 0 END ASC, r.match ASC, r.id ASC`. Re-ingesting colliding rules (which generates new random UUIDs) never flips the winning rule, literal paths beat parameterized paths at equal segment count and priority, and parameterized paths beat terminal `**` catch-alls.
 - **False positives**: The static-prefix check can warn when the final path expressions do not overlap. Treat warnings as advisory. Do not reject.
 - **Alternatives considered**:
   - Reject overlapping rules (or add a unique index on `(method, match, priority)`). Rejected because it prevents zero-downtime route handoff between services and still leaves template/wildcard/literal collisions needing deterministic ordering.
@@ -156,8 +157,9 @@ ALTER TABLE authorization_rule ADD COLUMN match TEXT NOT NULL DEFAULT '';
 | OpenFGA read fails during validation | Return `Internal`. Do not mutate state. |
 | Syntax or namespace violation | Return `InvalidArgument` with all violations. Do not mutate state. |
 | Live model does not contain a type or permission | Return `InvalidArgument` with violations. Do not mutate state. |
-| Stale revision | Return `FailedPrecondition` with `SKIPPED`. Keep active rules. |
-| Equal revision, different content | Return `FailedPrecondition` with `REJECTED_SAME_REVISION`. Keep active rules. |
+| Stale revision (incoming older) | Return OK with status `SKIPPED`. Keep active rules. |
+| Same revision, different content | Return `FailedPrecondition` with `REJECTED_SAME_REVISION` `ErrorInfo` detail. Keep active rules. |
+| Dry run (`dry_run = true`) | Store nothing. Return `SKIPPED` for older or identical active revisions (when `force` is false), `FailedPrecondition` (`REJECTED_SAME_REVISION`) for same-revision different content, or `VALIDATED` otherwise. |
 | Forced overwrite | Replace active rules regardless of revision. Return `APPLIED` and a `forced overwrite` warning. Validation still runs. |
 | Potential path overlap | Return warnings and apply the rule set. Never reject on overlap alone. |
 | Legacy row with empty `match` | `GetServiceRules` returns `FailedPrecondition`. Re-seed or re-apply the service rules. |
@@ -167,30 +169,31 @@ ALTER TABLE authorization_rule ADD COLUMN match TEXT NOT NULL DEFAULT '';
 
 ## Security Considerations
 
-- Network reachability is the only access-control boundary. The deployment must restrict it to the deployment manager. Do not expose the gRPC endpoint through public ingress or REST.
-- Any caller that reaches the endpoint can read and replace rules for every service. Treat every reachable client as a trusted rule administrator.
-- The deployment manager owns path partitioning across services. The service returns advisory warnings for likely conflicts. It does not reserve path prefixes or arbitrate conflicts.
-- Validation and rollforward protect against accidents. They do not stop a malicious caller that has network access.
+- **Accepted Phase 1 exposure**: `RuleIngestionService` shares the internal gRPC port `9091` with Envoy `ext_authz` (`Check`), and gRPC reflection is enabled unconditionally. Any workload that can reach port `9091` (including Envoy sidecars, gateways, or applications receiving the internal gRPC address) can list the service, read every service's rules, and replace any service's rules (including with `force: true`) to open or deny routes.
+- Do not expose port `9091` through `GRPCRoute`, public ingress, or REST. Keep `GRPCRoute` disabled in phase 1.
+- The intended phase 1 caller is the `authz rules` CLI run inside the pod (from a Juju action or relation) or a trusted operator on the internal network.
+- The operator/deployment manager owns path partitioning across services. The service returns advisory warnings (capped at 50) for likely conflicts and does not reserve path prefixes or arbitrate conflicts.
+- Validation and rollforward protect against accidents. They do not stop a malicious workload that can reach port `9091`.
 - `force` lets any reachable caller replace the active rule set, including seed-written rules. Use it deliberately.
-- Phase 1 assumes an admin-only setup. It has no verified caller identity or audit trail. Use request ID and peer address for operational correlation.
+- Phase 1 assumes a trusted-operator setup. It has no verified caller identity or audit trail. Use `request_id` and peer address for operational correlation.
 - OpenFGA access is read-only for model validation. Rule ingestion adds no authorization checks and no `can_manage_rules` relation.
-- Phase 1 has no TLS. Use a private network path only. Do not expose the endpoint across an untrusted network.
+- Phase 1 has no TLS. Use a private network path or localhost inside the pod only. Do not expose the endpoint across an untrusted network.
 
 ## Performance, Observability, and Scalability
 
-- Each ingestion performs one OpenFGA model read, one transaction, and a bounded set of inserts. Rule count bounds transaction size.
+- Each ingestion performs one OpenFGA model read, one transaction, and a bounded set of inserts (max 1000 rules per request). Rule count bounds transaction size.
 - The row lock serializes writers for one service only. Different services can ingest concurrently.
-- Metrics: `authz_rule_ingest_total{result}`, plus the existing gRPC server metrics. The metric has no caller-controlled labels.
+- Metrics: `authz_rule_ingest_total{result}` and `authz_rule_ingest_duration_seconds{result}`, plus the existing gRPC server metrics. The metric has no caller-controlled labels.
 - Logs include `request_id`, `service`, `revision`, `result`, `warning_count`, and `peer`. They exclude caller subject, complete rule payloads, tokens, and cookies.
 - `GetServiceRules` reads the active rule set by service slug and is read-only.
 
 ## Migration Plan
 
 1. Run `migrate up` to add `authorization_rule.match`.
-2. Establish the private network path from the deployment manager to the Kubernetes Service. Verify that no public ingress or REST route exposes rule ingestion. Do not route the endpoint across an untrusted network.
+2. Verify that `GRPCRoute` is disabled and no public ingress or REST route exposes rule ingestion. Do not route port `9091` across an untrusted network.
 3. Deploy the service with the new gRPC endpoint.
 4. Re-seed or re-apply services that have legacy rows with an empty `match`.
-5. Verify that a request without credentials succeeds from the deployment manager, overlap warnings appear for a known conflict, `force` overwrites seed-written rules, and the REST gateway returns 404 for both RPCs.
+5. Verify that `authz rules apply` / `authz rules get` succeed inside the pod without credentials, overlap warnings appear for a known conflict, `force` overwrites seed-written rules, and the REST gateway returns 404 for both RPCs.
 6. Roll back by redeploying the previous image. The additive columns remain safe. Re-seed the previous embedded rules if required.
 
 ## Open Questions

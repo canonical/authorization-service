@@ -82,6 +82,13 @@ func TestGateway_RuleIngestionNotExposed(t *testing.T) {
 	gw, err := NewGateway(stubServerConfig{addr: "127.0.0.1:0"}, metrics.NewRegistry(), logger)
 	require.NoError(t, err)
 
+	// NewGateway registers only /healthz; service handlers are added in Start().
+	// Verify /healthz is reachable as a control.
+	healthReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	healthRec := httptest.NewRecorder()
+	gw.server.Handler.ServeHTTP(healthRec, healthReq)
+	assert.Equal(t, http.StatusOK, healthRec.Code, "/healthz")
+
 	paths := []string{
 		"/authorization.service.api.v1.RuleIngestionService/IngestServiceRules",
 		"/authorization.service.api.v1.RuleIngestionService/GetServiceRules",

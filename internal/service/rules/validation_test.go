@@ -64,7 +64,7 @@ func TestCrossValidateRulesWithTypeRelations_DoesNotDuplicateSyntaxChecks(t *tes
 
 	validateErr := ValidateSeedFile(sf)
 	require.Error(t, validateErr)
-	crossErr := CrossValidateRulesWithTypeRelations(typeRelations, []rules.SeedFile{sf})
+	crossErr := CrossValidateRulesWithTypeRelations(typeRelations, nil, []rules.SeedFile{sf})
 	require.Error(t, crossErr)
 
 	var validateVE, crossVE *ValidationErrors
@@ -73,4 +73,95 @@ func TestCrossValidateRulesWithTypeRelations_DoesNotDuplicateSyntaxChecks(t *tes
 	assert.Len(t, validateVE.Errors, 1)
 	assert.Len(t, crossVE.Errors, 1)
 	assert.Contains(t, crossVE.Errors[0].Error(), "permission")
+}
+
+func TestCrossValidateRulesWithTypeRelations_ModelDrivenSubjectType(t *testing.T) {
+	typeRelations := map[string]map[string]struct{}{
+		"user":            {},
+		"group":           {},
+		"role":            {"assignee": {}},
+		"support/feature": {"can_access": {}, "bare_role": {}},
+	}
+	allowedSubjects := map[string]map[string]map[string]struct{}{
+		"support/feature": {
+			"can_access": {"user": {}},
+			"bare_role":  {"role": {}},
+		},
+	}
+
+	t.Run("accepts allowed user subject type", func(t *testing.T) {
+		sf := rules.SeedFile{
+			Version: "1", Service: "support", Revision: "1.0.0",
+			Rules: []rules.SeedRule{{
+				Method: "GET", Match: "/support/api", Priority: 1,
+				Tuples: []rules.SeedTuple{{
+					UserResourceType: "user", Permission: "can_access",
+					ObjectResourceType: "support/feature", ObjectResourceId: "kb",
+				}},
+			}},
+		}
+		assert.NoError(t, CrossValidateRulesWithTypeRelations(typeRelations, allowedSubjects, []rules.SeedFile{sf}))
+	})
+
+	t.Run("rejects disallowed group subject type", func(t *testing.T) {
+		sf := rules.SeedFile{
+			Version: "1", Service: "support", Revision: "1.0.0",
+			Rules: []rules.SeedRule{{
+				Method: "GET", Match: "/support/api", Priority: 1,
+				Tuples: []rules.SeedTuple{{
+					UserResourceType: "group", Permission: "can_access",
+					ObjectResourceType: "support/feature", ObjectResourceId: "kb",
+				}},
+			}},
+		}
+		crossErr := CrossValidateRulesWithTypeRelations(typeRelations, allowedSubjects, []rules.SeedFile{sf})
+		require.Error(t, crossErr)
+		var crossVE *ValidationErrors
+		require.ErrorAs(t, crossErr, &crossVE)
+		assert.Contains(t, crossVE.Errors[0].Error(), `userResourceType "group" is not an allowed subject type for permission "can_access" on type "support/feature"`)
+	})
+
+	t.Run("rejects user subject type on relation that only accepts bare role", func(t *testing.T) {
+		sf := rules.SeedFile{
+			Version: "1", Service: "support", Revision: "1.0.0",
+			Rules: []rules.SeedRule{{
+				Method: "GET", Match: "/support/api", Priority: 1,
+				Tuples: []rules.SeedTuple{{
+					UserResourceType: "user", Permission: "bare_role",
+					ObjectResourceType: "support/feature", ObjectResourceId: "kb",
+				}},
+			}},
+		}
+		crossErr := CrossValidateRulesWithTypeRelations(typeRelations, allowedSubjects, []rules.SeedFile{sf})
+		require.Error(t, crossErr)
+		assert.ErrorContains(t, crossErr, `userResourceType "user" is not an allowed subject type for permission "bare_role" on type "support/feature"`)
+	})
+}
+
+func TestCrossValidateRulesWithTypeRelations_Rejects3SegmentType(t *testing.T) {
+	typeRelations := map[string]map[string]struct{}{
+		"user":            {},
+		"support/feature": {"can_access": {}},
+	}
+	sf := rules.SeedFile{
+		Version:  "1",
+		Service:  "support",
+		Revision: "1.0.0",
+		Rules: []rules.SeedRule{
+			{
+				Method:   "GET",
+				Match:    "/support/api",
+				Priority: 1,
+				Tuples: []rules.SeedTuple{
+					{UserResourceType: "user", Permission: "can_access", ObjectResourceType: "tenantX/support/feature", ObjectResourceId: "kb"},
+				},
+			},
+		},
+	}
+
+	crossErr := CrossValidateRulesWithTypeRelations(typeRelations, nil, []rules.SeedFile{sf})
+	require.Error(t, crossErr)
+	var crossVE *ValidationErrors
+	require.ErrorAs(t, crossErr, &crossVE)
+	assert.Contains(t, crossVE.Errors[0].Error(), "is not defined in the OpenFGA model")
 }

@@ -72,3 +72,22 @@ func TestDetectPathOverlaps(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectPathOverlaps_TruncatesAtMaxWarnings(t *testing.T) {
+	incoming := []rules.SeedRule{{Method: "GET", Match: "/{p1}/**"}}
+	active := make([]rules.RuleMetadata, MaxOverlapWarnings+7)
+	for i := range active {
+		active[i] = rules.RuleMetadata{
+			ServiceSlug:  "hook-service",
+			RuleIndex:    i,
+			Method:       "GET",
+			Match:        "/api/v1/item",
+			StaticPrefix: "/api/v1/item",
+			SegmentCount: 3,
+		}
+	}
+
+	warnings := DetectPathOverlaps(incoming, active)
+	require.Len(t, warnings, MaxOverlapWarnings+1)
+	assert.Equal(t, "overlap warnings truncated: 7 additional overlap(s) omitted", warnings[MaxOverlapWarnings])
+}

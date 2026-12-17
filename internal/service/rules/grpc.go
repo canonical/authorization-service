@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	openfgasdk "github.com/openfga/go-sdk"
 	"github.com/openfga/go-sdk/client"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
@@ -22,11 +23,18 @@ import (
 	rulesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 	"github.com/canonical/authorization-service/internal/integration/postgres"
+	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/model/rules"
 	"github.com/canonical/authorization-service/internal/repository"
 )
 
-const defaultExternalTimeout = 10 * time.Second
+const (
+	defaultExternalTimeout = 10 * time.Second
+	// MaxRulesPerRequest caps the number of route rules accepted in a single
+	// IngestServiceRules call to bound validation and overlap-check work.
+	MaxRulesPerRequest = 1000
+	errorInfoDomain    = "authorization-service.canonical.com"
+)
 
 // Compile-time check.
 var _ rulesv1.RuleIngestionServiceServer = (*RuleIngestionServer)(nil)
@@ -36,8 +44,8 @@ type noopRuleIngestMetrics struct{}
 func (noopRuleIngestMetrics) RecordRuleIngest(string, time.Duration) {}
 
 // RuleIngestionServer implements rulesv1.RuleIngestionServiceServer.
-// The deployment network is the access-control boundary. The server does not
-// authenticate or authorize callers.
+// Phase 1 runs on the shared internal gRPC listener without application
+// authentication or authorization; any workload reaching port 9091 can call it.
 type RuleIngestionServer struct {
 	rulesv1.UnimplementedRuleIngestionServiceServer
 
@@ -102,13 +110,22 @@ func (s *RuleIngestionServer) IngestServiceRules(
 		return nil, invalidArgumentWithViolations("service", fmt.Sprintf("service %s", err.Error()))
 	}
 
+	if len(req.GetRules()) > MaxRulesPerRequest {
+		resultLabel = "invalid"
+		msg := fmt.Sprintf("too many rules: %d exceeds maximum of %d", len(req.GetRules()), MaxRulesPerRequest)
+		s.logger.WarnContext(ctx, "Rejected rule ingestion exceeding max rule count",
+			"request_id", reqID, "service", serviceSlug, "rule_count", len(req.GetRules()),
+			"result", resultLabel, "peer", peerAddr)
+		return nil, invalidArgumentWithViolations("rules", msg)
+	}
+
 	seedFile := protoToSeedFile(req, serviceSlug)
 	var validationErrs []error
 	if err := ValidateSeedFile(seedFile); err != nil {
 		validationErrs = append(validationErrs, flattenErrors(err)...)
 	}
 
-	typeRelations, err := s.loadLiveTypeRelations(ctx)
+	typeRelations, allowedSubjects, err := s.loadLiveTypeRelations(ctx)
 	if err != nil {
 		s.logger.ErrorContext(ctx, "Failed to read live OpenFGA authorization model",
 			"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
@@ -116,7 +133,7 @@ func (s *RuleIngestionServer) IngestServiceRules(
 		return nil, status.Error(codes.Internal, "failed to read active authorization model")
 	}
 
-	if err := CrossValidateRulesWithTypeRelations(typeRelations, []rules.SeedFile{seedFile}); err != nil {
+	if err := CrossValidateRulesWithTypeRelations(typeRelations, allowedSubjects, []rules.SeedFile{seedFile}); err != nil {
 		validationErrs = append(validationErrs, flattenErrors(err)...)
 	}
 
@@ -144,6 +161,42 @@ func (s *RuleIngestionServer) IngestServiceRules(
 		}
 		if stored != nil {
 			activeRev = stored.Revision
+			if !req.GetForce() {
+				switch cmp := CompareRevision(seedFile.Revision, activeRev); {
+				case cmp < 0:
+					resultLabel = "skipped"
+					s.logger.InfoContext(ctx, "Dry-run rule validation would skip (rollforward-only)",
+						"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+						"active_revision", activeRev, "result", resultLabel,
+						"warning_count", len(warnings), "peer", peerAddr)
+					return &rulesv1.IngestServiceRulesResponse{
+						Status:         rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED,
+						ActiveRevision: activeRev,
+						Warnings:       warnings,
+					}, nil
+				case cmp == 0:
+					if ruleSetsEqual(seedFile.Rules, stored.Rules) {
+						resultLabel = "skipped"
+						s.logger.InfoContext(ctx, "Dry-run rule validation would skip identical revision",
+							"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+							"active_revision", activeRev, "result", resultLabel,
+							"warning_count", len(warnings), "peer", peerAddr)
+						return &rulesv1.IngestServiceRulesResponse{
+							Status:         rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED,
+							ActiveRevision: activeRev,
+							Warnings:       warnings,
+						}, nil
+					}
+					resultLabel = "invalid"
+					s.logger.WarnContext(ctx, "Dry-run rejected same-revision rule ingestion with different content",
+						"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
+						"active_revision", activeRev, "result", resultLabel,
+						"warning_count", len(warnings), "peer", peerAddr)
+					return nil, sameRevisionConflictError(serviceSlug, activeRev)
+				}
+			} else if CompareRevision(seedFile.Revision, activeRev) <= 0 {
+				warnings = append(warnings, fmt.Sprintf("forced overwrite: replaced active revision %s", activeRev))
+			}
 		}
 		resultLabel = "validated"
 		s.logger.InfoContext(ctx, "Dry-run rule validation succeeded",
@@ -151,7 +204,7 @@ func (s *RuleIngestionServer) IngestServiceRules(
 			"active_revision", activeRev, "result", resultLabel,
 			"warning_count", len(warnings), "peer", peerAddr)
 		return &rulesv1.IngestServiceRulesResponse{
-			Status:         rulesv1.IngestStatus_INGEST_STATUS_VALIDATED,
+			Status:         rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_VALIDATED,
 			ActiveRevision: activeRev,
 			Warnings:       warnings,
 		}, nil
@@ -207,7 +260,7 @@ func (s *RuleIngestionServer) IngestServiceRules(
 				"active_revision", dbRevision, "result", resultLabel,
 				"warning_count", len(warnings), "peer", peerAddr)
 			return &rulesv1.IngestServiceRulesResponse{
-				Status:         rulesv1.IngestStatus_INGEST_STATUS_SKIPPED,
+				Status:         rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED,
 				ActiveRevision: dbRevision,
 				Warnings:       warnings,
 			}, nil
@@ -226,7 +279,7 @@ func (s *RuleIngestionServer) IngestServiceRules(
 					"active_revision", dbRevision, "result", resultLabel,
 					"warning_count", len(warnings), "peer", peerAddr)
 				return &rulesv1.IngestServiceRulesResponse{
-					Status:         rulesv1.IngestStatus_INGEST_STATUS_SKIPPED,
+					Status:         rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED,
 					ActiveRevision: dbRevision,
 					Warnings:       warnings,
 				}, nil
@@ -236,16 +289,11 @@ func (s *RuleIngestionServer) IngestServiceRules(
 				"request_id", reqID, "service", serviceSlug, "revision", seedFile.Revision,
 				"active_revision", dbRevision, "result", resultLabel,
 				"warning_count", len(warnings), "peer", peerAddr)
-			return &rulesv1.IngestServiceRulesResponse{
-				Status:         rulesv1.IngestStatus_INGEST_STATUS_REJECTED_SAME_REVISION,
-				ActiveRevision: dbRevision,
-				Warnings:       warnings,
-			}, status.Errorf(codes.FailedPrecondition,
-				"revision %q is already active for service %q with different content", dbRevision, serviceSlug)
+			return nil, sameRevisionConflictError(serviceSlug, dbRevision)
 		}
 	}
 
-	if found && req.GetForce() {
+	if found && req.GetForce() && CompareRevision(seedFile.Revision, dbRevision) <= 0 {
 		warnings = append(warnings, fmt.Sprintf("forced overwrite: replaced active revision %s", dbRevision))
 	}
 
@@ -270,7 +318,7 @@ func (s *RuleIngestionServer) IngestServiceRules(
 		"warning_count", len(warnings), "peer", peerAddr)
 
 	return &rulesv1.IngestServiceRulesResponse{
-		Status:         rulesv1.IngestStatus_INGEST_STATUS_APPLIED,
+		Status:         rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED,
 		ActiveRevision: seedFile.Revision,
 		Warnings:       warnings,
 	}, nil
@@ -345,7 +393,7 @@ func (s *RuleIngestionServer) collectOverlapWarnings(ctx context.Context, servic
 		peerAddr, reqID := requestMetadata(ctx)
 		s.logger.WarnContext(ctx, "Failed to read active rule metadata for overlap warnings",
 			"request_id", reqID, "service", serviceSlug, "peer", peerAddr, "error", err)
-		return nil
+		return []string{"overlap check did not run: failed to query active rules"}
 	}
 	return DetectPathOverlaps(seedRules, active)
 }
@@ -354,6 +402,9 @@ func requestMetadata(ctx context.Context) (peerAddr, reqID string) {
 	peerAddr = "unknown"
 	if p, ok := peer.FromContext(ctx); ok && p != nil && p.Addr != nil {
 		peerAddr = p.Addr.String()
+	}
+	if reqID = logging.RequestIDFromContext(ctx); reqID != "" {
+		return peerAddr, reqID
 	}
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
 		for _, key := range []string{"x-request-id", "request-id"} {
@@ -366,7 +417,24 @@ func requestMetadata(ctx context.Context) (peerAddr, reqID string) {
 	return peerAddr, reqID
 }
 
-func (s *RuleIngestionServer) loadLiveTypeRelations(ctx context.Context) (map[string]map[string]struct{}, error) {
+func sameRevisionConflictError(serviceSlug, activeRev string) error {
+	st := status.Newf(codes.FailedPrecondition,
+		"revision %q is already active for service %q with different content", activeRev, serviceSlug)
+	info := &errdetails.ErrorInfo{
+		Reason: "REJECTED_SAME_REVISION",
+		Domain: errorInfoDomain,
+		Metadata: map[string]string{
+			"active_revision": activeRev,
+			"service":         serviceSlug,
+		},
+	}
+	if detailed, err := st.WithDetails(info); err == nil {
+		return detailed.Err()
+	}
+	return st.Err()
+}
+
+func (s *RuleIngestionServer) loadLiveTypeRelations(ctx context.Context) (map[string]map[string]struct{}, map[string]map[string]map[string]struct{}, error) {
 	fgaCtx, cancel := context.WithTimeout(ctx, defaultExternalTimeout)
 	defer cancel()
 
@@ -378,20 +446,79 @@ func (s *RuleIngestionServer) loadLiveTypeRelations(ctx context.Context) (map[st
 		modelResp, err = s.fga.ReadLatestAuthorizationModel(fgaCtx).Execute()
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	authModel := modelResp.GetAuthorizationModel()
 	typeDefs := authModel.GetTypeDefinitions()
-	typeRelations := make(map[string]map[string]struct{}, len(typeDefs))
+	modelDefs := make([]ModelTypeDef, 0, len(typeDefs))
 	for _, td := range typeDefs {
-		rels := make(map[string]struct{}, len(td.GetRelations()))
-		for relName := range td.GetRelations() {
-			rels[relName] = struct{}{}
+		relDefs := make(map[string]ModelRelationDef, len(td.GetRelations()))
+		meta := td.GetMetadata()
+		relMeta := map[string]openfgasdk.RelationMetadata{}
+		if meta.Relations != nil {
+			relMeta = meta.GetRelations()
 		}
-		typeRelations[td.GetType()] = rels
+		for relName, us := range td.GetRelations() {
+			var directTypes []ModelRelationRef
+			if rm, ok := relMeta[relName]; ok && len(rm.GetDirectlyRelatedUserTypes()) > 0 {
+				directTypes = make([]ModelRelationRef, 0, len(rm.GetDirectlyRelatedUserTypes()))
+				for _, drut := range rm.GetDirectlyRelatedUserTypes() {
+					directTypes = append(directTypes, ModelRelationRef{
+						Type:     drut.GetType(),
+						Relation: drut.GetRelation(),
+					})
+				}
+			}
+			relDefs[relName] = ModelRelationDef{
+				Userset:     sdkUsersetToModelUserset(us),
+				DirectTypes: directTypes,
+			}
+		}
+		modelDefs = append(modelDefs, ModelTypeDef{
+			Type:      td.GetType(),
+			Relations: relDefs,
+		})
 	}
-	return typeRelations, nil
+	typeRelations, allowedSubjects := BuildModelValidationMaps(modelDefs)
+	return typeRelations, allowedSubjects, nil
+}
+
+func sdkUsersetToModelUserset(us openfgasdk.Userset) *ModelUserset {
+	switch {
+	case us.This != nil:
+		return &ModelUserset{Direct: true}
+	case us.ComputedUserset != nil:
+		return &ModelUserset{ComputedRelation: us.ComputedUserset.GetRelation()}
+	case us.TupleToUserset != nil:
+		return &ModelUserset{
+			TupleToUserset: &ModelTupleToUserset{
+				TuplesetRelation: us.TupleToUserset.Tupleset.GetRelation(),
+				ComputedRelation: us.TupleToUserset.ComputedUserset.GetRelation(),
+			},
+		}
+	case us.Union != nil:
+		children := make([]*ModelUserset, 0, len(us.Union.GetChild()))
+		for _, c := range us.Union.GetChild() {
+			children = append(children, sdkUsersetToModelUserset(c))
+		}
+		return &ModelUserset{Union: children}
+	case us.Intersection != nil:
+		children := make([]*ModelUserset, 0, len(us.Intersection.GetChild()))
+		for _, c := range us.Intersection.GetChild() {
+			children = append(children, sdkUsersetToModelUserset(c))
+		}
+		return &ModelUserset{Intersection: children}
+	case us.Difference != nil:
+		return &ModelUserset{
+			Difference: &ModelDifference{
+				Base:     sdkUsersetToModelUserset(us.Difference.Base),
+				Subtract: sdkUsersetToModelUserset(us.Difference.Subtract),
+			},
+		}
+	default:
+		return nil
+	}
 }
 
 func protoToSeedFile(req *rulesv1.IngestServiceRulesRequest, serviceSlug string) rules.SeedFile {

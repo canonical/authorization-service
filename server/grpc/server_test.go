@@ -95,5 +95,7 @@ func TestNewServer_RegistersRuleIngestion(t *testing.T) {
 	server, err := NewServer(cfg, logger, metrics.NewRegistry(), WithRuleIngestionService(ingestion))
 	require.NoError(t, err)
 	require.NotNil(t, server)
+	info := server.grpcServer.GetServiceInfo()
+	require.Contains(t, info, "authorization.service.api.v1.RuleIngestionService")
 	server.GracefulStop()
 }

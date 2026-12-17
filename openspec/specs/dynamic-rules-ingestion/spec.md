@@ -1,19 +1,19 @@
 # dynamic-rules-ingestion Specification
 
 ## Purpose
-This capability lets the deployment manager update route rules without a service redeployment. Phase 1 uses a private deployment network as the only access-control boundary. Callers do not present application credentials. Any caller that can reach the private gRPC endpoint can manage rules for any service slug. The deployment restricts reachability to the deployment manager.
+This capability lets operators update route rules without a service redeployment. Phase 1 uses the `authz rules` CLI inside the pod (from a Juju action or relation) over the internal gRPC port `9091` with `GRPCRoute` disabled. Callers do not present application credentials. Because `RuleIngestionService` shares port `9091` with Envoy `ext_authz` in phase 1, any workload that can reach port `9091` can manage rules for any service slug.
 
-Application-level authentication, caller audit, TLS, and per-service authorization are out of scope. Juju service integration is phase 2. A separate GitHub issue tracks application authentication, caller identity, and any future authorization model. Validation and default rollforward checks prevent malformed and stale writes. Force bypasses only the revision check. The deployment manager owns path partitioning across services. The service returns advisory warnings for likely path conflicts. An explicit force flag lets the deployment manager overwrite seed-written rules.
+Application-level authentication, caller audit, TLS, and per-service authorization are out of scope. Juju service integration is phase 2. A separate GitHub issue tracks application authentication, caller identity, and any future authorization model. Validation and default rollforward checks prevent malformed and stale writes. Force bypasses only the revision check. Operators own path partitioning across services. The service returns advisory warnings for likely path conflicts. An explicit force flag lets operators overwrite seed-written rules.
 
 ## Requirements
 
 ### Requirement: Private Network Access Without Application Credentials
 
-The `RuleIngestionService` SHALL NOT require application-level authentication or authorization. Any caller that can reach the private gRPC endpoint SHALL be able to invoke `IngestServiceRules` and `GetServiceRules` for any service slug. The deployment SHALL restrict network reachability to the intended callers. The service SHALL NOT expose these RPCs through REST or public ingress.
+The `RuleIngestionService` SHALL NOT require application-level authentication or authorization. Any caller that can reach the internal gRPC endpoint on port `9091` SHALL be able to invoke `IngestServiceRules` and `GetServiceRules` for any service slug. The deployment SHALL disable `GRPCRoute` and SHALL NOT expose these RPCs through REST or public ingress.
 
-#### Scenario: Deployment manager calls without credentials
+#### Scenario: Operator calls without credentials
 
-- **WHEN** the deployment manager sends a valid request over the private network without authentication metadata
+- **WHEN** an operator or internal client sends a valid request on the internal gRPC port without authentication metadata
 - **THEN** the service processes the request
 
 #### Scenario: Caller manages any service slug
@@ -21,11 +21,10 @@ The `RuleIngestionService` SHALL NOT require application-level authentication or
 - **WHEN** a caller submits valid rules for any service slug
 - **THEN** the service processes the request without evaluating caller identity or a per-service grant
 
-#### Scenario: Caller has no network route
+#### Scenario: Caller has no route to internal port
 
-- **WHEN** a caller has no private network route to the gRPC endpoint
+- **WHEN** a caller has no network route to internal port `9091`
 - **THEN** the caller cannot establish a connection
-- **AND** the deployment network configuration enforces this boundary
 
 #### Scenario: No rule-ingestion identity configuration
 
@@ -57,15 +56,16 @@ The `IngestServiceRules` RPC SHALL accept a service slug, a revision, a complete
 #### Scenario: Same revision with different content
 
 - **WHEN** a caller submits the active revision with different rule content
-- **THEN** the service returns `FailedPrecondition`
-- **AND** the response contains status `REJECTED_SAME_REVISION`
+- **THEN** the service returns `FailedPrecondition` with `ErrorInfo` reason `REJECTED_SAME_REVISION`
 - **AND** the stored rules do not change
 
 #### Scenario: Dry run
 
 - **WHEN** a caller sets `dry_run` to true on a valid request
-- **THEN** the response contains status `VALIDATED` and the current active revision
-- **AND** the service stores nothing
+- **THEN** the service stores nothing
+- **AND** the service returns status `VALIDATED` when no rules exist, the incoming revision is newer, or `force` is true
+- **AND** the service returns status `SKIPPED` when `force` is false and the active revision is newer or equal with identical content
+- **AND** the service returns `FailedPrecondition` with `ErrorInfo` reason `REJECTED_SAME_REVISION` when `force` is false and the active revision is equal with different content
 
 #### Scenario: Validation before mutation
 
@@ -80,11 +80,23 @@ The `IngestServiceRules` RPC SHALL accept a service slug, a revision, a complete
 - **THEN** the service returns `InvalidArgument`
 - **AND** the violation identifies the unsupported type
 
+#### Scenario: Three-segment type rejected
+
+- **WHEN** a caller submits a tuple with a three-segment object resource type such as `tenant/support/feature`
+- **THEN** the service returns `InvalidArgument`
+- **AND** the violation identifies the malformed resource type
+
 #### Scenario: Live model rejection
 
 - **WHEN** a caller submits a tuple that references a permission that is not defined on the object resource type in the live authorization model
 - **THEN** the service returns `InvalidArgument`
 - **AND** the violation identifies the type and permission
+
+#### Scenario: Live model subject-type rejection
+
+- **WHEN** a caller submits a tuple whose `user_resource_type` is not an allowed subject type resolved from the live authorization model for that permission
+- **THEN** the service returns `InvalidArgument`
+- **AND** the violation identifies the user resource type and permission
 
 #### Scenario: All violations reported
 
@@ -121,12 +133,12 @@ The `IngestServiceRules` RPC SHALL accept a service slug, a revision, a complete
 
 - **WHEN** ten callers submit different rule sets for the same service at the same time
 - **THEN** the service applies exactly one rule set
-- **AND** the other callers receive `SKIPPED` or `REJECTED_SAME_REVISION`
+- **AND** the other callers receive `SKIPPED` or `FailedPrecondition` (`REJECTED_SAME_REVISION`)
 - **AND** the stored rule set is complete and consistent
 
 ### Requirement: Deterministic Candidate Tie-Breaking
 
-`FindCandidates` SHALL order matching candidate rules deterministically by `segment_count DESC`, `priority ASC`, `length(static_prefix) DESC`, service `slug ASC`, `match ASC`, and rule `id ASC` so re-ingesting rules with new UUIDs never flips the winning rule.
+`FindCandidates` SHALL order matching candidate rules deterministically by `segment_count DESC`, `priority ASC`, `length(static_prefix) DESC`, service `slug ASC`, non-wildcard rules before terminal `**` catch-alls, `match ASC`, and rule `id ASC` so re-ingesting rules with new UUIDs never flips the winning rule.
 
 #### Scenario: Exact collision across services
 
@@ -137,6 +149,11 @@ The `IngestServiceRules` RPC SHALL accept a service slug, a revision, a complete
 
 - **WHEN** active rules include a literal path and a parameterized path with the same HTTP method, segment count, and priority
 - **THEN** `FindCandidates` selects the rule with the longer static prefix first
+
+#### Scenario: Parameterized path over catch-all at equal depth and priority
+
+- **WHEN** active rules include `/x/{id}` and `/x/**` with the same HTTP method, priority, and service slug
+- **THEN** `FindCandidates` selects `/x/{id}` before `/x/**`
 
 ### Requirement: Rule Retrieval via gRPC
 
@@ -201,6 +218,12 @@ The `authz rules apply` and `authz rules get` commands SHALL use the caller's ne
 - **WHEN** the operator supplies a file that fails local validation
 - **THEN** the CLI exits non-zero before it sends a request
 
+#### Scenario: File with backfill section
+
+- **WHEN** the operator runs `authz rules apply` with a file that declares a `backfill` section
+- **THEN** the CLI exits non-zero before it sends a request
+- **AND** the error directs the operator to `seed`
+
 ### Requirement: REST Gateway Isolation
 
 The REST gateway SHALL NOT expose `IngestServiceRules` or `GetServiceRules`. The deployment SHALL NOT route these RPCs through public ingress.
@@ -217,12 +240,18 @@ The REST gateway SHALL NOT expose `IngestServiceRules` or `GetServiceRules`. The
 
 ### Requirement: Backward Compatibility
 
-The change SHALL preserve existing `serve`, `listen`, `worker`, `reaper`, and `seed` behavior. The change SHALL preserve existing `authz validate`, `authz check`, and `authz write-model` behavior. The change SHALL NOT alter Envoy external authorization authentication or authorization. The change SHALL NOT require a new OpenFGA authorization model for rule ingestion.
+The change SHALL preserve existing `serve`, `listen`, `worker`, `reaper`, and `authz check` behavior. The `seed`, `seed validate`, `authz validate`, and `authz write-model --dry-run` commands SHALL reject legacy three-segment multitenant resource types and SHALL enforce model-driven subject-type validation. The change SHALL NOT alter Envoy external authorization authentication or authorization. The change SHALL NOT require a new OpenFGA authorization model for rule ingestion.
 
-#### Scenario: Existing commands
+#### Scenario: Existing runtime commands
 
-- **WHEN** an existing command runs without dynamic rule ingestion
+- **WHEN** `serve`, `listen`, `worker`, `reaper`, or `authz check` runs without dynamic rule ingestion
 - **THEN** its behavior is unchanged
+
+#### Scenario: Existing validation and seeding commands
+
+- **WHEN** `seed`, `seed validate`, `authz validate`, or `authz write-model --dry-run` runs on rules without three-segment types and with model-allowed subject types
+- **THEN** its behavior is unchanged
+- **AND** legacy three-segment types or disallowed subject types are rejected
 
 #### Scenario: Envoy external authorization
 

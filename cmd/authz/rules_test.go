@@ -35,7 +35,7 @@ func TestExecuteRulesApplyAndGet(t *testing.T) {
 				assert.True(t, in.GetDryRun())
 				assert.True(t, in.GetForce())
 				return &rulesv1.IngestServiceRulesResponse{
-					Status:         rulesv1.IngestStatus_INGEST_STATUS_APPLIED,
+					Status:         rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED,
 					ActiveRevision: "1.0.0",
 					Warnings:       []string{"forced overwrite: replaced active revision 0.9.0"},
 				}, nil
@@ -57,7 +57,7 @@ func TestExecuteRulesApplyAndGet(t *testing.T) {
 		var out bytes.Buffer
 		err := executeRulesApply(context.Background(), mockClient, sf, true, true, &out)
 		require.NoError(t, err)
-		assert.Contains(t, out.String(), "INGEST_STATUS_APPLIED")
+		assert.Contains(t, out.String(), "RULE_INGEST_STATUS_APPLIED")
 		assert.Contains(t, out.String(), "warning: forced overwrite")
 	})
 
@@ -124,6 +124,20 @@ func TestExecuteRulesApplyAndGet(t *testing.T) {
 		err := runRulesApply(rulesApplyCmd, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "service mismatch")
+	})
+
+	t.Run("runRulesApply fails fast when backfill section is present", func(t *testing.T) {
+		dir := t.TempDir()
+		f := filepath.Join(dir, "rules-with-backfill.yaml")
+		content := "version: '1'\nservice: support\nrevision: '1.0.0'\nrules:\n  - method: GET\n    match: /support/api\n    priority: 100\n    tuples:\n      - user_resource_type: user\n        permission: can_access\n        object_resource_type: support/feature\n        object_resource_id: kb\nbackfill:\n  - object_resource_type: support/feature\n    role_types:\n      admin:\n        - can_access\n"
+		require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
+
+		rulesFile = f
+		rulesService = ""
+		rulesGRPCAddr = "127.0.0.1:1"
+		err := runRulesApply(rulesApplyCmd, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "backfill mappings are applied only by 'seed'")
 	})
 
 	t.Run("runRulesApply fails on unreachable --grpc-addr", func(t *testing.T) {

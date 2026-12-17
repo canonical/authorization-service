@@ -108,6 +108,14 @@ func runSeedCmd(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("seeding failed: %w", err)
 	}
 
+	for _, sk := range result.SkippedServices {
+		logger.InfoContext(ctx, "Skipped service with non-advancing revision",
+			"service", sk.Service,
+			"file_revision", sk.FileRevision,
+			"active_rule_revision", sk.ActiveRuleRevision,
+			"active_backfill_revision", sk.ActiveBackfillRevision)
+	}
+
 	logger.InfoContext(ctx, "Database seeding run completed",
 		"total_files", len(seedFiles),
 		"succeeded", result.Succeeded,

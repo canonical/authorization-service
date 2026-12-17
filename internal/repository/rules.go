@@ -57,6 +57,7 @@ func (r *PostgresRuleRepository) buildFindCandidatesQuery(method string, pathPre
 		OrderBy("r.priority ASC").
 		OrderBy("length(r.static_prefix) DESC").
 		OrderBy("s.slug ASC").
+		OrderBy("CASE WHEN r.match LIKE '%**' THEN 1 ELSE 0 END ASC").
 		OrderBy("r.match ASC").
 		OrderBy("r.id ASC").
 		ToSql()
@@ -67,7 +68,8 @@ func (r *PostgresRuleRepository) buildFindCandidatesQuery(method string, pathPre
 // path partitioning and receives advisory overlap warnings during ingestion.
 // Candidate ordering is deterministic across rule re-ingestion: deeper segment count,
 // lower priority number, longer static prefix, lexicographically earlier service slug,
-// and match template break ties before falling back to rule ID.
+// non-wildcard rules before terminal '**' catch-alls, and match template break ties
+// before falling back to rule ID.
 func (r *PostgresRuleRepository) FindCandidates(ctx context.Context, method, path string) (result []*rules.RuleWithTuples, err error) {
 	start := time.Now()
 	defer func() { r.metrics.ObserveQuery("find_candidates", err, time.Since(start)) }()

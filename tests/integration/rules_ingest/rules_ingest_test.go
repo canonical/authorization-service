@@ -114,7 +114,7 @@ func TestRuleIngestion_Integration(t *testing.T) {
 		req := supportRequest("1.0.0")
 
 		type result struct {
-			status rulesv1.IngestStatus
+			status rulesv1.RuleIngestStatus
 			err    error
 		}
 		results := make(chan result, 4)
@@ -138,9 +138,9 @@ func TestRuleIngestion_Integration(t *testing.T) {
 		for res := range results {
 			require.NoError(t, res.err)
 			switch res.status {
-			case rulesv1.IngestStatus_INGEST_STATUS_APPLIED:
+			case rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED:
 				applied++
-			case rulesv1.IngestStatus_INGEST_STATUS_SKIPPED:
+			case rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED:
 				skipped++
 			}
 		}
@@ -204,7 +204,7 @@ func TestRuleIngestion_Integration(t *testing.T) {
 		forceReq.Force = true
 		resp, err := srv.IngestServiceRules(ctx, forceReq)
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_APPLIED, resp.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED, resp.GetStatus())
 		assert.Contains(t, resp.GetWarnings(), "forced overwrite: replaced active revision 3.0.0")
 
 		invalidForce := supportRequest("0.5.0")
@@ -223,7 +223,7 @@ func TestRuleIngestion_Integration(t *testing.T) {
 		dryReq.DryRun = true
 		resp, err := srv.IngestServiceRules(ctx, dryReq)
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_VALIDATED, resp.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_VALIDATED, resp.GetStatus())
 
 		got, err := srv.GetServiceRules(ctx, &rulesv1.GetServiceRulesRequest{Service: "support"})
 		require.NoError(t, err)
@@ -271,7 +271,7 @@ func TestRuleIngestion_Integration(t *testing.T) {
 		diffReq.Rules = []*rulesv1.RouteRule{supportRule("/support/different/{id}", "can_access")}
 		resp, err := srv.IngestServiceRules(ctx, diffReq)
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_REJECTED_SAME_REVISION, resp.GetStatus())
+		require.Nil(t, resp)
 	})
 
 	t.Run("unknown service returns NotFound", func(t *testing.T) {
@@ -328,6 +328,14 @@ func TestRuleIngestion_Integration(t *testing.T) {
 						{UserResourceType: "user", Permission: "can_access", ObjectResourceType: "support/feature", ObjectResourceId: "{item_id}"},
 					},
 				},
+				{
+					Method:   "GET",
+					Match:    "/api/v0/tiebreak/**",
+					Priority: 100,
+					Tuples: []*rulesv1.RuleTuple{
+						{UserResourceType: "user", Permission: "can_access", ObjectResourceType: "support/feature", ObjectResourceId: "catchall"},
+					},
+				},
 			},
 		}
 
@@ -347,6 +355,11 @@ func TestRuleIngestion_Integration(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, items, 1)
 			assert.Equal(t, "support/feature:special", items[0].Object, "literal path should consistently beat placeholder via length(static_prefix) DESC")
+
+			items, _, err = mapper.Map(ctx, "alice", "GET", "/api/v0/tiebreak/42")
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			assert.Equal(t, "support/feature:42", items[0].Object, "parameterized path should consistently beat terminal '**' catch-all")
 		}
 	})
 

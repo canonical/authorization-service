@@ -6,6 +6,7 @@ package rules
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -27,6 +28,7 @@ import (
 	rulesv1 "github.com/canonical/authorization-service/api/v1"
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 	"github.com/canonical/authorization-service/internal/integration/postgres"
+	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/model/rules"
 	"github.com/canonical/authorization-service/internal/repository"
 )
@@ -93,10 +95,11 @@ func (f *fakeTx) QueryRow(context.Context, string, ...any) pgx.Row        { retu
 func (f *fakeTx) Conn() *pgx.Conn                                         { return nil }
 
 type fakeRuleRepo struct {
-	activeRev string
-	stored    *rules.StoredServiceRules
-	replaced  int
-	metadata  []rules.RuleMetadata
+	activeRev   string
+	stored      *rules.StoredServiceRules
+	replaced    int
+	metadata    []rules.RuleMetadata
+	metadataErr error
 }
 
 func (r *fakeRuleRepo) UpsertFederatedService(_ context.Context, _ pgx.Tx, _, _ string) (string, error) {
@@ -142,6 +145,9 @@ func (r *fakeRuleRepo) GetServiceRulesBySlug(_ context.Context, _ string) (*rule
 }
 
 func (r *fakeRuleRepo) GetActiveRuleMetadata(_ context.Context, _ string) ([]rules.RuleMetadata, error) {
+	if r.metadataErr != nil {
+		return nil, r.metadataErr
+	}
 	return r.metadata, nil
 }
 
@@ -190,7 +196,7 @@ func TestRuleIngestionServer_IngestServiceRules(t *testing.T) {
 
 		resp, err := srv.IngestServiceRules(context.Background(), validIngestReq("1.0.0", false))
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_APPLIED, resp.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED, resp.GetStatus())
 		assert.Equal(t, 1, repo.replaced)
 	})
 
@@ -203,7 +209,7 @@ func TestRuleIngestionServer_IngestServiceRules(t *testing.T) {
 
 		resp, err := srv.IngestServiceRules(context.Background(), req)
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_APPLIED, resp.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED, resp.GetStatus())
 	})
 
 	t.Run("invalid request returns BadRequest and does not mutate", func(t *testing.T) {
@@ -230,7 +236,7 @@ func TestRuleIngestionServer_IngestServiceRules(t *testing.T) {
 
 		resp, err := srv.IngestServiceRules(context.Background(), validIngestReq("2.0.0", true))
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_VALIDATED, resp.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_VALIDATED, resp.GetStatus())
 		assert.Equal(t, "1.0.0", resp.GetActiveRevision())
 		assert.Equal(t, 0, repo.replaced)
 	})
@@ -241,12 +247,12 @@ func TestRuleIngestionServer_IngestServiceRules(t *testing.T) {
 
 		resp, err := srv.IngestServiceRules(context.Background(), validIngestReq("2.0.0", false))
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_APPLIED, resp.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED, resp.GetStatus())
 		assert.Equal(t, 1, repo.replaced)
 
 		respOlder, err := srv.IngestServiceRules(context.Background(), validIngestReq("1.5.0", false))
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_SKIPPED, respOlder.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED, respOlder.GetStatus())
 		assert.Equal(t, "2.0.0", respOlder.GetActiveRevision())
 		assert.Equal(t, 1, repo.replaced)
 	})
@@ -260,7 +266,7 @@ func TestRuleIngestionServer_IngestServiceRules(t *testing.T) {
 
 		resp, err := srv.IngestServiceRules(context.Background(), validIngestReq("2.0.0", false))
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_SKIPPED, resp.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED, resp.GetStatus())
 		assert.Equal(t, 1, repo.replaced)
 	})
 
@@ -276,8 +282,7 @@ func TestRuleIngestionServer_IngestServiceRules(t *testing.T) {
 		req.Rules[0].Tuples[0].ObjectResourceId = "kb"
 		resp, err := srv.IngestServiceRules(context.Background(), req)
 		assert.Equal(t, codes.FailedPrecondition, status.Code(err))
-		require.NotNil(t, resp)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_REJECTED_SAME_REVISION, resp.GetStatus())
+		require.Nil(t, resp)
 		assert.Equal(t, 1, repo.replaced)
 	})
 
@@ -292,7 +297,7 @@ func TestRuleIngestionServer_IngestServiceRules(t *testing.T) {
 		req.Force = true
 		resp, err := srv.IngestServiceRules(context.Background(), req)
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_APPLIED, resp.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED, resp.GetStatus())
 		assert.Equal(t, "1.0.0", resp.GetActiveRevision())
 		assert.Contains(t, resp.GetWarnings(), "forced overwrite: replaced active revision 2.0.0")
 		assert.Equal(t, 2, repo.replaced)
@@ -323,7 +328,7 @@ func TestRuleIngestionServer_IngestServiceRules(t *testing.T) {
 
 		resp, err := srv.IngestServiceRules(context.Background(), validIngestReq("1.0.0", false))
 		require.NoError(t, err)
-		assert.Equal(t, rulesv1.IngestStatus_INGEST_STATUS_APPLIED, resp.GetStatus())
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED, resp.GetStatus())
 		require.Len(t, resp.GetWarnings(), 1)
 		assert.Contains(t, resp.GetWarnings()[0], "path collision")
 		assert.Contains(t, resp.GetWarnings()[0], "hook-service")
@@ -473,5 +478,190 @@ func TestRuleIngestionServer_SlugMetricsLogsAndFieldViolations(t *testing.T) {
 		assert.Equal(t, []string{"validated", "applied", "skipped", "invalid"}, rec.results)
 		assert.Contains(t, logBuf.String(), `"peer":"10.0.0.42:54321"`)
 		assert.Contains(t, logBuf.String(), `"request_id":"req-abc-123"`)
+	})
+
+	t.Run("rejects disallowed userResourceType and 3-segment objectResourceType via live OpenFGA model metadata", func(t *testing.T) {
+		roleRelMeta := map[string]openfgaSdk.RelationMetadata{
+			"assignee": {
+				DirectlyRelatedUserTypes: &[]openfgaSdk.RelationReference{
+					{Type: "user"},
+				},
+			},
+		}
+		relMeta := map[string]openfgaSdk.RelationMetadata{
+			"can_access": {
+				DirectlyRelatedUserTypes: &[]openfgaSdk.RelationReference{
+					{Type: "user"},
+					{Type: "role", Relation: openfgaSdk.PtrString("assignee")},
+				},
+			},
+		}
+		fga := &fakeFGAWithWrapper{
+			typeDefs: []openfgaSdk.TypeDefinition{
+				{Type: "user"},
+				{Type: "group"},
+				{
+					Type:      "role",
+					Relations: &map[string]openfgaSdk.Userset{"assignee": {}},
+					Metadata:  &openfgaSdk.Metadata{Relations: &roleRelMeta},
+				},
+				{
+					Type:      "support/feature",
+					Relations: &map[string]openfgaSdk.Userset{"can_access": {}},
+					Metadata:  &openfgaSdk.Metadata{Relations: &relMeta},
+				},
+			},
+		}
+		srv := NewRuleIngestionServer(fga, "", &fakeDB{}, &fakeRuleRepo{}, nil, nil)
+
+		badSubjectReq := validIngestReq("1.0.0", false)
+		badSubjectReq.Rules[0].Tuples[0].UserResourceType = "group"
+		_, err := srv.IngestServiceRules(context.Background(), badSubjectReq)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+		assert.ErrorContains(t, err, `userResourceType "group" is not an allowed subject type`)
+
+		threeSegReq := validIngestReq("1.0.0", false)
+		threeSegReq.Rules[0].Tuples[0].ObjectResourceType = "tenantX/support/feature"
+		_, err = srv.IngestServiceRules(context.Background(), threeSegReq)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+		assert.ErrorContains(t, err, `must be <type> or <service>/<type>`)
+	})
+
+	t.Run("resolves per-app userset and computed union in live OpenFGA model", func(t *testing.T) {
+		emptyThis := map[string]any{}
+		groupRelMeta := map[string]openfgaSdk.RelationMetadata{
+			"member": {
+				DirectlyRelatedUserTypes: &[]openfgaSdk.RelationReference{{Type: "user"}},
+			},
+		}
+		featureRelMeta := map[string]openfgaSdk.RelationMetadata{
+			"can_administer": {
+				DirectlyRelatedUserTypes: &[]openfgaSdk.RelationReference{{Type: "user"}},
+			},
+			"can_access": {
+				DirectlyRelatedUserTypes: &[]openfgaSdk.RelationReference{
+					{Type: "support/group", Relation: openfgaSdk.PtrString("member")},
+				},
+			},
+		}
+		fga := &fakeFGAWithWrapper{
+			typeDefs: []openfgaSdk.TypeDefinition{
+				{Type: "user"},
+				{
+					Type:      "support/group",
+					Relations: &map[string]openfgaSdk.Userset{"member": {This: &emptyThis}},
+					Metadata:  &openfgaSdk.Metadata{Relations: &groupRelMeta},
+				},
+				{
+					Type: "support/feature",
+					Relations: &map[string]openfgaSdk.Userset{
+						"can_administer": {This: &emptyThis},
+						"can_access": {
+							Union: &openfgaSdk.Usersets{
+								Child: []openfgaSdk.Userset{
+									{This: &emptyThis},
+									{ComputedUserset: &openfgaSdk.ObjectRelation{Relation: openfgaSdk.PtrString("can_administer")}},
+								},
+							},
+						},
+					},
+					Metadata: &openfgaSdk.Metadata{Relations: &featureRelMeta},
+				},
+			},
+		}
+		srv := NewRuleIngestionServer(fga, "", &fakeDB{}, &fakeRuleRepo{}, nil, nil)
+
+		resp, err := srv.IngestServiceRules(context.Background(), validIngestReq("1.0.0", false))
+		require.NoError(t, err)
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED, resp.GetStatus())
+	})
+}
+
+func TestRuleIngestionServer_ReviewEdgeCases(t *testing.T) {
+	t.Run("rejects requests exceeding MaxRulesPerRequest", func(t *testing.T) {
+		repo := &fakeRuleRepo{}
+		srv := newTestRuleIngestionServer(repo)
+		req := validIngestReq("1.0.0", false)
+		req.Rules = make([]*rulesv1.RouteRule, MaxRulesPerRequest+1)
+		for i := range req.Rules {
+			req.Rules[i] = validIngestReq("1.0.0", false).Rules[0]
+		}
+
+		_, err := srv.IngestServiceRules(context.Background(), req)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+		assert.ErrorContains(t, err, "exceeds maximum")
+		assert.Equal(t, 0, repo.replaced)
+	})
+
+	t.Run("dry_run returns SKIPPED for older and identical revisions and FailedPrecondition with ErrorInfo on conflict", func(t *testing.T) {
+		repo := &fakeRuleRepo{}
+		srv := newTestRuleIngestionServer(repo)
+		_, err := srv.IngestServiceRules(context.Background(), validIngestReq("2.0.0", false))
+		require.NoError(t, err)
+
+		olderDry, err := srv.IngestServiceRules(context.Background(), validIngestReq("1.0.0", true))
+		require.NoError(t, err)
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED, olderDry.GetStatus())
+		assert.Equal(t, "2.0.0", olderDry.GetActiveRevision())
+
+		sameDry, err := srv.IngestServiceRules(context.Background(), validIngestReq("2.0.0", true))
+		require.NoError(t, err)
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED, sameDry.GetStatus())
+
+		diffDry := validIngestReq("2.0.0", true)
+		diffDry.Rules[0].Match = "/support/other/{id}"
+		resp, err := srv.IngestServiceRules(context.Background(), diffDry)
+		require.Nil(t, resp)
+		st := status.Convert(err)
+		assert.Equal(t, codes.FailedPrecondition, st.Code())
+		require.Len(t, st.Details(), 1)
+		info, ok := st.Details()[0].(*errdetails.ErrorInfo)
+		require.True(t, ok)
+		assert.Equal(t, "REJECTED_SAME_REVISION", info.GetReason())
+		assert.Equal(t, errorInfoDomain, info.GetDomain())
+		assert.Equal(t, map[string]string{"active_revision": "2.0.0", "service": "support"}, info.GetMetadata())
+
+		forceDry := validIngestReq("1.0.0", true)
+		forceDry.Force = true
+		forceDryResp, err := srv.IngestServiceRules(context.Background(), forceDry)
+		require.NoError(t, err)
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_VALIDATED, forceDryResp.GetStatus())
+		assert.Contains(t, forceDryResp.GetWarnings(), "forced overwrite: replaced active revision 2.0.0")
+	})
+
+	t.Run("force with newer revision does not emit forced overwrite warning", func(t *testing.T) {
+		repo := &fakeRuleRepo{}
+		srv := newTestRuleIngestionServer(repo)
+		_, err := srv.IngestServiceRules(context.Background(), validIngestReq("1.0.0", false))
+		require.NoError(t, err)
+
+		req := validIngestReq("2.0.0", false)
+		req.Force = true
+		resp, err := srv.IngestServiceRules(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED, resp.GetStatus())
+		assert.Empty(t, resp.GetWarnings())
+	})
+
+	t.Run("overlap query failure adds warning instead of silent nil", func(t *testing.T) {
+		repo := &fakeRuleRepo{metadataErr: errors.New("db timeout")}
+		srv := newTestRuleIngestionServer(repo)
+
+		resp, err := srv.IngestServiceRules(context.Background(), validIngestReq("1.0.0", false))
+		require.NoError(t, err)
+		assert.Equal(t, rulesv1.RuleIngestStatus_RULE_INGEST_STATUS_APPLIED, resp.GetStatus())
+		assert.Equal(t, []string{"overlap check did not run: failed to query active rules"}, resp.GetWarnings())
+	})
+
+	t.Run("reads request_id from interceptor context before incoming metadata", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+		fga := &fakeFGAWithWrapper{typeDefs: defaultTypeDefs()}
+		srv := NewRuleIngestionServer(fga, "", &fakeDB{}, &fakeRuleRepo{}, nil, logger)
+
+		ctx := logging.ContextWithRequestID(context.Background(), "ctx-req-id-999")
+		_, err := srv.IngestServiceRules(ctx, validIngestReq("1.0.0", true))
+		require.NoError(t, err)
+		assert.Contains(t, logBuf.String(), `"request_id":"ctx-req-id-999"`)
 	})
 }

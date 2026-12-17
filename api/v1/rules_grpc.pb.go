@@ -30,15 +30,17 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
-// RuleIngestionService provides internal programmatic gRPC endpoints for
-// validating, applying, and inspecting federated service endpoint route rules.
-// The deployment network is the access-control boundary. Callers do not
-// present application credentials.
+// RuleIngestionService provides internal gRPC endpoints for validating, applying,
+// and inspecting federated service endpoint route rules.
+// Phase 1 runs on the shared internal gRPC listener (:9091) without application
+// credentials, intended for the in-pod CLI (via Juju action/relation) with
+// GRPCRoute disabled. Any workload reaching port 9091 can call these RPCs.
 type RuleIngestionServiceClient interface {
 	// IngestServiceRules validates a service's route rule set against syntax,
 	// namespace scoping, and the live OpenFGA authorization model, and unless
 	// dry_run is true, atomically applies it. Rollforward revisioning is the
-	// default; force bypasses only the revision check.
+	// default (and is also checked during dry_run when force is false); force
+	// bypasses only the revision check.
 	IngestServiceRules(ctx context.Context, in *IngestServiceRulesRequest, opts ...grpc.CallOption) (*IngestServiceRulesResponse, error)
 	// GetServiceRules returns the active revision, description, and route rules
 	// for a federated service slug.
@@ -77,15 +79,17 @@ func (c *ruleIngestionServiceClient) GetServiceRules(ctx context.Context, in *Ge
 // All implementations must embed UnimplementedRuleIngestionServiceServer
 // for forward compatibility.
 //
-// RuleIngestionService provides internal programmatic gRPC endpoints for
-// validating, applying, and inspecting federated service endpoint route rules.
-// The deployment network is the access-control boundary. Callers do not
-// present application credentials.
+// RuleIngestionService provides internal gRPC endpoints for validating, applying,
+// and inspecting federated service endpoint route rules.
+// Phase 1 runs on the shared internal gRPC listener (:9091) without application
+// credentials, intended for the in-pod CLI (via Juju action/relation) with
+// GRPCRoute disabled. Any workload reaching port 9091 can call these RPCs.
 type RuleIngestionServiceServer interface {
 	// IngestServiceRules validates a service's route rule set against syntax,
 	// namespace scoping, and the live OpenFGA authorization model, and unless
 	// dry_run is true, atomically applies it. Rollforward revisioning is the
-	// default; force bypasses only the revision check.
+	// default (and is also checked during dry_run when force is false); force
+	// bypasses only the revision check.
 	IngestServiceRules(context.Context, *IngestServiceRulesRequest) (*IngestServiceRulesResponse, error)
 	// GetServiceRules returns the active revision, description, and route rules
 	// for a federated service slug.

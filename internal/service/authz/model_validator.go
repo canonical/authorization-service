@@ -124,32 +124,45 @@ func CrossValidateRulesWithModel(authModel *openfgav1.AuthorizationModel, seedFi
 		return fmt.Errorf("compiled authorization model cannot be nil")
 	}
 
-	typeRelations := make(map[string]map[string]struct{}, len(authModel.GetTypeDefinitions()))
+	modelDefs := make([]rules.ModelTypeDef, 0, len(authModel.GetTypeDefinitions()))
 	roleAssigneeRelations := make(map[string]map[string]bool, len(authModel.GetTypeDefinitions()))
 	for _, td := range authModel.GetTypeDefinitions() {
-		rels := make(map[string]struct{}, len(td.GetRelations()))
+		relDefs := make(map[string]rules.ModelRelationDef, len(td.GetRelations()))
 		roleAssignee := make(map[string]bool, len(td.GetRelations()))
 		meta := td.GetMetadata().GetRelations()
-		for relName := range td.GetRelations() {
-			rels[relName] = struct{}{}
+		for relName, us := range td.GetRelations() {
+			var directTypes []rules.ModelRelationRef
 			acceptsRoleAssignee := false
-			if rm, ok := meta[relName]; ok {
+			if rm, ok := meta[relName]; ok && len(rm.GetDirectlyRelatedUserTypes()) > 0 {
+				directTypes = make([]rules.ModelRelationRef, 0, len(rm.GetDirectlyRelatedUserTypes()))
 				for _, drut := range rm.GetDirectlyRelatedUserTypes() {
+					directTypes = append(directTypes, rules.ModelRelationRef{
+						Type:     drut.GetType(),
+						Relation: drut.GetRelation(),
+					})
 					if drut.GetType() == "role" && drut.GetRelation() == "assignee" {
 						acceptsRoleAssignee = true
-						break
 					}
 				}
 			}
+			relDefs[relName] = rules.ModelRelationDef{
+				Userset:     protoUsersetToModelUserset(us),
+				DirectTypes: directTypes,
+			}
 			roleAssignee[relName] = acceptsRoleAssignee
 		}
-		typeRelations[td.GetType()] = rels
+		modelDefs = append(modelDefs, rules.ModelTypeDef{
+			Type:      td.GetType(),
+			Relations: relDefs,
+		})
 		roleAssigneeRelations[td.GetType()] = roleAssignee
 	}
 
+	typeRelations, allowedSubjects := rules.BuildModelValidationMaps(modelDefs)
+
 	var errs []error
 	for _, sf := range seedFiles {
-		if err := rules.CrossValidateRulesWithTypeRelations(typeRelations, []modelrules.SeedFile{sf}); err != nil {
+		if err := rules.CrossValidateRulesWithTypeRelations(typeRelations, allowedSubjects, []modelrules.SeedFile{sf}); err != nil {
 			var ve *rules.ValidationErrors
 			if errors.As(err, &ve) {
 				errs = append(errs, ve.Errors...)
@@ -289,4 +302,44 @@ func ValidateModelAndRulesFS(fsys fs.FS, logger *slog.Logger) error {
 
 	logger.Info("Authorization model and route rules validation succeeded")
 	return nil
+}
+
+func protoUsersetToModelUserset(us *openfgav1.Userset) *rules.ModelUserset {
+	if us == nil {
+		return nil
+	}
+	switch {
+	case us.GetThis() != nil:
+		return &rules.ModelUserset{Direct: true}
+	case us.GetComputedUserset() != nil:
+		return &rules.ModelUserset{ComputedRelation: us.GetComputedUserset().GetRelation()}
+	case us.GetTupleToUserset() != nil:
+		return &rules.ModelUserset{
+			TupleToUserset: &rules.ModelTupleToUserset{
+				TuplesetRelation: us.GetTupleToUserset().GetTupleset().GetRelation(),
+				ComputedRelation: us.GetTupleToUserset().GetComputedUserset().GetRelation(),
+			},
+		}
+	case us.GetUnion() != nil:
+		children := make([]*rules.ModelUserset, 0, len(us.GetUnion().GetChild()))
+		for _, c := range us.GetUnion().GetChild() {
+			children = append(children, protoUsersetToModelUserset(c))
+		}
+		return &rules.ModelUserset{Union: children}
+	case us.GetIntersection() != nil:
+		children := make([]*rules.ModelUserset, 0, len(us.GetIntersection().GetChild()))
+		for _, c := range us.GetIntersection().GetChild() {
+			children = append(children, protoUsersetToModelUserset(c))
+		}
+		return &rules.ModelUserset{Intersection: children}
+	case us.GetDifference() != nil:
+		return &rules.ModelUserset{
+			Difference: &rules.ModelDifference{
+				Base:     protoUsersetToModelUserset(us.GetDifference().GetBase()),
+				Subtract: protoUsersetToModelUserset(us.GetDifference().GetSubtract()),
+			},
+		}
+	default:
+		return nil
+	}
 }

@@ -162,7 +162,7 @@ Example output:
 > You can also use `./bin/app seed --dry-run` which behaves identically and is also fully independent of environment variables and configurations.
 
 ### Full Authorization Model & Route Rules Validation (No environment, DB, or OpenFGA required)
-To validate the modular OpenFGA model (`fga.mod` and `*.fga`), detect orphan `.fga` files not listed in `fga.mod`, validate `rules.yaml` syntax and scoped namespace alignment (`<serviceSlug>/<type>` and `<tenant>/<serviceSlug>/<type>`), and cross-check every `rules.yaml` tuple against the compiled OpenFGA model:
+To validate the modular OpenFGA model (`fga.mod` and `*.fga`), detect orphan `.fga` files not listed in `fga.mod`, validate `rules.yaml` syntax and scoped namespace alignment (`<serviceSlug>/<type>`; 3-segment multitenant types removed in #154), and cross-check every `rules.yaml` tuple against the compiled OpenFGA model:
 
 To validate embedded model and rules:
 ```bash
@@ -232,15 +232,15 @@ This streams tracked resources grouped by `(tenant, object_type)` and enqueues c
 
 ## 7. Dynamic Rule Ingestion over gRPC
 
-The deployment manager can validate, apply, and inspect route rules at runtime against `serve` (`RuleIngestionService` on gRPC `:9091`) without restarting `authorization-service`.
+Operators and Juju charm actions/relations can validate, apply, and inspect route rules at runtime against `serve` (`RuleIngestionService` on gRPC `:9091`) via the `authz rules` CLI without restarting `authorization-service`.
 
 ### Access model
 
-Phase 1 uses the private deployment network as the only access-control boundary. Callers do not present application credentials. The service performs no authentication or authorization for rule ingestion. Any caller that can reach the private gRPC endpoint can manage rules for any service slug.
+Phase 1 runs `RuleIngestionService` on the shared internal gRPC listener (`0.0.0.0:9091`) alongside Envoy `ext_authz`, with `GRPCRoute` disabled and no public ingress or REST exposure. Callers do not present application credentials, and the service performs no authentication or authorization for rule ingestion.
 
-The deployment must restrict network reachability to the deployment manager. Do not expose the endpoint through public ingress or REST. Phase 1 has no TLS, so use a private network path only. This is an admin-only setup performed once.
+Because port `9091` is shared with `ext_authz` and gRPC reflection is enabled unconditionally, **any workload that can reach port `9091` can list the service, read every service's rules, and replace any service's rules (including with `--force`)**. This exposure is accepted for phase 1 while `GRPCRoute` remains disabled; application-level authorization is phase 2. Phase 1 has no TLS, so run the CLI inside the pod (`localhost:9091`) or over a private network path only.
 
-The deployment manager is the sole dynamic writer and owns path partitioning across services. The service returns advisory warnings when an incoming rule may overlap another service's active rules. Warnings do not block the write. When overlapping rules match an incoming request, `FindCandidates` breaks ties deterministically by `segment_count DESC, priority ASC, length(static_prefix) DESC, service slug ASC, match ASC, id ASC`.
+Operators own path partitioning across services. The service returns advisory warnings (capped at 50) when an incoming rule may overlap another service's active rules. Warnings do not block the write. When overlapping rules match an incoming request, `FindCandidates` breaks ties deterministically by `segment_count DESC, priority ASC, length(static_prefix) DESC, service slug ASC, CASE WHEN r.match LIKE '%**' THEN 1 ELSE 0 END ASC, match ASC, id ASC`.
 
 ### CLI examples
 
@@ -259,11 +259,15 @@ The deployment manager is the sole dynamic writer and owns path partitioning acr
 ./bin/app authz rules get --service <service> --grpc-addr localhost:9091
 ```
 
-`apply` prints the ingestion status and any overlap warnings. `--force` bypasses only the revision check. Validation always runs.
+`apply` prints the ingestion status and any overlap warnings. `--force` bypasses only the revision check. Validation always runs. If the YAML file declares a `backfill:` section, `authz rules apply` fails before dialing and directs the operator to `seed` (backfill parity in `RuleIngestionService` is tracked in #185).
 
 ### Seed and dynamic writers
 
-`seed` remains the deployment-time writer. The deployment manager is the sole dynamic writer. Both use the same natural revision comparison. A higher seed revision can replace dynamic rules. The deployment manager can use `--force` to take precedence over seed-written rules. Force overwrites whatever is active, including another dynamic write.
+`seed` remains the deployment-time writer. Dynamic ingestion and `seed` both use the same natural revision comparison, with one behavioral difference: `seed` skips any service whose file revision is equal to or lower than the stored revision without comparing content (logging the skipped service and revisions), whereas `IngestServiceRules` rejects a same-revision content change with `FailedPrecondition` (`REJECTED_SAME_REVISION`).
+
+- If dynamic ingestion advances `authorization_rule.revision` above the embedded `rules.yaml` revision, later `seed` runs skip updating that service's route rules (and, for services that have not yet seeded `role_type_mappings`, also skip initial `backfill` insertion until `file.Revision >= ruleRev`).
+- A higher `seed` revision can replace dynamic rules.
+- Operators can use `authz rules apply --force` to overwrite seed-written or newer dynamic rules.
 
 ### Legacy rows
 
@@ -272,9 +276,9 @@ The migration adds `authorization_rule.match` with an empty default. It cannot r
 ### Rollout sequence
 
 1. Run `authz-service migrate up` to add `authorization_rule.match`.
-2. Establish the private network path from the deployment manager to the Kubernetes Service. Verify that no public ingress or REST route exposes rule ingestion.
+2. Verify that `GRPCRoute` is disabled and no public ingress or REST route exposes rule ingestion.
 3. Deploy the updated `serve` instances.
 4. Re-seed or re-apply services that have legacy rows with an empty `match`.
-5. Verify credential-free gRPC access, overlap warnings, forced overwrite, and REST 404 responses.
+5. Verify credential-free `authz rules` CLI access inside the pod, overlap warnings, forced overwrite, and REST 404 responses.
 
 Juju service integration and application-level authentication are phase 2.

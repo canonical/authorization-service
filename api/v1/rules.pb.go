@@ -24,58 +24,55 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-type IngestStatus int32
+type RuleIngestStatus int32
 
 const (
-	IngestStatus_INGEST_STATUS_UNSPECIFIED            IngestStatus = 0
-	IngestStatus_INGEST_STATUS_VALIDATED              IngestStatus = 1
-	IngestStatus_INGEST_STATUS_APPLIED                IngestStatus = 2
-	IngestStatus_INGEST_STATUS_SKIPPED                IngestStatus = 3
-	IngestStatus_INGEST_STATUS_REJECTED_SAME_REVISION IngestStatus = 4
+	RuleIngestStatus_RULE_INGEST_STATUS_UNSPECIFIED RuleIngestStatus = 0
+	RuleIngestStatus_RULE_INGEST_STATUS_VALIDATED   RuleIngestStatus = 1
+	RuleIngestStatus_RULE_INGEST_STATUS_APPLIED     RuleIngestStatus = 2
+	RuleIngestStatus_RULE_INGEST_STATUS_SKIPPED     RuleIngestStatus = 3
 )
 
-// Enum value maps for IngestStatus.
+// Enum value maps for RuleIngestStatus.
 var (
-	IngestStatus_name = map[int32]string{
-		0: "INGEST_STATUS_UNSPECIFIED",
-		1: "INGEST_STATUS_VALIDATED",
-		2: "INGEST_STATUS_APPLIED",
-		3: "INGEST_STATUS_SKIPPED",
-		4: "INGEST_STATUS_REJECTED_SAME_REVISION",
+	RuleIngestStatus_name = map[int32]string{
+		0: "RULE_INGEST_STATUS_UNSPECIFIED",
+		1: "RULE_INGEST_STATUS_VALIDATED",
+		2: "RULE_INGEST_STATUS_APPLIED",
+		3: "RULE_INGEST_STATUS_SKIPPED",
 	}
-	IngestStatus_value = map[string]int32{
-		"INGEST_STATUS_UNSPECIFIED":            0,
-		"INGEST_STATUS_VALIDATED":              1,
-		"INGEST_STATUS_APPLIED":                2,
-		"INGEST_STATUS_SKIPPED":                3,
-		"INGEST_STATUS_REJECTED_SAME_REVISION": 4,
+	RuleIngestStatus_value = map[string]int32{
+		"RULE_INGEST_STATUS_UNSPECIFIED": 0,
+		"RULE_INGEST_STATUS_VALIDATED":   1,
+		"RULE_INGEST_STATUS_APPLIED":     2,
+		"RULE_INGEST_STATUS_SKIPPED":     3,
 	}
 )
 
-func (x IngestStatus) Enum() *IngestStatus {
-	p := new(IngestStatus)
+func (x RuleIngestStatus) Enum() *RuleIngestStatus {
+	p := new(RuleIngestStatus)
 	*p = x
 	return p
 }
 
-func (x IngestStatus) String() string {
+func (x RuleIngestStatus) String() string {
 	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
 }
 
-func (IngestStatus) Descriptor() protoreflect.EnumDescriptor {
+func (RuleIngestStatus) Descriptor() protoreflect.EnumDescriptor {
 	return file_v1_rules_proto_enumTypes[0].Descriptor()
 }
 
-func (IngestStatus) Type() protoreflect.EnumType {
+func (RuleIngestStatus) Type() protoreflect.EnumType {
 	return &file_v1_rules_proto_enumTypes[0]
 }
 
-func (x IngestStatus) Number() protoreflect.EnumNumber {
+func (x RuleIngestStatus) Number() protoreflect.EnumNumber {
 	return protoreflect.EnumNumber(x)
 }
 
-// Deprecated: Use IngestStatus.Descriptor instead.
-func (IngestStatus) EnumDescriptor() ([]byte, []int) {
+// Deprecated: Use RuleIngestStatus.Descriptor instead.
+func (RuleIngestStatus) EnumDescriptor() ([]byte, []int) {
 	return file_v1_rules_proto_rawDescGZIP(), []int{0}
 }
 
@@ -173,7 +170,7 @@ func (x *IngestServiceRulesRequest) GetForce() bool {
 
 type IngestServiceRulesResponse struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
-	Status         IngestStatus           `protobuf:"varint,1,opt,name=status,proto3,enum=authorization.service.api.v1.IngestStatus" json:"status,omitempty"`
+	Status         RuleIngestStatus       `protobuf:"varint,1,opt,name=status,proto3,enum=authorization.service.api.v1.RuleIngestStatus" json:"status,omitempty"`
 	ActiveRevision string                 `protobuf:"bytes,2,opt,name=active_revision,json=activeRevision,proto3" json:"active_revision,omitempty"`
 	Warnings       []string               `protobuf:"bytes,3,rep,name=warnings,proto3" json:"warnings,omitempty"`
 	unknownFields  protoimpl.UnknownFields
@@ -210,11 +207,11 @@ func (*IngestServiceRulesResponse) Descriptor() ([]byte, []int) {
 	return file_v1_rules_proto_rawDescGZIP(), []int{1}
 }
 
-func (x *IngestServiceRulesResponse) GetStatus() IngestStatus {
+func (x *IngestServiceRulesResponse) GetStatus() RuleIngestStatus {
 	if x != nil {
 		return x.Status
 	}
-	return IngestStatus_INGEST_STATUS_UNSPECIFIED
+	return RuleIngestStatus_RULE_INGEST_STATUS_UNSPECIFIED
 }
 
 func (x *IngestServiceRulesResponse) GetActiveRevision() string {
@@ -499,9 +496,9 @@ const file_v1_rules_proto_rawDesc = "" +
 	"\vdescription\x18\x04 \x01(\tR\vdescription\x12=\n" +
 	"\x05rules\x18\x05 \x03(\v2'.authorization.service.api.v1.RouteRuleR\x05rules\x12\x17\n" +
 	"\adry_run\x18\x06 \x01(\bR\x06dryRun\x12\x14\n" +
-	"\x05force\x18\a \x01(\bR\x05force\"\xa5\x01\n" +
-	"\x1aIngestServiceRulesResponse\x12B\n" +
-	"\x06status\x18\x01 \x01(\x0e2*.authorization.service.api.v1.IngestStatusR\x06status\x12'\n" +
+	"\x05force\x18\a \x01(\bR\x05force\"\xa9\x01\n" +
+	"\x1aIngestServiceRulesResponse\x12F\n" +
+	"\x06status\x18\x01 \x01(\x0e2..authorization.service.api.v1.RuleIngestStatusR\x06status\x12'\n" +
 	"\x0factive_revision\x18\x02 \x01(\tR\x0eactiveRevision\x12\x1a\n" +
 	"\bwarnings\x18\x03 \x03(\tR\bwarnings\"2\n" +
 	"\x16GetServiceRulesRequest\x12\x18\n" +
@@ -523,13 +520,12 @@ const file_v1_rules_proto_rawDesc = "" +
 	"permission\x18\x02 \x01(\tR\n" +
 	"permission\x120\n" +
 	"\x14object_resource_type\x18\x03 \x01(\tR\x12objectResourceType\x12,\n" +
-	"\x12object_resource_id\x18\x04 \x01(\tR\x10objectResourceId*\xaa\x01\n" +
-	"\fIngestStatus\x12\x1d\n" +
-	"\x19INGEST_STATUS_UNSPECIFIED\x10\x00\x12\x1b\n" +
-	"\x17INGEST_STATUS_VALIDATED\x10\x01\x12\x19\n" +
-	"\x15INGEST_STATUS_APPLIED\x10\x02\x12\x19\n" +
-	"\x15INGEST_STATUS_SKIPPED\x10\x03\x12(\n" +
-	"$INGEST_STATUS_REJECTED_SAME_REVISION\x10\x042\xa0\x02\n" +
+	"\x12object_resource_id\x18\x04 \x01(\tR\x10objectResourceId*\x98\x01\n" +
+	"\x10RuleIngestStatus\x12\"\n" +
+	"\x1eRULE_INGEST_STATUS_UNSPECIFIED\x10\x00\x12 \n" +
+	"\x1cRULE_INGEST_STATUS_VALIDATED\x10\x01\x12\x1e\n" +
+	"\x1aRULE_INGEST_STATUS_APPLIED\x10\x02\x12\x1e\n" +
+	"\x1aRULE_INGEST_STATUS_SKIPPED\x10\x032\xa0\x02\n" +
 	"\x14RuleIngestionService\x12\x87\x01\n" +
 	"\x12IngestServiceRules\x127.authorization.service.api.v1.IngestServiceRulesRequest\x1a8.authorization.service.api.v1.IngestServiceRulesResponse\x12~\n" +
 	"\x0fGetServiceRules\x124.authorization.service.api.v1.GetServiceRulesRequest\x1a5.authorization.service.api.v1.GetServiceRulesResponseB\xfa\x01\n" +
@@ -551,7 +547,7 @@ func file_v1_rules_proto_rawDescGZIP() []byte {
 var file_v1_rules_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_v1_rules_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_v1_rules_proto_goTypes = []any{
-	(IngestStatus)(0),                  // 0: authorization.service.api.v1.IngestStatus
+	(RuleIngestStatus)(0),              // 0: authorization.service.api.v1.RuleIngestStatus
 	(*IngestServiceRulesRequest)(nil),  // 1: authorization.service.api.v1.IngestServiceRulesRequest
 	(*IngestServiceRulesResponse)(nil), // 2: authorization.service.api.v1.IngestServiceRulesResponse
 	(*GetServiceRulesRequest)(nil),     // 3: authorization.service.api.v1.GetServiceRulesRequest
@@ -561,7 +557,7 @@ var file_v1_rules_proto_goTypes = []any{
 }
 var file_v1_rules_proto_depIdxs = []int32{
 	5, // 0: authorization.service.api.v1.IngestServiceRulesRequest.rules:type_name -> authorization.service.api.v1.RouteRule
-	0, // 1: authorization.service.api.v1.IngestServiceRulesResponse.status:type_name -> authorization.service.api.v1.IngestStatus
+	0, // 1: authorization.service.api.v1.IngestServiceRulesResponse.status:type_name -> authorization.service.api.v1.RuleIngestStatus
 	5, // 2: authorization.service.api.v1.GetServiceRulesResponse.rules:type_name -> authorization.service.api.v1.RouteRule
 	6, // 3: authorization.service.api.v1.RouteRule.tuples:type_name -> authorization.service.api.v1.RuleTuple
 	1, // 4: authorization.service.api.v1.RuleIngestionService.IngestServiceRules:input_type -> authorization.service.api.v1.IngestServiceRulesRequest

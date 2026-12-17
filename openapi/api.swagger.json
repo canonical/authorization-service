@@ -1538,7 +1538,7 @@
       "name": "RebacManagementService"
     },
     {
-      "description": "RuleIngestionService provides internal programmatic gRPC endpoints for\nvalidating, applying, and inspecting federated service endpoint route rules.\nThe deployment network is the access-control boundary. Callers do not\npresent application credentials.",
+      "description": "RuleIngestionService provides internal gRPC endpoints for validating, applying,\nand inspecting federated service endpoint route rules.\nPhase 1 runs on the shared internal gRPC listener (:9091) without application\ncredentials, intended for the in-pod CLI (via Juju action/relation) with\nGRPCRoute disabled. Any workload reaching port 9091 can call these RPCs.",
       "name": "RuleIngestionService"
     }
   ]

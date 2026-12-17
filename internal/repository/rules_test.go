@@ -162,7 +162,7 @@ func TestBuildFindCandidatesQuery(t *testing.T) {
 		"JOIN federated_service s ON s.id = r.service_id " +
 		"WHERE r.method = $1 AND r.static_prefix = ANY($2) AND r.segment_count <= $3 " +
 		"ORDER BY r.segment_count DESC," +
-		" r.priority ASC, length(r.static_prefix) DESC, s.slug ASC, r.match ASC, r.id ASC"
+		" r.priority ASC, length(r.static_prefix) DESC, s.slug ASC, CASE WHEN r.match LIKE '%**' THEN 1 ELSE 0 END ASC, r.match ASC, r.id ASC"
 
 	if sql != expectedSQL {
 		t.Errorf("unexpected SQL:\ngot:  %s\nwant: %s", sql, expectedSQL)
@@ -557,5 +557,23 @@ func TestScanRulesWithTuples_PreservesRuleOrder(t *testing.T) {
 		if result[i].Id != id {
 			t.Errorf("result[%d].Id = %q, want %q", i, result[i].Id, id)
 		}
+	}
+}
+
+func TestBuildFindCandidatesQuery_TieBreakOrdersWildcardLast(t *testing.T) {
+	mockDB, _ := setupMocks(t)
+	repo := NewPostgresRuleRepository(mockDB, nil)
+
+	query, _, err := repo.buildFindCandidatesQuery("GET", []string{"/x/", "/x/42"}, 2)
+	if err != nil {
+		t.Fatalf("buildFindCandidatesQuery returned error: %v", err)
+	}
+
+	wildcardOrder := "CASE WHEN r.match LIKE '%**' THEN 1 ELSE 0 END ASC"
+	matchOrder := "r.match ASC"
+	wIdx := strings.Index(query, wildcardOrder)
+	mIdx := strings.Index(query, matchOrder)
+	if wIdx == -1 || mIdx == -1 || wIdx >= mIdx {
+		t.Fatalf("expected %q before %q in query ORDER BY, got: %s", wildcardOrder, matchOrder, query)
 	}
 }

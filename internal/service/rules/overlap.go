@@ -10,11 +10,17 @@ import (
 	"github.com/canonical/authorization-service/internal/model/rules"
 )
 
+// MaxOverlapWarnings caps the number of individual advisory overlap warnings
+// returned by DetectPathOverlaps so wildcard-heavy rule sets cannot trigger
+// unbounded allocations or response sizes.
+const MaxOverlapWarnings = 50
+
 // DetectPathOverlaps returns advisory warnings for incoming rules that may
 // overlap active rules owned by other services. It never returns an error and
 // never blocks the write.
 func DetectPathOverlaps(incoming []rules.SeedRule, active []rules.RuleMetadata) []string {
 	var warnings []string
+	omitted := 0
 	for i, rule := range incoming {
 		compiled, err := CompileMatch(rule.Match)
 		if err != nil {
@@ -25,19 +31,30 @@ func DetectPathOverlaps(incoming []rules.SeedRule, active []rules.RuleMetadata) 
 				continue
 			}
 			if rule.Match == other.Match {
-				warnings = append(warnings, fmt.Sprintf(
-					"path collision: rule %d (%s %s) collides with %s rule %d (%s %s)",
-					i, rule.Method, rule.Match, other.ServiceSlug, other.RuleIndex, other.Method, other.Match,
-				))
+				if len(warnings) < MaxOverlapWarnings {
+					warnings = append(warnings, fmt.Sprintf(
+						"path collision: rule %d (%s %s) collides with %s rule %d (%s %s)",
+						i, rule.Method, rule.Match, other.ServiceSlug, other.RuleIndex, other.Method, other.Match,
+					))
+				} else {
+					omitted++
+				}
 				continue
 			}
 			if pathsMayOverlap(rule.Match, compiled, other) {
-				warnings = append(warnings, fmt.Sprintf(
-					"potential path overlap: rule %d (%s %s) may overlap %s rule %d (%s %s)",
-					i, rule.Method, rule.Match, other.ServiceSlug, other.RuleIndex, other.Method, other.Match,
-				))
+				if len(warnings) < MaxOverlapWarnings {
+					warnings = append(warnings, fmt.Sprintf(
+						"potential path overlap: rule %d (%s %s) may overlap %s rule %d (%s %s)",
+						i, rule.Method, rule.Match, other.ServiceSlug, other.RuleIndex, other.Method, other.Match,
+					))
+				} else {
+					omitted++
+				}
 			}
 		}
+	}
+	if omitted > 0 {
+		warnings = append(warnings, fmt.Sprintf("overlap warnings truncated: %d additional overlap(s) omitted", omitted))
 	}
 	return warnings
 }

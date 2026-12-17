@@ -2,7 +2,7 @@
 
 ## 1. API and Authorization Model
 
-- [x] 1.1 Keep `RuleIngestionService` credential-free in `api/proto/v1/rules.proto`. Add optional `force` to `IngestServiceRulesRequest` and `repeated string warnings` to `IngestServiceRulesResponse`. Do not add `google.api.http` annotations. Regenerate `api/v1/rules.pb.go`, `api/v1/rules_grpc.pb.go`, `api/v1/rules.pb.gw.go`, and the OpenAPI output with `make protogen`. Test: `make protogen` completes and produces no uncommitted diff.
+- [x] 1.1 Keep `RuleIngestionService` credential-free in `api/proto/v1/rules.proto`. Add optional `force` to `IngestServiceRulesRequest` and `repeated string warnings` to `IngestServiceRulesResponse`. Do not add `google.api.http` annotations. Regenerate `api/v1/rules.pb.go`, `api/v1/rules_grpc.pb.go`, and the OpenAPI output with `make protogen` (and do not retain a stale `api/v1/rules.pb.gw.go`). Test: `make protogen` completes and produces no uncommitted diff.
 - [x] 1.2 Remove the `can_manage_rules` relation from `authz/model/core/core.fga`. Keep the existing ext_authz relations unchanged. Test: run the authorization model validation tests and confirm that rule ingestion adds no model requirement.
 
 ## 2. Database and Repository
@@ -54,5 +54,5 @@
 
 - Planning change: phase 1 uses private-network access only. Application authentication, caller audit, TLS, and per-service authorization moved out of scope. Juju service integration is phase 2.
 - Added advisory overlap warnings and an explicit `force` path so the deployment manager can overwrite seed-written rules.
-- Deterministic candidate ordering: `FindCandidates` orders matching candidates by `segment_count DESC, priority ASC, length(static_prefix) DESC, s.slug ASC, r.match ASC, r.id ASC` so re-ingesting colliding rules with new random UUIDs never flips the winning rule.
-- Verification: `openspec validate --all --strict` (`13 passed, 0 failed`), `make mocks`, `make build`, `go vet ./...`, `golangci-lint run --new-from-rev=origin/docs/resource-event-backfiller-spec` (`0 issues`), `make test` (`go test -short -race ./...`), Podman integration tests (`./tests/integration/rules_ingest`, `./tests/integration/migrations`, `./tests/integration/check`, `./tests/integration/seeding` with `-race`), and `trivy fs --scanners vuln --severity HIGH,CRITICAL .` (`0 vulnerabilities`) all pass.
+- Deterministic candidate ordering: `FindCandidates` orders matching candidates by `segment_count DESC, priority ASC, length(static_prefix) DESC, s.slug ASC, CASE WHEN r.match LIKE '%**' THEN 1 ELSE 0 END ASC, r.match ASC, r.id ASC` so re-ingesting colliding rules with new random UUIDs never flips the winning rule and parameterized paths beat terminal `**` catch-alls.
+- Verification: `openspec validate --all --strict`, `make mocks`, `make build`, `go vet ./...`, `golangci-lint run --new-from-rev=origin/main`, `make test`, and Podman `make test-int` (`tests/integration/...` with `-race`).

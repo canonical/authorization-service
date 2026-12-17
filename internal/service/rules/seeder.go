@@ -36,10 +36,20 @@ type RuleSeedRepository interface {
 	VerifyBackfillOwnership(ctx context.Context, tx pgx.Tx) error
 }
 
+// SkippedSeedService records a service skipped during SeedAll because its file
+// revision did not advance past the stored revision.
+type SkippedSeedService struct {
+	Service                string
+	FileRevision           string
+	ActiveRuleRevision     string
+	ActiveBackfillRevision string
+}
+
 // SeedAllResult summarizes a multi-file SeedAll transaction.
 type SeedAllResult struct {
-	Succeeded int
-	Skipped   int
+	Succeeded       int
+	Skipped         int
+	SkippedServices []SkippedSeedService
 }
 
 type RuleSeeder struct {
@@ -356,11 +366,6 @@ func ValidateCrossFileBackfillOwnership(seedFiles []rules.SeedFile) error {
 	return nil
 }
 
-// validateResourceTypeScope checks that a scoped resource type belongs to serviceSlug.
-// Allowed forms:
-//   - "type" (unscoped global/core type)
-//   - "<serviceSlug>/<type>" (2-segment service-scoped type)
-//   - "<tenant>/<serviceSlug>/<type>" (3-segment multitenant service-scoped type)
 func inFileSuffix(filePath string) string {
 	if filePath == "" {
 		return ""
@@ -396,6 +401,10 @@ func isValidResourceTypeSegment(seg string) bool {
 	})
 }
 
+// validateResourceTypeScope checks that a scoped resource type belongs to serviceSlug.
+// Allowed forms:
+//   - "type" (unscoped global/core type)
+//   - "<serviceSlug>/<type>" (2-segment service-scoped type)
 func validateResourceTypeScope(serviceSlug, resourceType string) error {
 	parts := strings.Split(resourceType, "/")
 	for _, part := range parts {
@@ -412,13 +421,8 @@ func validateResourceTypeScope(serviceSlug, resourceType string) error {
 			return fmt.Errorf("scoped namespace %q does not match service %q", parts[0], serviceSlug)
 		}
 		return nil
-	case 3:
-		if parts[1] != serviceSlug {
-			return fmt.Errorf("scoped namespace %q does not match service %q", parts[1], serviceSlug)
-		}
-		return nil
 	default:
-		return fmt.Errorf("malformed scoped resource type %q: too many '/' segments", resourceType)
+		return fmt.Errorf("malformed scoped resource type %q: must be <type> or <service>/<type>", resourceType)
 	}
 }
 
@@ -552,6 +556,12 @@ func (s *RuleSeeder) SeedAll(ctx context.Context, files []rules.SeedFile) (SeedA
 
 		if !updateRules && !updateBackfill {
 			res.Skipped++
+			res.SkippedServices = append(res.SkippedServices, SkippedSeedService{
+				Service:                file.Service,
+				FileRevision:           file.Revision,
+				ActiveRuleRevision:     ruleRev,
+				ActiveBackfillRevision: backfillRev,
+			})
 			continue
 		}
 

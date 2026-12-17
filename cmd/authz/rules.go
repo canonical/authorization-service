@@ -95,6 +95,10 @@ func runRulesApply(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("local validation failed: %w", err)
 	}
 
+	if len(sf.Backfill) > 0 {
+		return fmt.Errorf("backfill mappings are applied only by 'seed'; remove the backfill section or use 'seed' instead of 'authz rules apply'")
+	}
+
 	client, conn, err := dialRulesClient(rulesGRPCAddr)
 	if err != nil {
 		return err

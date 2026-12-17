@@ -23,7 +23,6 @@ type RuleWithTuples struct {
 	ServiceId    string       `json:"service_id"`
 	ServiceSlug  string       `json:"service_slug"`
 	Method       string       `json:"method"`
-	Match        string       `json:"match"`
 	SegmentCount int          `json:"segment_count"`
 	StaticPrefix string       `json:"static_prefix"`
 	PathRegex    string       `json:"path_regex"`

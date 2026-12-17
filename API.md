@@ -2,9 +2,9 @@
 
 ## Transport and access
 
-`RuleIngestionService` is a gRPC service on the internal `serve` listener. The default port is `9091`.
+`RuleIngestionService` is a gRPC service on the internal `serve` listener (`0.0.0.0:9091`), shared with Envoy `ext_authz` in phase 1.
 
-Phase 1 uses the private deployment network as the only access-control boundary. Callers do not present application credentials. The service performs no authentication or authorization. Any caller that can reach the private endpoint can manage rules for any service slug. The deployment must restrict reachability to the deployment manager. The service has no TLS in phase 1. Do not expose the endpoint through public ingress or REST.
+Phase 1 uses the `authz rules` CLI run inside the pod (from a Juju action or relation) or by a trusted internal operator, with `GRPCRoute` disabled. Callers do not present application credentials. The service performs no authentication or authorization. Because `RuleIngestionService` shares port `9091` with Envoy `ext_authz` and gRPC reflection is enabled unconditionally, any workload that can reach port `9091` can read and rewrite rules for any service slug; this exposure is accepted for phase 1 while `GRPCRoute` remains disabled. Phase 1 has no TLS. Do not expose the endpoint through public ingress or REST.
 
 The REST gateway does not expose these RPCs. Requests to rule-ingestion paths return HTTP 404.
 
@@ -46,26 +46,26 @@ Validates and applies a complete rule set for one service.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `status` | `IngestStatus` | `VALIDATED`, `APPLIED`, or `SKIPPED`. |
+| `status` | `RuleIngestStatus` | `VALIDATED`, `APPLIED`, or `SKIPPED`. |
 | `active_revision` | string | Active revision after the operation. |
 | `warnings` | repeated string | Advisory overlap warnings and forced-overwrite notices. |
 
 ### Behavior
 
-- Validation runs before any mutation. Syntax, namespace, priority, and live OpenFGA model checks apply.
+- Validation runs before any mutation. Syntax, namespace, priority, max rule count (`1000`), and live OpenFGA model checks (including model-derived subject types) apply.
 - A newer revision applies. An older revision returns `SKIPPED`. An identical revision with identical content returns `SKIPPED`.
-- An identical revision with different content returns `FailedPrecondition`.
-- `force` replaces the active rule set regardless of revision. The response includes a `forced overwrite` warning.
-- Potential path overlap with another service returns a warning. The service still applies the rule set. The deployment manager owns path partitioning.
-- Runtime candidate matching (`FindCandidates`) breaks ties deterministically by `segment_count DESC, priority ASC, length(static_prefix) DESC, service slug ASC, match ASC, id ASC`.
-- `dry_run` returns `VALIDATED` and the active revision. It stores nothing.
+- An identical revision with different content returns `FailedPrecondition` with `google.rpc.ErrorInfo` reason `REJECTED_SAME_REVISION` (no response message).
+- `force` replaces the active rule set regardless of revision. When the incoming revision is not newer than the active revision, the response includes a `forced overwrite` warning.
+- Potential path overlap with another service returns warnings (capped at 50 with a truncation notice). The service still applies the rule set. Operators own path partitioning.
+- Runtime candidate matching (`FindCandidates`) breaks ties deterministically by `segment_count DESC, priority ASC, length(static_prefix) DESC, service slug ASC, CASE WHEN r.match LIKE '%**' THEN 1 ELSE 0 END ASC, match ASC, id ASC`.
+- `dry_run` stores nothing. When `force` is false and an active revision exists, it returns `SKIPPED` for an older or identical revision and `FailedPrecondition` (`REJECTED_SAME_REVISION`) for the same revision with different content; otherwise it returns `VALIDATED` and the active revision.
 
 ### Errors
 
 | gRPC code | Meaning |
 |---|---|
 | `InvalidArgument` | Validation failed. `BadRequest` details list all violations. |
-| `FailedPrecondition` | Same revision has different content, or the service has legacy rows with an empty `match`. |
+| `FailedPrecondition` | Same revision has different content (`ErrorInfo` reason `REJECTED_SAME_REVISION`), or the service has legacy rows with an empty `match`. |
 | `Internal` | OpenFGA read, database, or transaction failure. |
 
 ## GetServiceRules
@@ -105,4 +105,4 @@ Returns the active rule set for one service.
 ./bin/app authz rules get <service> --grpc-addr localhost:9091
 ```
 
-`apply` prints the status and warnings. `--force` sets the request `force` field. Neither command accepts a token option.
+`apply` prints the status and warnings. `--force` sets the request `force` field. Neither command accepts a token option. `apply` fails before dialing if the YAML file declares a `backfill` section (backfill mappings are applied only by `seed`).

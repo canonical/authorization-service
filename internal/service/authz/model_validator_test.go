@@ -145,7 +145,7 @@ rules:
 		assert.ErrorContains(t, err, `permission "can_fly" is not defined on type "support/feature"`)
 	})
 
-	t.Run("3-segment multitenant objectResourceType falls back to serviceSlug/type", func(t *testing.T) {
+	t.Run("3-segment multitenant objectResourceType is rejected after multitenancy removal", func(t *testing.T) {
 		fsys := baseValidModelFS()
 		fsys["services/support/rules.yaml"] = &fstest.MapFile{
 			Data: []byte(`version: "1"
@@ -163,7 +163,36 @@ rules:
 		}
 
 		err := ValidateModelAndRulesFS(fsys, nil)
-		assert.NoError(t, err)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "is not defined in the OpenFGA model")
+	})
+
+	t.Run("disallowed userResourceType for permission is rejected by model metadata", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["core/core.fga"] = &fstest.MapFile{
+			Data: []byte("module core\n\ntype user\n\ntype group\n  relations\n    define member: [user]\n\ntype role\n  relations\n    define assignee: [user, group#member]\n"),
+		}
+		fsys["services/support/support.fga"] = &fstest.MapFile{
+			Data: []byte("module support\n\ntype support/feature\n  relations\n    define can_access: [user, role#assignee]\n"),
+		}
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte(`version: "1"
+service: support
+revision: "1.0"
+rules:
+  - method: GET
+    match: /support/api
+    tuples:
+      - user_resource_type: group
+        permission: can_access
+        object_resource_type: support/feature
+        object_resource_id: kb
+`),
+		}
+
+		err := ValidateModelAndRulesFS(fsys, nil)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `userResourceType "group" is not an allowed subject type for permission "can_access" on type "support/feature"`)
 	})
 
 	t.Run("leading-slash 3-segment type does not falsely resolve via fallback", func(t *testing.T) {
@@ -437,5 +466,63 @@ backfill:
 		assert.ErrorContains(t, err, `"generic-asset"`)
 		assert.ErrorContains(t, err, `"support"`)
 		assert.ErrorContains(t, err, `"asset-service"`)
+	})
+}
+
+func TestValidateModelAndRulesFS_ModelDrivenSubjectTypes(t *testing.T) {
+	t.Run("accepts user through per-app userset alone", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["services/support/support.fga"] = &fstest.MapFile{
+			Data: []byte("module support\n\ntype support/group\n  relations\n    define member: [user]\n\ntype support/feature\n  relations\n    define can_access: [support/group#member]\n"),
+		}
+		assert.NoError(t, ValidateModelAndRulesFS(fsys, nil))
+	})
+
+	t.Run("accepts user through mixed direct and computed relation", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["services/support/support.fga"] = &fstest.MapFile{
+			Data: []byte("module support\n\ntype support/group\n  relations\n    define member: [user]\n\ntype support/feature\n  relations\n    define can_administer: [user]\n    define can_access: [support/group#member] or can_administer\n"),
+		}
+		assert.NoError(t, ValidateModelAndRulesFS(fsys, nil))
+	})
+
+	t.Run("follows purely computed relation and rejects disallowed subject", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["core/core.fga"] = &fstest.MapFile{
+			Data: []byte("module core\n\ntype user\n\ntype group\n  relations\n    define member: [user]\n"),
+		}
+		fsys["services/support/support.fga"] = &fstest.MapFile{
+			Data: []byte("module support\n\ntype support/feature\n  relations\n    define can_administer: [user]\n    define can_access: can_administer\n"),
+		}
+		assert.NoError(t, ValidateModelAndRulesFS(fsys, nil))
+
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte("version: \"1\"\nservice: support\nrevision: \"1.0\"\nrules:\n  - method: GET\n    match: /support/api\n    tuples:\n      - user_resource_type: group\n        permission: can_access\n        object_resource_type: support/feature\n        object_resource_id: kb\n"),
+		}
+		err := ValidateModelAndRulesFS(fsys, nil)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, `userResourceType "group" is not an allowed subject type for permission "can_access" on type "support/feature"`)
+	})
+
+	t.Run("accepts wildcard-only and conditioned direct types", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["core/core.fga"] = &fstest.MapFile{
+			Data: []byte("module core\n\ntype user\n\ncondition valid_grant(ok: bool) {\n  ok == true\n}\n"),
+		}
+		fsys["services/support/support.fga"] = &fstest.MapFile{
+			Data: []byte("module support\n\ntype support/feature\n  relations\n    define public_access: [user:*]\n    define can_access: [user with valid_grant]\n"),
+		}
+		fsys["services/support/rules.yaml"] = &fstest.MapFile{
+			Data: []byte("version: \"1\"\nservice: support\nrevision: \"1.0\"\nrules:\n  - method: GET\n    match: /support/public\n    tuples:\n      - user_resource_type: user\n        permission: public_access\n        object_resource_type: support/feature\n        object_resource_id: kb\n  - method: GET\n    match: /support/cond\n    tuples:\n      - user_resource_type: user\n        permission: can_access\n        object_resource_type: support/feature\n        object_resource_id: kb\n"),
+		}
+		assert.NoError(t, ValidateModelAndRulesFS(fsys, nil))
+	})
+
+	t.Run("resolves tuple-to-userset and terminates on cyclic usersets", func(t *testing.T) {
+		fsys := baseValidModelFS()
+		fsys["services/support/support.fga"] = &fstest.MapFile{
+			Data: []byte("module support\n\ntype support/group\n  relations\n    define member: [user, support/group#member]\n\ntype support/parent\n  relations\n    define can_view: [support/group#member]\n\ntype support/feature\n  relations\n    define parent: [support/parent]\n    define can_access: can_view from parent\n"),
+		}
+		assert.NoError(t, ValidateModelAndRulesFS(fsys, nil))
 	})
 }
