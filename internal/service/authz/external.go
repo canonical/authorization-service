@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -31,10 +32,8 @@ import (
 )
 
 const (
-	sessionCookieName             = "session_id"
-	sessionCookieNamePrefix       = sessionCookieName + "="
-	sessionCookieNamePrefixLength = len(sessionCookieNamePrefix)
-	maxContextualGroups           = 100
+	sessionCookieName   = "session_id"
+	maxContextualGroups = 100
 )
 
 type ExternalAuthzServiceInterface interface {
@@ -153,7 +152,7 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 		path = path[:idx]
 	}
 
-	s.logger.Debug("Check request received", "method", method, "path", path)
+	s.logger.DebugContext(ctx, "Check request received", "method", method, "path", path)
 
 	headers := httpReq.GetHeaders()
 	cookieHeader := getHeader(headers, "cookie")
@@ -163,12 +162,12 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 	bearerToken := extractBearerToken(authHeader)
 
 	if sessionValue != "" && bearerToken != "" {
-		s.logger.Debug("Conflicting credentials provided")
+		s.logger.DebugContext(ctx, "Conflicting credentials provided")
 		return badRequest("conflicting credentials provided"), checkOutcome{result: "deny", reason: "conflicting_credentials", authType: "none"}, nil
 	}
 
 	if sessionValue == "" && bearerToken == "" {
-		s.logger.Debug("No credentials provided")
+		s.logger.DebugContext(ctx, "No credentials provided")
 		return unauthorized("no credentials provided"), checkOutcome{result: "deny", reason: "no_credentials", authType: "none"}, nil
 	}
 
@@ -184,7 +183,7 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 		})
 		s.metrics.ObserveSTSExchange("token", time.Since(stsStart))
 		if errSTS != nil {
-			s.logger.Debug("Failed to exchange token with STS", "error", errSTS)
+			s.logger.DebugContext(ctx, "Failed to exchange token with STS", "error", errSTS)
 			return forbidden(errSTS.Error()), checkOutcome{result: "deny", reason: "sts_exchange_failed", authType: authType}, nil
 		}
 	} else {
@@ -196,7 +195,7 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 		})
 		s.metrics.ObserveSTSExchange("session", time.Since(stsStart))
 		if errSTS != nil {
-			s.logger.Debug("Failed to exchange session with STS", "error", errSTS)
+			s.logger.DebugContext(ctx, "Failed to exchange session with STS", "error", errSTS)
 			return forbidden(errSTS.Error()), checkOutcome{result: "deny", reason: "sts_exchange_failed", authType: authType}, nil
 		}
 	}
@@ -277,12 +276,12 @@ func (s *ExternalAuthzService) check(ctx context.Context, req *envoyAuth.CheckRe
 		}
 		allowed, ok := result.GetAllowedOk()
 		if !ok {
-			s.logger.Debug("Access denied for user", "user", userIdentity, "error", result.GetError())
+			s.logger.DebugContext(ctx, "Access denied for user", "user", userIdentity, "error", result.GetError())
 			return forbidden(fmt.Sprintf("access denied for user %s", userIdentity)), checkOutcome{result: "error", reason: "openfga_error", authType: authType, subject: userIdentity, tenant: tenant}, nil
 		}
 
 		if !*allowed {
-			s.logger.Debug("Access denied for user", "user", userIdentity)
+			s.logger.DebugContext(ctx, "Access denied for user", "user", userIdentity)
 			return forbidden(fmt.Sprintf("access denied for user %s", userIdentity)), checkOutcome{result: "deny", reason: "openfga_denied", authType: authType, subject: userIdentity, tenant: tenant}, nil
 		}
 	}
@@ -410,46 +409,17 @@ func extractBearerToken(authHeader string) string {
 	return ""
 }
 
-// extractSessionCookie parses the Cookie header string and extracts the "session" cookie value
+// extractSessionCookie parses the Cookie header string and extracts the "session_id" cookie value.
 func extractSessionCookie(cookieHeader string) string {
-	// Cookie header format: "cookie1=value1; cookie2=value2; session=sessionvalue"
-	cookies := splitCookies(cookieHeader)
-	for _, cookie := range cookies {
-		if len(cookie) >= sessionCookieNamePrefixLength && cookie[:sessionCookieNamePrefixLength] == sessionCookieNamePrefix {
-			return cookie[sessionCookieNamePrefixLength:]
-		}
-	}
-
-	return ""
-}
-
-// splitCookies splits a cookie header into individual cookie strings
-func splitCookies(cookieHeader string) []string {
 	if cookieHeader == "" {
-		return []string{}
+		return ""
 	}
-
-	var cookies []string
-	start := 0
-
-	for i := 0; i < len(cookieHeader); i++ {
-		if cookieHeader[i] == ';' {
-			trimmed := strings.TrimSpace(cookieHeader[start:i])
-			if trimmed != "" {
-				cookies = append(cookies, trimmed)
-			}
-			start = i + 1
-		}
+	req := http.Request{Header: http.Header{"Cookie": {cookieHeader}}}
+	cookie, err := req.Cookie(sessionCookieName)
+	if err != nil {
+		return ""
 	}
-
-	if start < len(cookieHeader) {
-		trimmed := strings.TrimSpace(cookieHeader[start:])
-		if trimmed != "" {
-			cookies = append(cookies, trimmed)
-		}
-	}
-
-	return cookies
+	return cookie.Value
 }
 
 func badRequest(body string) *envoyAuth.CheckResponse {
