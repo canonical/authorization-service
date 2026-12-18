@@ -72,6 +72,9 @@ type user
 type group
   relations
     define member: [user]
+    define can_delete: [user, role#assignee]
+    define can_edit: [user, role#assignee] or can_delete
+    define can_view: [user, role#assignee] or can_edit or member
 
 type role
   relations
@@ -184,6 +187,8 @@ func TestManagement_EndToEnd(t *testing.T) {
 			{User: "group:" + groupOtherAdmins + "#member", Relation: "can_delete", Object: "tenant:other"},
 			{User: "user:u-global-admin", Relation: "assignee", Object: "role:admin"},
 			{User: "user:u-alice", Relation: "can_edit", Object: "generic-asset:doc-1"},
+			{User: "user:u-alice", Relation: "can_edit", Object: "group:" + groupOps},
+			{User: "user:u-group-editor", Relation: "can_edit", Object: "group:" + groupOps},
 			{User: "user:u-alice", Relation: "member", Object: "support/group:g-support"},
 			{User: "user:u-erin", Relation: "can_edit", Object: "generic-asset:doc-1"},
 			{User: "user:u-bob", Relation: "can_view", Object: "tenant:acme"},
@@ -205,6 +210,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 
 	verifier := &stubVerifier{tokens: map[string]map[string]any{
 		"tok-group-admin":  {"sub": "u-alice", "tenant_id": "acme", "groups": []any{groupAdmins}},
+		"tok-group-editor": {"sub": "u-group-editor", "tenant_id": "acme"},
 		"tok-group-member": {"sub": "u-bob", "tenant_id": "acme", "groups": []any{groupOps}},
 		"tok-plain":        {"sub": "u-bob", "tenant_id": "acme"},
 		"tok-no-tenant":    {"sub": "u-carol"},
@@ -269,7 +275,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListAvailablePermissions: %v", err)
 	}
-	var sawGenericAsset, sawSupportGroup bool
+	var sawGenericAsset, sawSupportGroup, sawGroup bool
 	for _, rt := range catResp.GetResourceTypes() {
 		switch rt.GetResourceType() {
 		case "generic-asset":
@@ -279,14 +285,21 @@ func TestManagement_EndToEnd(t *testing.T) {
 					t.Fatalf("can_grant must not exist in assignable catalog")
 				}
 			}
+		case "group":
+			sawGroup = true
+			for _, p := range rt.GetPermissionTypes() {
+				if p == "member" {
+					t.Fatalf("ephemeral group#member must not appear in assignable catalog")
+				}
+			}
 		case "support/group":
 			sawSupportGroup = true
-		case "user", "group", "role", "service":
+		case "user", "role", "service":
 			t.Fatalf("core primitive %q must be excluded from assignable catalog", rt.GetResourceType())
 		}
 	}
-	if !sawGenericAsset || !sawSupportGroup {
-		t.Fatalf("expected generic-asset and support/group in permission catalog, got %+v", catResp.GetResourceTypes())
+	if !sawGenericAsset || !sawSupportGroup || !sawGroup {
+		t.Fatalf("expected generic-asset, group, and support/group in permission catalog, got %+v", catResp.GetResourceTypes())
 	}
 	// ── Auth: missing/unknown token → Unauthenticated ─────────────────────
 	if _, err := cli.ListAvailablePermissions(metadata.NewOutgoingContext(ctx, bearer("bogus")), &messagesv1.ListAvailablePermissionsRequest{}); status.Code(err) != codes.Unauthenticated {
@@ -529,16 +542,81 @@ func TestManagement_EndToEnd(t *testing.T) {
 		t.Fatalf("expected PermissionDenied when caller escalates above can_edit, got %v", err)
 	}
 
-	// ── Core primitives rejected with InvalidArgument ─────────────────────
-	for _, rt := range []string{"role", "group", "service"} {
+	// ── Non-member group can_edit + strict jwt.tenant_id gates ────────────
+	if _, err := cli.AssignGroupRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-editor")), &messagesv1.AssignGroupRoleRequest{
+		GroupId: groupOps,
+		RoleId:  role2ID,
+	}); err != nil {
+		t.Fatalf("AssignGroupRole by group can_edit editor: %v", err)
+	}
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process AssignGroupRole by group editor: %v", err)
+	}
+	if _, err := cli.RemoveGroupRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-editor")), &messagesv1.RemoveGroupRoleAssignmentRequest{
+		GroupId: groupOps,
+		RoleId:  role2ID,
+	}); err != nil {
+		t.Fatalf("RemoveGroupRole by group can_edit editor: %v", err)
+	}
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process RemoveGroupRole by group editor: %v", err)
+	}
+	if _, err := cli.ListGroupRoles(metadata.NewOutgoingContext(ctx, bearer("tok-no-tenant")), &messagesv1.ListGroupRolesRequest{
+		GroupId: groupOps,
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied for empty jwt.tenant_id, got %v", err)
+	}
+	if _, err := cli.ListGroupRoles(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.ListGroupRolesRequest{
+		GroupId: groupOps,
+		Tenant:  new("other"),
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied for mismatched ?tenant=, got %v", err)
+	}
+
+	// ── Core primitives & group#member / non-UUID group rejected with InvalidArgument ─
+	for _, tc := range []struct {
+		rt, id, perm string
+	}{
+		{"role", "id-1", "member"},
+		{"service", "id-1", "member"},
+		{"group", groupOps, "member"},
+		{"group", "non-uuid", "can_view"},
+	} {
 		if _, err := cli.GrantUserPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.GrantUserPermissionsRequest{
 			UserId: "u-bob",
 			Items: []*messagesv1.PermissionItem{
-				{ResourceType: rt, ResourceId: "id-1", PermissionType: "member"},
+				{ResourceType: tc.rt, ResourceId: tc.id, PermissionType: tc.perm},
 			},
 		}); status.Code(err) != codes.InvalidArgument {
-			t.Fatalf("expected InvalidArgument for core primitive %q, got %v", rt, err)
+			t.Fatalf("expected InvalidArgument for %+v, got %v", tc, err)
 		}
+	}
+	if _, err := cli.GrantUserPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.GrantUserPermissionsRequest{
+		UserId: "u-bob",
+		Items: []*messagesv1.PermissionItem{
+			{ResourceType: "group", ResourceId: groupOps, PermissionType: "can_view"},
+		},
+	}); err != nil {
+		t.Fatalf("GrantUserPermissions on manageable core group: %v", err)
+	}
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process group can_view grant: %v", err)
+	}
+	if _, err := cli.ListGroupRoles(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListGroupRolesRequest{
+		GroupId: groupOps,
+	}); err != nil {
+		t.Fatalf("expected non-member with direct group can_view to list group roles, got %v", err)
+	}
+	if _, err := cli.RevokeUserPermissions(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.RevokeUserPermissionsRequest{
+		UserId: "u-bob",
+		Items: []*messagesv1.PermissionItem{
+			{ResourceType: "group", ResourceId: groupOps, PermissionType: "can_view"},
+		},
+	}); err != nil {
+		t.Fatalf("RevokeUserPermissions on manageable core group: %v", err)
+	}
+	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
+		t.Fatalf("process group can_view revoke: %v", err)
 	}
 
 	// ── Temporary */group allowance works as-is ───────────────────────────
@@ -1029,7 +1107,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 	if len(rolesResp.GetRoles()) != 0 {
 		t.Fatalf("expected role links to be removed, got %+v", rolesResp.GetRoles())
 	}
-	groupRolesResp, err := cli.ListGroupRoles(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.ListGroupRolesRequest{
+	groupRolesResp, err := cli.ListGroupRoles(metadata.NewOutgoingContext(ctx, bearer("tok-group-member")), &messagesv1.ListGroupRolesRequest{
 		GroupId: groupOps,
 	})
 	if err != nil {

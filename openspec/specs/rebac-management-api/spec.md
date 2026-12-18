@@ -18,8 +18,8 @@ Portal and service clients need domain APIs to manage roles, role memberships, a
 **Non-Goals:**
 
 - Persisting `user -> group` memberships in PostgreSQL or OpenFGA (kept ephemeral in STS `TokenClaims.groups` per PR #149).
-- Exposing `POST` or `DELETE` on `/api/v1/groups/{group_id}/permissions`, or allowing core primitives (`user`, `group`, `role`, `service`) through `/api/v1/*/permissions`.
-- Modeling `type group` as a first-class OpenFGA resource type or solving `<service>/group` (`*/group`) bootstrap/member-write semantics before standardization (#153).
+- Exposing `POST` or `DELETE` on `/api/v1/groups/{group_id}/permissions`, or allowing reserved core primitives (`user`, `role`, `service`) or ephemeral `group#member` through `/api/v1/*/permissions`.
+- Migrating legacy scoped `<service>/group` (`*/group`) types from member-only semantics to standardized `can_edit` relations (`#162`, `#163`).
 - Deriving resource tenancy for direct user grants on tenant-ambiguous resources (#160).
 - Adding `authz/model/services/authorization-service/rules.yaml` route rules (#159) or bootstrapping portal `can_access` grants (#158).
 - Hosting management APIs on `worker`, introducing a second JWKS verifier, or Phase 2 resource-creation backfills (#138, #159).
@@ -33,17 +33,17 @@ Portal and service clients need domain APIs to manage roles, role memberships, a
 - **Host on `serve` over `worker`**: `serve` already owns gRPC, REST, PostgreSQL, OpenFGA, and STS JWKS clients; hosting on `worker` was rejected to keep the queue processor headless.
 - **Direct-links-only permission projections over server-side expansion**: Ephemeral JWT `groups` are absent from PostgreSQL, so server-side `UNION ALL` expansion produces asymmetric self-versus-admin results; direct-link Index-Only Scans keep queries exact while UIs compose role and group links (OpenFGA `ListObjects` was also rejected for lacking cursor pagination).
 - **Ephemeral `user -> group`, persisted `group -> role` soft link**: PostgreSQL stores `group_roles (group_id, role_id)` in lockstep with OpenFGA `(group:{group_id}#member, assignee, role:{role_id})` tuples; persisting `user -> group` was rejected because STS owns group membership.
-- **Interim group read gate until #153**: `GET /api/v1/groups/{group_id}/{roles,permissions}` authorizes contextual `member` on `group:{group_id}` with tenant read access (`can_view` on `tenant:{tenant}`, or `role:admin` at global scope), or tenant/global admin; blocking group endpoints on full `type group` modeling was rejected for Phase 1.
+- **Direct group authorization and strict `jwt.tenant_id` scoping**: Group endpoints (`/api/v1/groups/{group_id}/{roles,permissions}`) authorize `can_view` or `can_edit` directly on `group:{group_id}` (including contextual `group#member` for `can_view`) and scope strictly to non-empty `jwt.tenant_id`, replacing Phase 1 interim tenant/`role:admin` gates.
 - **Asynchronous queue writes with `Idempotency-Key` fingerprinting over synchronous dual writes**: Queueing atomic envelopes avoids holding database transactions across OpenFGA RPCs, while `request_hash` enables safe replay and `409 Conflict` mismatch detection.
 - **`can_edit` baseline + caller attenuation over synthetic `can_grant` aliases**: Manageable resource types define `can_edit` as the baseline floor (`generic-asset` updated to `can_delete`/`can_edit`/`can_view`; non-standardized service modules tracked in #162 and #163), and callers grant at most the relations they hold; synthetic `can_grant` aliases were rejected because they add `.fga` boilerplate, double `BatchCheck` size, and block attenuated `can_edit` delegation.
-- **Core primitive denylist + temporary `*/group` allowance**: Core types (`user`, `group`, `role`, `service`) are blocked from `/permissions` so callers use `/roles` and `/groups` APIs, while scoped `*/group` types (`support/group`) remain temporarily assignable via `/permissions` as-is until #153 standardizes groups.
+- **Core primitive isolation + temporary `*/group` allowance**: Reserved core types (`user`, `role`, `service`) and ephemeral `group#member` are blocked from `/permissions` while manageable `group` relations (`can_delete`, `can_edit`, `can_view`) are exposed; legacy scoped `*/group` types (`support/group`) remain assignable via `/permissions` until migrated (#162, #163).
 - **No `condition tenant_match` and natural-key revocation**: Per-decision `tenant_match` was rejected per PR #149 (#154) in favor of explicit `tenant` field-presence resolution and role UUID scoping; surrogate grant IDs were rejected in favor of natural-key `(resource_type, resource_id, permission_type)` revocations without target-user membership checks.
 
 **Risks and mitigations:**
 
 - **Eventual consistency after `202 Accepted`**: Read projections lag until `worker` finishes; clients poll `GET /api/v1/operations/{operation_id}` for `status = "completed"`.
 - **Role soft-delete cleanup window**: `DELETE /api/v1/roles/{role_id}` hides the role from reads immediately while `worker` removes OpenFGA tuples in bounded resumable batches.
-- **Temporary `*/group` permissions gap**: Scoped `*/group` types lack `can_edit` and check only the requested relation (`member`), leaving empty-group bootstrap and peer-member write limits unsolved in the management API until #153 standardizes group models.
+- **Legacy `*/group` permissions gap**: Scoped `*/group` types lack `can_edit` and check only the requested relation (`member`), leaving empty-group bootstrap and peer-member write limits unsolved until those service modules are migrated (#162, #163).
 - **Non-standardized federated `.fga` modules**: Types that do not yet define `can_edit` (such as `support/feature`) are excluded from `/permissions` until migrated under #162 and #163.
 
 **Backward compatibility:**
@@ -78,7 +78,7 @@ The published OpenAPI contract SHALL declare bearer authentication, documented s
 - **THEN** each management operation declares bearer authentication and its success response, and each asynchronous mutation declares `Idempotency-Key`, `202 Accepted`, and `Location`
 
 ### Requirement: STS Bearer Token Authentication, Contextual Groups, and Tenant Scoping
-Every `/api/v1/*` endpoint SHALL verify the `Bearer` JWT via STS JWKS and decode `sts.v1.TokenClaims`. Each endpoint SHALL resolve `tenant` by field presence (omitted defaults to `tenant_id` or `""`; explicit `""` selects global). `serve` SHALL accept standard, braced, URN, or unhyphenated UUIDs (any version, including nil), lowercase and deduplicate `groups` (max 100), and inject `(user:{sub}, member, group:{group_uuid})` tuples on each `BatchCheck`.
+Every `/api/v1/*` endpoint SHALL verify the `Bearer` JWT via STS JWKS and decode `sts.v1.TokenClaims`. Non-group endpoints SHALL resolve `tenant` by field presence (omitted uses `tenant_id`; `""` selects global). Group endpoints SHALL reject empty `jwt.tenant_id` or a mismatched `tenant` with `403`. `serve` SHALL lowercase and deduplicate UUID `groups` (max 100) into contextual `group:{uuid}#member` tuples.
 
 #### Scenario: Rejecting missing, invalid, or malformed-group Bearer tokens
 - **WHEN** a client calls any `/api/v1/*` endpoint without a `Bearer` token, with an expired or invalid token, with an empty `sub` claim, or with a malformed or non-UUID `groups` claim
@@ -89,12 +89,16 @@ Every `/api/v1/*` endpoint SHALL verify the `Bearer` JWT via STS JWKS and decode
 - **THEN** `serve` scopes the request to `tenant = "300"`
 
 #### Scenario: Selecting global scope with an explicitly empty tenant
-- **WHEN** a client with `tenant_id = "300"` supplies `tenant = ""`
+- **WHEN** a client with `tenant_id = "300"` supplies `tenant = ""` on a non-group endpoint
 - **THEN** `serve` resolves the request to global scope and applies the global authorization gates
 
 #### Scenario: Global or explicit tenant scoping without token tenant_id lock-in
-- **WHEN** a client calls an `/api/v1/*` endpoint with no `tenant_id` claim or supplies an explicit `tenant` parameter (`""` or `"400"`)
+- **WHEN** a client calls a non-group `/api/v1/*` endpoint with no `tenant_id` claim or supplies an explicit `tenant` parameter (`""` or `"400"`)
 - **THEN** `serve` authenticates the caller and evaluates authorization gates against the resolved target `tenant`
+
+#### Scenario: Rejecting empty token tenant or mismatched tenant on group endpoints
+- **WHEN** a client calls `/api/v1/groups/{group_id}/{roles,permissions}` with an empty `jwt.tenant_id` or with an explicit `tenant` parameter differing from `jwt.tenant_id`
+- **THEN** `serve` rejects the request with HTTP `403 Forbidden` / gRPC `PermissionDenied` before querying OpenFGA or PostgreSQL
 
 #### Scenario: Authorizing a group-backed caller via contextual tuples
 - **WHEN** a caller's verified token carries `groups = ["11111111-2222-4333-8444-555555555555"]`, OpenFGA stores `(group:11111111-2222-4333-8444-555555555555#member, assignee, role:{role_id})` granting admin or `can_edit` access, and no `user -> group` tuple exists in OpenFGA
@@ -160,15 +164,23 @@ The service SHALL expose `GET /api/v1/roles/{role_id}/users` returning the users
 - **THEN** `serve` returns HTTP `404 Not Found` / gRPC `NotFound`
 
 ### Requirement: Permission Catalog Discovery and Reserved Type Exclusion
-The service SHALL expose `GET /api/v1/permissions` returning directly assignable permission types for resource types that define `can_edit` and for temporary `<service>/group` (`*/group`) types. The service SHALL exclude core system types (`user`, `group`, `role`, `service`), types lacking `can_edit` (other than `*/group`), and computed-only relations.
+The service SHALL expose `GET /api/v1/permissions` returning directly assignable permission types for resource types that define `can_edit` (including `group`) and for temporary `<service>/group` (`*/group`) types. The service SHALL exclude core primitives (`user`, `role`, `service`), contextual relations (`group#member`), types lacking `can_edit` (except `*/group`), and computed-only relations.
 
 #### Scenario: Listing assignable permissions for standardized and temporary scoped-group types
-- **WHEN** an authenticated caller invokes `GET /api/v1/permissions` (optionally filtered by `resource_type`)
-- **THEN** `serve` returns HTTP `200 OK` listing assignable permission types for `can_edit`-bearing resource types (such as `tenant` and `generic-asset`) and temporary `*/group` types while omitting `user`, `group`, `role`, and `service`
+- **WHEN** an authenticated caller invokes `GET /api/v1/permissions` (optionally filtered by `resource_type=group`)
+- **THEN** `serve` returns HTTP `200 OK` listing assignable permission types for `can_edit`-bearing resource types (including `tenant`, `generic-asset`, and `group` with `can_delete`, `can_edit`, and `can_view`) and temporary `*/group` types while omitting `group#member`, `user`, `role`, and `service`
 
 #### Scenario: Rejecting core role, group, and service types on permission endpoints
-- **WHEN** a caller submits `resource_type` set to `role`, `group`, `service`, or `user` in `POST` or `DELETE` on `/api/v1/{roles,users}/{id}/permissions`
-- **THEN** `serve` rejects the request with HTTP `400 Bad Request` / gRPC `InvalidArgument` so callers must use the dedicated role and group assignment endpoints
+- **WHEN** a caller submits `resource_type` set to `role`, `service`, or `user`, or submits `(resource_type="group", permission_type="member")`, in `POST` or `DELETE` on `/api/v1/{roles,users}/{id}/permissions`
+- **THEN** `serve` rejects the request with HTTP `400 Bad Request` / gRPC `InvalidArgument`
+
+#### Scenario: Granting manageable group permissions to a role or user
+- **WHEN** an authorized caller holding `can_edit` and `can_view` on `group:{group_id}` submits `(resource_type="group", resource_id="{group_id}", permission_type="can_view")` with a canonical lowercase UUID `{group_id}` to `POST /api/v1/{roles,users}/{id}/permissions`
+- **THEN** `serve` validates the payload, enqueues the write operation, and returns HTTP `202 Accepted`
+
+#### Scenario: Rejecting non-UUID group resource ID on permission endpoints
+- **WHEN** a caller submits `(resource_type="group", resource_id="{group_id}")` where `{group_id}` is not a canonical lowercase UUID in `POST` or `DELETE` on `/api/v1/{roles,users}/{id}/permissions`
+- **THEN** `serve` rejects the request with HTTP `400 Bad Request` / gRPC `InvalidArgument`
 
 ### Requirement: Model Inspection Robustness
 The service SHALL build its permission catalog and filter expansion from the configured authorization model (`OPENFGA_AUTHORIZATION_MODEL_ID`). Unsupported rewrite forms SHALL fail with HTTP `400 Bad Request` / gRPC `InvalidArgument` only when a management operation requires them, and unrelated relations SHALL NOT prevent `serve` startup.
@@ -263,15 +275,23 @@ The service SHALL expose `GET /api/v1/users/{user_id}/permissions` returning cur
 - **THEN** `serve` returns HTTP `200 OK` with `other_user_id`'s direct resource permissions within the target `tenant`
 
 ### Requirement: Read-Only Direct Group Permission Listing
-The service SHALL expose read-only `GET /api/v1/groups/{group_id}/permissions` returning direct stored `group:{group_id}#member` resource grants (excluding `role` `assignee` rows) in the target `tenant`, cursor-paginated with `resource_type`, `resource_id`, `permission_type` (concentric expansion unless `exact=true`), and `exact` filters, using the group read gate. It SHALL NOT expose `POST` or `DELETE` on this path.
+The service SHALL expose read-only `GET /api/v1/groups/{group_id}/permissions` scoped strictly to `jwt.tenant_id` with `resource_type`, `resource_id`, `permission_type`, and `exact` filters. It SHALL return cursor-paginated direct `group:{group_id}#member` grants, excluding `role` `assignee` rows. Reads SHALL require `can_view` on `group:{group_id}` and reject empty or mismatched tenants. `POST` and `DELETE` SHALL NOT be exposed.
 
 #### Scenario: Filtering and paginating direct permissions granted to a group
-- **WHEN** a contextual `member` of `group:{group_id}` with tenant read access, or an authorized tenant or platform admin, invokes `GET /api/v1/groups/{group_id}/permissions` with optional `resource_type`, `resource_id`, `permission_type`, `exact`, `after`, and `page_size` parameters
-- **THEN** `serve` returns HTTP `200 OK` with direct `group:{group_id}#member` resource permissions (excluding `role` `assignee` rows) matching the filters and ordered by cursor sequence with `next_cursor`
+- **WHEN** an authenticated caller with `jwt.tenant_id = "300"` who holds `can_view` on `group:{group_id}` (directly, via an assigned role, or via contextual `member`) invokes `GET /api/v1/groups/{group_id}/permissions` with optional `resource_type`, `resource_id`, `permission_type`, `exact`, `after`, and `page_size` parameters and no conflicting `tenant` parameter
+- **THEN** `serve` returns HTTP `200 OK` with direct `group:{group_id}#member` resource permissions in tenant `"300"` (excluding `role` `assignee` rows) ordered by cursor sequence with `next_cursor`
 
 #### Scenario: Denying unauthorized caller on direct group permissions
-- **WHEN** a caller who is neither a contextual `member` of `group:{group_id}` with tenant read access nor an authorized tenant or platform admin invokes `GET /api/v1/groups/{group_id}/permissions`
+- **WHEN** an authenticated caller with `jwt.tenant_id = "300"` who lacks `can_view` on `group:{group_id}` invokes `GET /api/v1/groups/{group_id}/permissions`
 - **THEN** `serve` rejects the request with HTTP `403 Forbidden` / gRPC `PermissionDenied`
+
+#### Scenario: Denying direct-grant tenant admin without group permission
+- **WHEN** a caller holds a direct `can_delete` or `can_edit` grant on `tenant:"300"` without holding the tenant `admin` system role or `can_view` on `group:{group_id}` and invokes `GET /api/v1/groups/{group_id}/permissions`
+- **THEN** `serve` rejects the request with HTTP `403 Forbidden` / gRPC `PermissionDenied` because direct tenant grants do not inherit group permissions (`#179` tracks the open parent-tenant question; tenant admins must hold the tenant `admin` role)
+
+#### Scenario: Rejecting missing jwt.tenant_id or mismatched tenant parameter on group permissions
+- **WHEN** a caller invokes `GET /api/v1/groups/{group_id}/permissions` with an empty `jwt.tenant_id` or with `?tenant="400"` while `jwt.tenant_id = "300"`
+- **THEN** `serve` rejects the request with HTTP `403 Forbidden` / gRPC `PermissionDenied` before querying PostgreSQL
 
 #### Scenario: Rejecting non-canonical group_id on group permission read
 - **WHEN** a caller invokes `GET /api/v1/groups/{group_id}/permissions` with a `group_id` that is not a canonical lowercase UUID
@@ -297,14 +317,14 @@ The service SHALL expose `GET /api/v1/users/{user_id}/roles`, `POST /api/v1/user
 - **THEN** `serve` returns HTTP `200 OK` with cursor-paginated active roles persisted in `user_roles` for `user_id` in the target `tenant`
 
 ### Requirement: Group Role Assignment Management
-The service SHALL expose `GET`, `POST`, and `DELETE` on `/api/v1/groups/{group_id}/roles` and `/roles/{role_id}`. It SHALL persist `group -> role` links while keeping `user -> group` ephemeral. Reads SHALL require contextual `member` on `group:{group_id}` with tenant read access, or tenant/global admin (until #153). Reads and writes SHALL require a canonical lowercase UUID `group_id`. Writes SHALL verify an active role and require tenant/global admin.
+`serve` SHALL expose `GET`, `POST`, `DELETE` on `/api/v1/groups/{group_id}/roles` scoped to `jwt.tenant_id` and reject empty or mismatched tenants. Reads SHALL require `can_view` on `group:{group_id}`. Writes SHALL require `can_edit` on `group:{group_id}` and an active `role_id` in `jwt.tenant_id`. `serve` SHALL NOT yet restrict which active role a `can_edit` holder assigns or removes (`#160`), so a tenant `editor` or direct grantee can assign `admin` or remove roles.
 
 #### Scenario: Assigning an active role to a group
-- **WHEN** an authorized admin invokes `POST /api/v1/groups/{group_id}/roles` with a valid `group_id` and a `role_id` belonging to an active role in the target `tenant`
+- **WHEN** an authenticated caller with `jwt.tenant_id = "300"` who holds `can_edit` on `group:{group_id}` (such as a tenant `editor` or direct grantee) invokes `POST /api/v1/groups/{group_id}/roles` with a valid `group_id` and an active `role_id` in tenant `"300"` (including the tenant `admin` role until `#160`)
 - **THEN** `serve` enqueues the `(group:{group_id}#member, assignee, role:{role_id})` write operation and returns HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` and `operation_id`
 
 #### Scenario: Removing a role assignment from a group
-- **WHEN** an authorized admin invokes `DELETE /api/v1/groups/{group_id}/roles/{role_id}` with a valid `group_id` for an active role in the target `tenant`
+- **WHEN** an authenticated caller with `jwt.tenant_id = "300"` who holds `can_edit` on `group:{group_id}` invokes `DELETE /api/v1/groups/{group_id}/roles/{role_id}` with a valid `group_id` and an active `role_id` in tenant `"300"`
 - **THEN** `serve` enqueues the `(group:{group_id}#member, assignee, role:{role_id})` delete operation and returns HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` and `operation_id`
 
 #### Scenario: Rejecting malformed group_id on group assignment
@@ -312,16 +332,24 @@ The service SHALL expose `GET`, `POST`, and `DELETE` on `/api/v1/groups/{group_i
 - **THEN** `serve` rejects the request with HTTP `400 Bad Request` / gRPC `InvalidArgument` before accessing the work queue
 
 #### Scenario: Denying group role mutation by unauthorized caller or inactive role
-- **WHEN** a caller lacking `can_edit` on `tenant:{tenant}` (when `tenant != ""`) or `assignee` on `role:admin` (when `tenant == ""`), or targeting a `role_id` not active in the target `tenant`, invokes `POST` or `DELETE` on `/api/v1/groups/{group_id}/roles`
+- **WHEN** a caller lacking `can_edit` on `group:{group_id}`, or targeting a `role_id` not active in `jwt.tenant_id`, invokes `POST` or `DELETE` on `/api/v1/groups/{group_id}/roles`
 - **THEN** `serve` rejects the request with HTTP `403 Forbidden` / gRPC `PermissionDenied` and enqueues nothing
 
 #### Scenario: Group member or admin lists active roles assigned to a group
-- **WHEN** a caller whose contextual `TokenClaims.groups` includes `group_id` and holds tenant read access, or an authorized tenant or platform admin, invokes `GET /api/v1/groups/{group_id}/roles`
-- **THEN** `serve` returns HTTP `200 OK` with cursor-paginated active roles assigned to `group_id` in the target `tenant`
+- **WHEN** an authenticated caller with `jwt.tenant_id = "300"` who holds `can_view` on `group:{group_id}` (directly, via an assigned role, or via contextual `member`) invokes `GET /api/v1/groups/{group_id}/roles`
+- **THEN** `serve` returns HTTP `200 OK` with cursor-paginated active roles assigned to `group_id` in tenant `"300"`
 
 #### Scenario: Non-member non-admin caller denied when listing group roles
-- **WHEN** a caller who is neither a contextual `member` of `group:{group_id}` with tenant read access nor an authorized tenant or platform admin invokes `GET /api/v1/groups/{group_id}/roles`
+- **WHEN** an authenticated caller with `jwt.tenant_id = "300"` who lacks `can_view` on `group:{group_id}` invokes `GET /api/v1/groups/{group_id}/roles`
 - **THEN** `serve` rejects the request with HTTP `403 Forbidden` / gRPC `PermissionDenied`
+
+#### Scenario: Denying direct-grant tenant admin without group edit permission
+- **WHEN** a caller holds a direct `can_delete` or `can_edit` grant on `tenant:"300"` without holding the tenant `admin` system role or `can_edit` on `group:{group_id}` and invokes `POST` or `DELETE` on `/api/v1/groups/{group_id}/roles`
+- **THEN** `serve` rejects the request with HTTP `403 Forbidden` / gRPC `PermissionDenied` because direct tenant grants do not inherit group permissions (`#179` tracks the open parent-tenant question; tenant admins must hold the tenant `admin` role)
+
+#### Scenario: Rejecting empty jwt.tenant_id or mismatched tenant parameter on group roles
+- **WHEN** a caller invokes `GET`, `POST`, or `DELETE` on `/api/v1/groups/{group_id}/roles` with an empty `jwt.tenant_id` or with a `tenant` parameter differing from `jwt.tenant_id`
+- **THEN** `serve` rejects the request with HTTP `403 Forbidden` / gRPC `PermissionDenied` and enqueues nothing
 
 ### Requirement: Asynchronous Operation Status Inspection
 Every queued management mutation SHALL return HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` (or `?tenant={tenant}` when cross-tenant), `operation_id`, and `status = "received"`. `GET /api/v1/operations/{operation_id}` SHALL allow the operation creator or a caller with tenant read access, returning `status` (`received`, `processing`, `completed`, `failed`) and `error` (when `failed`), or `404 Not Found` otherwise.

@@ -61,11 +61,19 @@ type typeInfo struct {
 
 func isReservedCoreType(typeName string) bool {
 	switch typeName {
-	case "user", "group", "role", "service":
+	case "user", "role", "service":
 		return true
 	default:
 		return false
 	}
+}
+
+// IsEphemeralRelation reports whether (typeName, relName) is a contextual-only
+// relation that must never be persisted, granted, expanded, or surfaced in the
+// permission catalog. Group membership (group#member) is derived from STS
+// TokenClaims.groups and injected as contextual tuples at request time.
+func IsEphemeralRelation(typeName, relName string) bool {
+	return typeName == "group" && relName == "member"
 }
 
 func isScopedGroupType(typeName string) bool {
@@ -91,6 +99,9 @@ func NewModelInspector(model *openfgav1.AuthorizationModel) (*ModelInspector, er
 
 		meta := td.GetMetadata().GetRelations()
 		for relName, rewrite := range td.GetRelations() {
+			if IsEphemeralRelation(td.GetType(), relName) {
+				continue
+			}
 			ri := &relationInfo{rewrite: rewrite}
 			if rm, ok := meta[relName]; ok {
 				for _, drut := range rm.GetDirectlyRelatedUserTypes() {
@@ -127,8 +138,9 @@ func NewModelInspectorFromReader(ctx context.Context, reader AuthorizationModelR
 
 // AssignableCatalog returns the assignable resource types and permission types
 // defined in the model, excluding computed-only relations, reserved core
-// primitives (user, group, role, service), and non-*/group types that do not
-// define can_edit. When resourceType is non-empty it filters to that type.
+// primitives (user, role, service), ephemeral relations such as group#member,
+// and non-*/group types that do not define can_edit. When resourceType is
+// non-empty it filters to that type.
 func (m *ModelInspector) AssignableCatalog(resourceType string) map[string][]string {
 	out := make(map[string][]string)
 	for typeName, ti := range m.types {
@@ -371,6 +383,9 @@ func (m *ModelInspector) collectConcentric(typeName string, us *openfgav1.Userse
 		ref := v.ComputedUserset.GetRelation()
 		if ref == "" {
 			return fmt.Errorf("computed userset on type %q has empty relation reference", typeName)
+		}
+		if IsEphemeralRelation(typeName, ref) {
+			return nil
 		}
 		sub, err := m.computeImplied(typeName, ref, seen)
 		if err != nil {

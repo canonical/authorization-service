@@ -61,10 +61,28 @@ func TestValidator_Rejects(t *testing.T) {
 		"bad object empty id":                func(e *messagesv1.PermissionUpdateEnvelope) { e.Operations[0].Object = "invoice:" },
 		"bad subject empty typ":              func(e *messagesv1.PermissionUpdateEnvelope) { e.Operations[0].Subject = ":u1" },
 		"bad subject empty userset relation": func(e *messagesv1.PermissionUpdateEnvelope) { e.Operations[0].Subject = "role:admin#" },
-		"core group write":                   func(e *messagesv1.PermissionUpdateEnvelope) { e.Operations[0].Object = "group:g-1" },
+		"core group write": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations[0].Relation = "member"
+			e.Operations[0].Object = "group:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		},
 		"core group delete": func(e *messagesv1.PermissionUpdateEnvelope) {
 			e.Operations[0].Op = messagesv1.PermissionOp_PERMISSION_OP_DELETE
+			e.Operations[0].Relation = "member"
+			e.Operations[0].Object = "group:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+		},
+		"core group non-uuid write": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations[0].Relation = "can_view"
 			e.Operations[0].Object = "group:g-1"
+		},
+		"core group uppercase uuid write": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations[0].Relation = "can_view"
+			e.Operations[0].Object = "group:AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+		},
+		"resource event core group non-uuid": func(e *messagesv1.PermissionUpdateEnvelope) {
+			e.Operations = nil
+			e.ResourceEvents = []*messagesv1.ResourceLifecycleEvent{
+				{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "group:g-1"},
+			}
 		},
 		"scoped 2-seg object wrong service": func(e *messagesv1.PermissionUpdateEnvelope) {
 			e.Operations[0].Object = "billing/invoice:inv-1"
@@ -155,6 +173,20 @@ func TestValidator_ScopedGroupObjectAllowed(t *testing.T) {
 	env.Operations[0].Object = "support/group:g-1"
 	if err := v.Validate(env, "support"); err != nil {
 		t.Fatalf("expected scoped service group object to be allowed, got %v", err)
+	}
+}
+
+func TestValidator_CoreGroupNonMemberAllowed(t *testing.T) {
+	v := NewValidator()
+	const validGID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	for _, rel := range []string{"can_view", "can_edit", "can_delete"} {
+		env := validEnvelope()
+		env.Operations[0].Subject = "role:admin#assignee"
+		env.Operations[0].Relation = rel
+		env.Operations[0].Object = "group:" + validGID
+		if err := v.Validate(env, "payments"); err != nil {
+			t.Fatalf("expected core group %q relation to be allowed, got %v", rel, err)
+		}
 	}
 }
 

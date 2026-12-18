@@ -94,3 +94,13 @@ func TestValidateGroupUUID(t *testing.T) {
 	assert.False(t, ValidateGroupUUID("not-a-uuid"))
 	assert.False(t, ValidateGroupUUID(""))
 }
+
+func TestValidatePersistedTuple(t *testing.T) {
+	const validGID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	assert.NoError(t, ValidatePersistedTuple("can_view", "group:"+validGID))
+	assert.NoError(t, ValidatePersistedTuple("can_edit", "group:"+validGID))
+	assert.NoError(t, ValidatePersistedTuple("member", "support/group:g-1"))
+	assert.Error(t, ValidatePersistedTuple("member", "group:"+validGID))
+	assert.Error(t, ValidatePersistedTuple("can_view", "group:g-1"))
+	assert.Error(t, ValidatePersistedTuple("can_view", "group:AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"))
+}

@@ -259,7 +259,6 @@ func ValidateSeedFile(f rules.SeedFile) error {
 	disallowedBackfillTypes := map[string]bool{
 		"tenant":  true,
 		"user":    true,
-		"group":   true,
 		"role":    true,
 		"service": true,
 	}
@@ -312,6 +311,9 @@ func ValidateSeedFile(f rules.SeedFile) error {
 				}
 				if strings.ContainsFunc(rel, unicode.IsSpace) {
 					errs = append(errs, fmt.Errorf("relation %q for role_type %q in backfill[%d] (%q) in file %s cannot contain whitespace", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))
+				}
+				if permissions.IsEphemeralRelation(b.ObjectResourceType, rel) {
+					errs = append(errs, fmt.Errorf("relation %q for role_type %q in backfill[%d] (%q) in file %s is contextual-only and cannot be backfilled", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))
 				}
 				if seenRelations[rel] {
 					errs = append(errs, fmt.Errorf("duplicate relation %q for role_type %q at backfill[%d] (%q) in file %s", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))

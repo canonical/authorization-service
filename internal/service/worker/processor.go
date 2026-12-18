@@ -53,6 +53,7 @@ type TupleApplier interface {
 	ApplyTuples(ctx context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error
 	ReadRoleTuples(ctx context.Context, roleID string) ([]client.ClientTupleKey, error)
 	ReadObjectTuples(ctx context.Context, object string) ([]client.ClientTupleKey, error)
+	ReadGroupSubjectTuples(ctx context.Context, groupID string) ([]client.ClientTupleKey, error)
 }
 
 // SystemRoleEnsurer idempotently materializes built-in tenant system roles.
@@ -318,40 +319,100 @@ func (p *Processor) ProcessRow(ctx context.Context, row permissions.ClaimedRow) 
 // in bounded maxTuplesPerWrite pages using the row's shared remainingBatches
 // budget, mirroring each deleted page to PostgreSQL before reading the next
 // page. Reading OpenFGA directly matches processRoleCleanup so tuples applied
-// before a prior bookkeeping failure are still removed. It returns (true, nil)
-// when no tuples remain; on error or batch-limit yield it records the row
-// outcome and returns (false, recordErr).
+// before a prior bookkeeping failure are still removed. For deleted groups, it
+// also drains subject-side tuples where the group acts as group:<id>#member.
+// After OpenFGA returns empty, it sweeps stale mirror rows via
+// DeleteObjectTuples. It returns (true, nil) when no tuples remain; on error
+// or batch-limit yield it records the row outcome and returns (false, recordErr).
 func (p *Processor) drainObjectTuples(ctx context.Context, row permissions.ClaimedRow, objType, objID string, remainingBatches *int) (bool, error) {
 	obj := objType + ":" + objID
 	pagesDrained := 0
 
+	done, err := p.drainTuplePages(
+		ctx,
+		row,
+		func(ctx context.Context) ([]client.ClientTupleKey, error) {
+			return p.applier.ReadObjectTuples(ctx, obj)
+		},
+		"object",
+		obj,
+		remainingBatches,
+		&pagesDrained,
+	)
+	if err != nil || !done {
+		return done, err
+	}
+
+	// For deleted groups, also drain subject-side tuples where the group acts
+	// as group:<id>#member. These share the same remainingBatches budget.
+	if objType == "group" {
+		done, err := p.drainTuplePages(
+			ctx,
+			row,
+			func(ctx context.Context) ([]client.ClientTupleKey, error) {
+				return p.applier.ReadGroupSubjectTuples(ctx, objID)
+			},
+			"subject",
+			obj,
+			remainingBatches,
+			&pagesDrained,
+		)
+		if err != nil || !done {
+			return done, err
+		}
+		if sweepErr := p.resRepo.DeleteGroupSubjectTuples(ctx, objID); sweepErr != nil {
+			p.logger.ErrorContext(ctx, "Mirror sweep failed after OpenFGA group subject drain; row remains retryable",
+				"service", row.Service, "message_id", row.MessageID, "row_id", row.ID,
+				"correlation_id", strOrEmpty(row.CorrelationID), "object", obj, "error", sweepErr)
+			p.metrics.IncRetry(row.Service)
+			return false, p.repo.MarkRetry(ctx, row.ID, "bookkeeping_failed", sweepErr.Error(), false)
+		}
+	}
+
+	if sweepErr := p.resRepo.DeleteObjectTuples(ctx, objType, objID); sweepErr != nil {
+		p.logger.ErrorContext(ctx, "Mirror sweep failed after OpenFGA object drain; row remains retryable",
+			"service", row.Service, "message_id", row.MessageID, "row_id", row.ID,
+			"correlation_id", strOrEmpty(row.CorrelationID), "object", obj, "error", sweepErr)
+		p.metrics.IncRetry(row.Service)
+		return false, p.repo.MarkRetry(ctx, row.ID, "bookkeeping_failed", sweepErr.Error(), false)
+	}
+
+	return true, nil
+}
+
+func (p *Processor) drainTuplePages(
+	ctx context.Context,
+	row permissions.ClaimedRow,
+	readFn func(context.Context) ([]client.ClientTupleKey, error),
+	kind, obj string,
+	remainingBatches, pagesDrained *int,
+) (bool, error) {
+	transientCode := "object_delete_read_failed"
+	permanentCode := "object_delete_read_rejected"
+	incompleteCode := "object_delete_incomplete"
+	incompleteMsg := fmt.Sprintf("object %s still has tuples after reaching per-claim delete batch limit", obj)
+	mirrorLogMsg := "Bookkeeping failed after successful OpenFGA object delete page; row remains retryable"
+	if kind == "subject" {
+		transientCode = "group_subject_delete_read_failed"
+		permanentCode = "group_subject_delete_read_rejected"
+		incompleteCode = "group_subject_delete_incomplete"
+		incompleteMsg = fmt.Sprintf("group subject %s still has tuples after reaching per-claim delete batch limit", obj)
+		mirrorLogMsg = "Bookkeeping failed after successful OpenFGA group subject delete page; row remains retryable"
+	}
 	for {
-		tuples, err := p.applier.ReadObjectTuples(ctx, obj)
+		tuples, err := readFn(ctx)
 		if err != nil {
 			if isTransient(err) {
-				return false, p.retryOrFail(ctx, row, "object_delete_read_failed", err)
+				return false, p.retryOrFail(ctx, row, transientCode, err)
 			}
-			return false, p.fail(ctx, row, permanent("object_delete_read_rejected", err))
+			return false, p.fail(ctx, row, permanent(permanentCode, err))
 		}
 		if len(tuples) == 0 {
-			if sweepErr := p.resRepo.DeleteObjectTuples(ctx, objType, objID); sweepErr != nil {
-				p.logger.ErrorContext(ctx, "Mirror sweep failed after OpenFGA object drain; row remains retryable",
-					"service", row.Service, "message_id", row.MessageID, "row_id", row.ID,
-					"correlation_id", strOrEmpty(row.CorrelationID), "object", obj, "error", sweepErr)
-				p.metrics.IncRetry(row.Service)
-				return false, p.repo.MarkRetry(ctx, row.ID, "bookkeeping_failed", sweepErr.Error(), false)
-			}
 			return true, nil
 		}
 		if *remainingBatches <= 0 {
 			p.metrics.IncRetry(row.Service)
-			return false, p.repo.MarkRetry(
-				ctx,
-				row.ID,
-				"object_delete_incomplete",
-				fmt.Sprintf("object %s still has tuples after reaching per-claim delete batch limit", obj),
-				false,
-			)
+			return false, p.repo.MarkRetry(ctx, row.ID, incompleteCode, incompleteMsg, false)
 		}
 
 		pageDeletes := make([]client.ClientTupleKeyWithoutCondition, 0, len(tuples))
@@ -365,7 +426,7 @@ func (p *Processor) drainObjectTuples(ctx context.Context, row permissions.Claim
 		if err := p.applier.ApplyTuples(ctx, nil, pageDeletes); err != nil {
 			return false, p.classifyAndRecord(ctx, row, err)
 		}
-		pagesDrained++
+		*pagesDrained++
 		if recordErr := p.resRepo.MirrorResourceChunk(
 			ctx,
 			row.ID,
@@ -374,9 +435,9 @@ func (p *Processor) drainObjectTuples(ctx context.Context, row permissions.Claim
 			toModelDeletes(pageDeletes),
 			nil,
 		); recordErr != nil {
-			p.logger.ErrorContext(ctx, "Bookkeeping failed after successful OpenFGA object delete page; row remains retryable",
+			p.logger.ErrorContext(ctx, mirrorLogMsg,
 				"service", row.Service, "message_id", row.MessageID, "row_id", row.ID,
-				"correlation_id", strOrEmpty(row.CorrelationID), "object", obj, "page", pagesDrained, "error", recordErr)
+				"correlation_id", strOrEmpty(row.CorrelationID), "object", obj, "page", *pagesDrained, "error", recordErr)
 			p.metrics.IncRetry(row.Service)
 			return false, p.repo.MarkRetry(ctx, row.ID, "bookkeeping_failed", recordErr.Error(), false)
 		}
@@ -565,10 +626,20 @@ func (p *Processor) buildTuplePlan(ctx context.Context, env *messagesv1.Permissi
 		}
 		plan.deletes = filtered
 	}
-	dropWritesForObject := func(object string) {
+	// dropWritesForDeletedResource removes queued writes targeting the deleted
+	// object and, for groups, queued writes where the deleted group is the #member subject.
+	dropWritesForDeletedResource := func(object string) {
+		subjectPrefix := ""
+		if typ, _, ok := strings.Cut(object, ":"); ok && typ == "group" {
+			subjectPrefix = object + "#member"
+		}
 		filtered := plan.writes[:0]
 		for _, w := range plan.writes {
 			if w.Object == object {
+				delete(seenWrites, tupleKey{user: w.User, relation: w.Relation, object: w.Object})
+				continue
+			}
+			if subjectPrefix != "" && w.User == subjectPrefix {
 				delete(seenWrites, tupleKey{user: w.User, relation: w.Relation, object: w.Object})
 				continue
 			}
@@ -582,7 +653,7 @@ func (p *Processor) buildTuplePlan(ctx context.Context, env *messagesv1.Permissi
 	}
 
 	for _, op := range env.GetOperations() {
-		if err := permissions.ValidatePersistedObject(op.GetObject()); err != nil {
+		if err := permissions.ValidatePersistedTuple(op.GetRelation(), op.GetObject()); err != nil {
 			return nil, permanent("invalid_operation",
 				fmt.Errorf("message %s: %w", env.GetMessageId(), err))
 		}
@@ -638,6 +709,9 @@ func (p *Processor) buildTuplePlan(ctx context.Context, env *messagesv1.Permissi
 		if !ok || objType == "" || objID == "" {
 			return nil, permanent("invalid_resource_event",
 				fmt.Errorf("resource event object %q is not in \"type:id\" form", obj))
+		}
+		if err := permissions.ValidatePersistedTuple("", obj); err != nil {
+			return nil, permanent("invalid_resource_event", err)
 		}
 
 		switch ev.GetOp() {
@@ -696,7 +770,7 @@ func (p *Processor) buildTuplePlan(ctx context.Context, env *messagesv1.Permissi
 			// this object in the same envelope so a trailing DELETED leaves no
 			// live tuples in OpenFGA. Pre-existing mirrored tuples are drained in
 			// bounded pages during ProcessRow rather than loaded all at once here.
-			dropWritesForObject(obj)
+			dropWritesForDeletedResource(obj)
 			sawDelete[obj] = true
 
 			setResourceOutcome(obj, objType, objID, false)

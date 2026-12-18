@@ -54,7 +54,7 @@ To isolate authorization models and resource types to a specific service scope a
 - **Namespace Boundary**: The `serviceSlug` acts as the primary namespace preventing collisions across federated services (e.g., `dummy`).
 
 #### Scoped vs. Unscoped OpenFGA Types
-- **Unscoped OpenFGA Types**: The core module (`authz/model/core/core.fga`) defines global, unscoped types: `user`, `group` (`member: [user]`), `role` (`assignee: [user, group#member]`), `generic-asset`, and `service`. During Envoy `Check`, `serve` injects STS `TokenClaims.groups` as ephemeral contextual `(user:<sub>, member, group:<gid>)` tuples so federated resources accepting `[user, role#assignee]` resolve group-assigned roles without persisting `user -> group` tuples (persisted writes targeting `object = "group:*"` are rejected at ingestion and in `worker`).
+- **Unscoped OpenFGA Types**: The core module (`authz/model/core/core.fga`) defines global, unscoped types: `user`, `group` (`member: [user]`, extended by `authz/model/services/hook-service/hook-service.fga` with `can_delete`, `can_edit`, and `can_view ... or member`), `role` (`assignee: [user, group#member]`), `generic-asset`, and `service`. During Envoy `Check`, `serve` injects STS `TokenClaims.groups` as ephemeral contextual `(user:<sub>, member, group:<gid>)` tuples so federated resources accepting `[user, role#assignee]` resolve group-assigned roles without persisting `user -> group` tuples (persisted `(group:*, member)` writes and non-UUID `group` objects are rejected at ingestion and in `worker`).
 - **Scoped OpenFGA Types**: Services define domain-specific OpenFGA types scoped with their `serviceSlug` (e.g., `dummy/testGroup`, `dummy/domainAdmin`) for their internal domain logic.
 - **Multitenancy Scope**: When multitenancy is enabled, the nomenclature extends to include the tenant identifier as a prefix:
   - `tenantX/dummy/testGroup`
@@ -62,7 +62,7 @@ To isolate authorization models and resource types to a specific service scope a
 
 #### ReBAC Management API (Phase 1)
 
-`authorization-service` exposes the ReBAC management API (`/api/v1/*`) on `serve`, enforcing STS Bearer JWT authentication, contextual `groups`, and handler-level payload inspection (`can_edit` baseline floor + caller `permission_type` attenuation on resource grants, `can_edit` on `tenant:{tenant}` or global `role:admin` for role/assignment mutations, plus tenant read access and target `can_view` checks on direct user grants pending `#160`). Core types (`user`, `group`, `role`, `service`) are excluded from `GET /api/v1/permissions` and rejected on `POST`/`DELETE` under `/api/v1/{roles,users}/{id}/permissions` in favor of `/roles` and `/groups`, while scoped `*/group` types remain temporarily allowed via `/permissions` until `#153`. Standardizing remaining federated `.fga` resource types on the `can_edit` baseline and priority hierarchy is tracked in `#162` and `#163`. Route-level `rules.yaml` setup for `/api/v1/*` is deferred to `#159` and `service:authorization-service` `can_access` portal bootstrap onboarding to `#158`.
+`authorization-service` exposes the ReBAC management API (`/api/v1/*`) on `serve`, enforcing STS Bearer JWT authentication, contextual `groups`, and handler-level payload inspection (`can_edit` baseline floor + caller `permission_type` attenuation on resource grants, `can_edit` on `tenant:{tenant}` or global `role:admin` for user/role mutations, `can_view`/`can_edit` on `group:{group_id}` for group endpoints, plus tenant read access and target `can_view` checks on direct user grants pending `#160`). Reserved core types (`user`, `role`, `service`) and ephemeral `group#member` are excluded from `GET /api/v1/permissions` and rejected on `POST`/`DELETE` under `/api/v1/{roles,users}/{id}/permissions`, while manageable `group` relations (`can_delete`, `can_edit`, `can_view`) and legacy `*/group` types appear in `/permissions`. Standardizing remaining federated `.fga` resource types on the `can_edit` baseline and priority hierarchy is tracked in `#162` and `#163`. Route-level `rules.yaml` setup for `/api/v1/*` is deferred to `#159` and `service:authorization-service` `can_access` portal bootstrap onboarding to `#158`.
 
 Rollout for the management schema (`migrations/00004_rebac_management_schema.sql`: `roles`, `user_roles`, `group_roles`, decomposed `authorization_tuples`, `permission_update_work.request_hash`, `permission_update_work.cleanup_role_id`):
 1. Run `./bin/app migrate` to apply the schema before deploying new binaries.
@@ -70,7 +70,7 @@ Rollout for the management schema (`migrations/00004_rebac_management_schema.sql
 3. Deploy `worker` and `serve` with the new `OPENFGA_AUTHORIZATION_MODEL_ID`.
 4. Track route-level `rules.yaml` design (`#159`) and `service:authorization-service` `can_access` portal bootstrap onboarding (`#158`) before enabling mesh route gating for `/api/v1/*`.
 
-Group reads (`GET /api/v1/groups/{group_id}/{roles,permissions}`) use a Phase 1 interim gate (contextual `member` on `group:{group_id}` with tenant read access, or tenant/global admin) until `type group` becomes a first-class OpenFGA resource type (tracked in canonical/authorization-service#153). `condition tenant_match` was removed with PR #149 (resolving canonical/authorization-service#154).
+Group endpoints (`GET /api/v1/groups/{group_id}/{roles,permissions}` and `POST`/`DELETE /api/v1/groups/{group_id}/roles`) authorize directly against `group:{group_id}` (`can_view` for reads, including contextual `member`, and `can_edit` for writes) and enforce strict `jwt.tenant_id` scoping. `condition tenant_match` was removed with PR #149 (resolving canonical/authorization-service#154).
 
 #### Event Topic ACLs & Ingestion Validation
 - **Topic Write Isolation**: Each federated service will have an ACL granting write access strictly to a single event topic matching `permissions.<serviceSlug>`. Meanwhile, Authorization-service maintains read access to all available service topics following this slug-based nomenclature.
@@ -185,6 +185,7 @@ To validate a custom physical directory containing `fga.mod` and `services/`:
 Federated services can declaratively map resource types to built-in `role_types` (`admin`, `editor`, `viewer`) in `rules.yaml` so `worker` automatically grants role permissions when resources are created and purges all tuples when resources are deleted.
 
 ### `rules.yaml` `backfill` Block
+
 Add an optional `backfill` section (supporting both `snake_case` and `camelCase` keys) to `authz/model/services/<service-slug>/rules.yaml`:
 
 ```yaml
@@ -201,7 +202,7 @@ backfill:
 
 **Validation & Ownership Rules (`seed validate` & `authz validate`):**
 - **Roles-Only**: `backfill` accepts `role_types` keys in `{"admin", "editor", "viewer"}` with non-empty, duplicate-free relation lists. Single-user (`actor_permission`) or group templates are not allowed in `backfill`; producers that need creator-specific grants emit standard `PermissionOperation` items alongside `ResourceLifecycleEvent` in the same `PermissionUpdateEnvelope`.
-- **Reserved Types Excluded**: Container and core types (`tenant`, `user`, `group`, `role`, `service`) cannot be declared in `backfill`. Tenant container ownership is granted directly to the creator rather than backfilled across tenant roles.
+- **Reserved Types Excluded**: Container and core system types (`tenant`, `user`, `role`, `service`) cannot be declared in `backfill`. Tenant container ownership is granted directly to the creator rather than backfilled across tenant roles. Core type `group` is manageable (`can_delete`, `can_edit`, `can_view`) and owned by `hook-service` via `authz/model/services/hook-service/hook-service.fga`.
 - **Namespace & Model Assignability**: Scoped types must match `<serviceSlug>/<type>`, every mapped `object_resource_type` must exist in the compiled OpenFGA model, and every listed relation must accept `role#assignee`.
 - **Single-Service Ownership**: Only one federated service may declare `backfill` mappings for any given `object_resource_type` (including unscoped resource types such as `generic-asset`). Both `authz validate` and PostgreSQL (`role_type_mappings`) reject duplicate ownership across services.
 - **Revision Gating**: `seed` compares `authorization_rule.revision` and `role_type_mappings.revision` independently inside the same transaction so route-only updates (e.g., dynamic gRPC rule ingestion) do not block backfill mapping updates, while clearing prior mappings when `backfill` is omitted at a newer revision.
@@ -219,7 +220,12 @@ Publish `PermissionUpdateEnvelope` messages (`permissions.<serviceSlug>` Kafka t
   4. Tracks `(tenant, service, object_type, object_id)` in `authorization_resources`.
 - `op: RESOURCE_EVENT_OP_DELETED`, `object: "<type>:<id>"`:
   1. Verifies `<service>` owns `<type>` in `role_type_mappings` or owns `(tenant, service, object_type, object_id)` in `authorization_resources` (cross-service deletes fail permanently).
-  2. Deletes every tuple whose **object** is `object` from OpenFGA and `authorization_tuples` across all tenant labels (backfilled role permissions and manual grants written via `/api/v1/*`, bounded to `1,000` pages of `100` tuples per claim with `object_delete_incomplete` retry) and removes matching `authorization_resources` entries for `(service, object_type, object_id)`. Tuples where `object` appears as a subject/userset are not deleted in this phase (tracked in #183).
+  2. Deletes every tuple whose **object** is `object` from OpenFGA and `authorization_tuples` across all tenant labels (backfilled role permissions and manual grants written via `/api/v1/*`, bounded to `1,000` pages of `100` tuples per claim with `object_delete_incomplete` retry) and removes matching `authorization_resources` entries for `(service, object_type, object_id)`. For `group:<uuid>`, `worker` also drains subject-side `group:<uuid>#member` tuples under the same shared page budget and removes matching `group_roles` and subject-side `authorization_tuples` rows; generic resource subject/userset cleanup for other types remains out of scope (#183).
+
+### Staged `group` Resource Type Rollout (`#153`)
+`hook-service` owns `type group` via `authz/model/services/hook-service/hook-service.fga` and maps `group` (`admin: [can_delete]`, `editor: [can_edit]`, `viewer: [can_view]`) in `hook-service/rules.yaml`. Roll out changes in two stages before flipping `/api/v0/authz/groups*` route rules:
+1. **Stage 1 (`authorization-service` model, backfill config, and `hook-service` lifecycle emission)**: Deploy `authz write-model` and `seed` so `group` permissions (`can_delete`, `can_edit`, `can_view`) and backfill mappings exist while `/api/v0/authz/groups*` route rules stay on `role:admin`, and roll out the `hook-service` changes enforcing canonical lowercase UUID group IDs (`canonical/hook-service#458`) and emitting `CREATED`/`DELETED` `ResourceLifecycleEvent` messages for `group:<uuid>` (`canonical/hook-service#463`).
+2. **Stage 2 (`hook-service` route flip)**: Once `hook-service` emits `group` lifecycle events, update `/api/v0/authz/groups/{groupId}*` rules in `hook-service/rules.yaml` from `role:admin` to `can_view`/`can_edit`/`can_delete` on `group:{groupId}` via `seed` or dynamic gRPC ingestion (`#150`).
 
 ### Operator Backfill Replay (`backfill` CLI)
 After updating a service's `backfill` mappings and running `seed`, replay the updated rules across existing live resources in `authorization_resources`:

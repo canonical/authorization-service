@@ -61,14 +61,45 @@ func (r *fakeReadReq) GetContext() context.Context                  { return r.c
 func (r *fakeReadReq) GetOptions() *client.ClientReadOptions        { return &r.options }
 func (r *fakeReadReq) GetBody() *client.ClientReadRequest           { return &r.body }
 
+type fakeReadModelReq struct {
+	ctx     context.Context
+	options client.ClientReadAuthorizationModelOptions
+}
+
+func (r *fakeReadModelReq) Options(options client.ClientReadAuthorizationModelOptions) client.SdkClientReadAuthorizationModelRequestInterface {
+	r.options = options
+	return r
+}
+func (r *fakeReadModelReq) Body(client.ClientReadAuthorizationModelRequest) client.SdkClientReadAuthorizationModelRequestInterface {
+	return r
+}
+func (r *fakeReadModelReq) Execute() (*client.ClientReadAuthorizationModelResponse, error) {
+	return nil, nil
+}
+func (r *fakeReadModelReq) GetAuthorizationModelIdOverride() *string {
+	return r.options.AuthorizationModelId
+}
+func (r *fakeReadModelReq) GetStoreIdOverride() *string { return nil }
+func (r *fakeReadModelReq) GetContext() context.Context { return r.ctx }
+func (r *fakeReadModelReq) GetBody() *client.ClientReadAuthorizationModelRequest {
+	return &client.ClientReadAuthorizationModelRequest{}
+}
+func (r *fakeReadModelReq) GetOptions() *client.ClientReadAuthorizationModelOptions {
+	return &r.options
+}
+
 type fakeOpenFGAClient struct {
 	openfga.OpenFGAClientInterface
-	requests     []*fakeWriteReq
-	readRequests []*fakeReadReq
-	readTuples   []fgaSdk.Tuple
-	readErr      error
-	errAt        int // 1-indexed call that should fail, 0 = never
-	err          error
+	requests      []*fakeWriteReq
+	readRequests  []*fakeReadReq
+	readTuples    []fgaSdk.Tuple
+	readByFilter  func(client.ClientReadRequest) []fgaSdk.Tuple
+	readErr       error
+	model         *fgaSdk.AuthorizationModel
+	readModelReqs int
+	readModelErr  error
+	errAt         int // 1-indexed call that should fail, 0 = never
+	err           error
 }
 
 func (c *fakeOpenFGAClient) Write(ctx context.Context) client.SdkClientWriteRequestInterface {
@@ -79,10 +110,26 @@ func (c *fakeOpenFGAClient) Read(ctx context.Context) client.SdkClientReadReques
 	return &fakeReadReq{ctx: ctx}
 }
 
+func (c *fakeOpenFGAClient) ReadAuthorizationModel(ctx context.Context) client.SdkClientReadAuthorizationModelRequestInterface {
+	return &fakeReadModelReq{ctx: ctx}
+}
+
+func (c *fakeOpenFGAClient) ReadAuthorizationModelExecute(client.SdkClientReadAuthorizationModelRequestInterface) (*client.ClientReadAuthorizationModelResponse, error) {
+	c.readModelReqs++
+	if c.readModelErr != nil {
+		return nil, c.readModelErr
+	}
+	return &client.ClientReadAuthorizationModelResponse{AuthorizationModel: c.model}, nil
+}
+
 func (c *fakeOpenFGAClient) ReadExecute(req client.SdkClientReadRequestInterface) (*client.ClientReadResponse, error) {
-	c.readRequests = append(c.readRequests, req.(*fakeReadReq))
+	r := req.(*fakeReadReq)
+	c.readRequests = append(c.readRequests, r)
 	if c.readErr != nil {
 		return nil, c.readErr
+	}
+	if c.readByFilter != nil {
+		return &client.ClientReadResponse{Tuples: c.readByFilter(r.body)}, nil
 	}
 	return &client.ClientReadResponse{Tuples: c.readTuples}, nil
 }
@@ -323,5 +370,130 @@ func TestOpenFGAApplier_ReadObjectTuples(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ReadObjectTuples = %+v, want %+v", got, want)
+	}
+}
+
+func modelWithSubjectRel(typeName, relName, subjType, subjRel string) fgaSdk.TypeDefinition {
+	userset := fgaSdk.Userset{}
+	return fgaSdk.TypeDefinition{
+		Type:      typeName,
+		Relations: &map[string]fgaSdk.Userset{relName: userset},
+		Metadata: &fgaSdk.Metadata{
+			Relations: &map[string]fgaSdk.RelationMetadata{
+				relName: {
+					DirectlyRelatedUserTypes: &[]fgaSdk.RelationReference{
+						{Type: subjType, Relation: &subjRel},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestOpenFGAApplier_ReadRoleTuples_IncludesGroupGrants(t *testing.T) {
+	const gid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	fga := &fakeOpenFGAClient{
+		model: &fgaSdk.AuthorizationModel{
+			TypeDefinitions: []fgaSdk.TypeDefinition{
+				{Type: "user"},
+				modelWithSubjectRel("group", "can_edit", "role", "assignee"),
+				modelWithSubjectRel("role", "assignee", "group", "member"),
+				modelWithSubjectRel("generic-asset", "can_view", "role", "assignee"),
+			},
+		},
+		readByFilter: func(req client.ClientReadRequest) []fgaSdk.Tuple {
+			if req.Object != nil && *req.Object == "group:" {
+				return []fgaSdk.Tuple{{Key: fgaSdk.TupleKey{User: "role:r1#assignee", Relation: "can_edit", Object: "group:" + gid}}}
+			}
+			return nil
+		},
+	}
+	a := NewOpenFGAApplier(fga, "model-1")
+
+	got, err := a.ReadRoleTuples(context.Background(), "r1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []client.ClientTupleKey{{User: "role:r1#assignee", Relation: "can_edit", Object: "group:" + gid}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ReadRoleTuples = %+v, want %+v", got, want)
+	}
+}
+
+func TestOpenFGAApplier_ReadGroupSubjectTuples_ReadsAndCachesTypes(t *testing.T) {
+	const gid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	fga := &fakeOpenFGAClient{
+		model: &fgaSdk.AuthorizationModel{
+			TypeDefinitions: []fgaSdk.TypeDefinition{
+				{Type: "user"},
+				modelWithSubjectRel("group", "can_edit", "role", "assignee"),
+				modelWithSubjectRel("role", "assignee", "group", "member"),
+				modelWithSubjectRel("tenant", "can_delete", "group", "member"),
+				modelWithSubjectRel("generic-asset", "can_view", "role", "assignee"),
+			},
+		},
+		readByFilter: func(req client.ClientReadRequest) []fgaSdk.Tuple {
+			if req.Object != nil && *req.Object == "role:" {
+				return []fgaSdk.Tuple{{Key: fgaSdk.TupleKey{User: "group:" + gid + "#member", Relation: "assignee", Object: "role:r1"}}}
+			}
+			if req.Object != nil && *req.Object == "tenant:" {
+				return []fgaSdk.Tuple{{Key: fgaSdk.TupleKey{User: "group:" + gid + "#member", Relation: "can_delete", Object: "tenant:300"}}}
+			}
+			return nil
+		},
+	}
+	a := NewOpenFGAApplier(fga, "model-1")
+
+	got, err := a.ReadGroupSubjectTuples(context.Background(), gid)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := []client.ClientTupleKey{
+		{User: "group:" + gid + "#member", Relation: "assignee", Object: "role:r1"},
+		{User: "group:" + gid + "#member", Relation: "can_delete", Object: "tenant:300"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ReadGroupSubjectTuples = %+v, want %+v", got, want)
+	}
+
+	// Second call and ReadRoleTuples reuse the single cached model read.
+	if _, err := a.ReadGroupSubjectTuples(context.Background(), gid); err != nil {
+		t.Fatalf("second call unexpected error: %v", err)
+	}
+	if _, err := a.ReadRoleTuples(context.Background(), "r1"); err != nil {
+		t.Fatalf("ReadRoleTuples unexpected error: %v", err)
+	}
+	if fga.readModelReqs != 1 {
+		t.Fatalf("expected 1 ReadAuthorizationModel call across group+role reads, got %d", fga.readModelReqs)
+	}
+}
+
+func TestOpenFGAApplier_ReadAuthorizationModelErrorNotCached(t *testing.T) {
+	const gid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	boom := errors.New("openfga model unavailable")
+	fga := &fakeOpenFGAClient{
+		readModelErr: boom,
+		model: &fgaSdk.AuthorizationModel{
+			TypeDefinitions: []fgaSdk.TypeDefinition{
+				modelWithSubjectRel("role", "assignee", "group", "member"),
+			},
+		},
+	}
+	a := NewOpenFGAApplier(fga, "model-1")
+
+	if _, err := a.ReadGroupSubjectTuples(context.Background(), gid); !errors.Is(err, boom) {
+		t.Fatalf("expected %v, got %v", boom, err)
+	}
+	if _, err := a.ReadRoleTuples(context.Background(), "r1"); !errors.Is(err, boom) {
+		t.Fatalf("expected %v, got %v", boom, err)
+	}
+
+	// Clearing the transient error allows the next call to load and cache the model.
+	fga.readModelErr = nil
+	if _, err := a.ReadGroupSubjectTuples(context.Background(), gid); err != nil {
+		t.Fatalf("unexpected error after clearing readModelErr: %v", err)
+	}
+	if fga.readModelReqs != 3 {
+		t.Fatalf("expected 3 ReadAuthorizationModel attempts (2 failed + 1 succeeded), got %d", fga.readModelReqs)
 	}
 }

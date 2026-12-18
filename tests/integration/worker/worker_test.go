@@ -57,6 +57,10 @@ func (a *fakeApplier) ReadObjectTuples(context.Context, string) ([]client.Client
 	return nil, nil
 }
 
+func (a *fakeApplier) ReadGroupSubjectTuples(context.Context, string) ([]client.ClientTupleKey, error) {
+	return nil, nil
+}
+
 // newTestPostgres is a package-level helper that redirects to the suite helper.
 func newTestPostgres(t *testing.T) (*postgres.Client, *pgxpool.Pool) {
 	return suite.NewTestPostgres(t, pgDSN, pgConfig)

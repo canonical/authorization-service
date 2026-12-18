@@ -266,6 +266,9 @@ type role
 type group
   relations
     define member: [user]
+    define can_delete: [user, role#assignee]
+    define can_edit: [user, role#assignee] or can_delete
+    define can_view: [user, role#assignee] or can_edit or member
 
 type service
   relations
@@ -341,9 +344,10 @@ func TestAuthenticate_ResolvesTenantAndContextualGroups(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "u1", c.sub)
 	assert.Equal(t, "t1", c.tenantID)
-	// Deduplicated contextual tuples and normalized group list.
+	// Deduplicated contextual tuples.
 	assert.Len(t, c.contextual, 2)
-	assert.Equal(t, []string{"11111111-2222-4333-8444-555555555555", "22222222-3333-4444-8555-666666666666"}, c.groups)
+	assert.Equal(t, "group:11111111-2222-4333-8444-555555555555", c.contextual[0].Object)
+	assert.Equal(t, "group:22222222-3333-4444-8555-666666666666", c.contextual[1].Object)
 
 	// Explicit tenant param overrides the token claim, including an explicitly
 	// empty value selecting global scope.
@@ -378,7 +382,9 @@ func TestInspectGrantPayload(t *testing.T) {
 		svc, _ := newTestService(t, map[string]any{"sub": "u1"}, true)
 		for _, item := range []permissions.PermissionItem{
 			{ResourceType: "role", ResourceID: "r1", PermissionType: "assignee"},
-			{ResourceType: "group", ResourceID: "g1", PermissionType: "member"},
+			{ResourceType: "group", ResourceID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", PermissionType: "member"},
+			{ResourceType: "group", ResourceID: "g1", PermissionType: "can_view"},
+			{ResourceType: "group", ResourceID: "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE", PermissionType: "can_view"},
 			{ResourceType: "service", ResourceID: "portal", PermissionType: "can_access"},
 			{ResourceType: "support/feature", ResourceID: "admin", PermissionType: "can_access"},
 			{ResourceType: "tenant", ResourceID: "1", PermissionType: "unknown"},
@@ -386,6 +392,14 @@ func TestInspectGrantPayload(t *testing.T) {
 			err := svc.inspectGrantPayload(context.Background(), &caller{sub: "u1"}, []permissions.PermissionItem{item}, "user", "test")
 			require.ErrorIs(t, err, errInvalidArgument, "expected InvalidArgument for %+v", item)
 		}
+	})
+
+	t.Run("allows manageable group permission with canonical UUID", func(t *testing.T) {
+		svc, _ := newTestService(t, map[string]any{"sub": "u1"}, true)
+		err := svc.inspectGrantPayload(context.Background(), &caller{sub: "u1"}, []permissions.PermissionItem{
+			{ResourceType: "group", ResourceID: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", PermissionType: "can_view"},
+		}, "user", "test")
+		require.NoError(t, err)
 	})
 
 	t.Run("allows temporary */group for user subject only", func(t *testing.T) {
@@ -508,30 +522,29 @@ func TestBuildContextualTuples_GroupLimit(t *testing.T) {
 	for i := range groups {
 		groups[i] = fmt.Sprintf("%08d-0000-4000-8000-000000000000", i)
 	}
-	tuples, _, err := buildContextualTuples("u1", groups)
+	tuples, err := buildContextualTuples("u1", groups)
 	require.NoError(t, err)
 	assert.Len(t, tuples, 100)
 
 	// Duplicates do not count towards the cap.
 	withDuplicate := append(append([]string{}, groups...), "00000000-0000-4000-8000-000000000000")
-	tuples, _, err = buildContextualTuples("u1", withDuplicate)
+	tuples, err = buildContextualTuples("u1", withDuplicate)
 	require.NoError(t, err)
 	assert.Len(t, tuples, 100)
 
 	tooMany := append(append([]string{}, groups...), "00000100-0000-4000-8000-000000000000")
-	_, _, err = buildContextualTuples("u1", tooMany)
+	_, err = buildContextualTuples("u1", tooMany)
 	require.Error(t, err)
 }
 
 func TestBuildContextualTuples_NormalizesAndDedups(t *testing.T) {
-	tuples, normalized, err := buildContextualTuples("u1", []string{
+	tuples, err := buildContextualTuples("u1", []string{
 		"AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
 		"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
 	})
 	require.NoError(t, err)
 	require.Len(t, tuples, 1)
 	assert.Equal(t, "group:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", tuples[0].Object)
-	assert.Equal(t, []string{"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}, normalized)
 }
 
 func TestEnqueue_RejectsMismatchedReplay(t *testing.T) {
