@@ -79,6 +79,9 @@ type group
 type role
   relations
     define assignee: [user, group#member]
+    define can_delete: [user, role#assignee]
+    define can_edit: [user, role#assignee] or can_delete
+    define can_view: [user, role#assignee] or can_edit or assignee
 
 type tenant
   relations
@@ -275,7 +278,7 @@ func TestManagement_EndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListAvailablePermissions: %v", err)
 	}
-	var sawGenericAsset, sawSupportGroup, sawGroup bool
+	var sawGenericAsset, sawSupportGroup, sawGroup, sawRole bool
 	for _, rt := range catResp.GetResourceTypes() {
 		switch rt.GetResourceType() {
 		case "generic-asset":
@@ -292,14 +295,21 @@ func TestManagement_EndToEnd(t *testing.T) {
 					t.Fatalf("ephemeral group#member must not appear in assignable catalog")
 				}
 			}
+		case "role":
+			sawRole = true
+			for _, p := range rt.GetPermissionTypes() {
+				if p == "assignee" {
+					t.Fatalf("reserved role#assignee must not appear in assignable catalog")
+				}
+			}
 		case "support/group":
 			sawSupportGroup = true
-		case "user", "role", "service":
+		case "user", "service":
 			t.Fatalf("core primitive %q must be excluded from assignable catalog", rt.GetResourceType())
 		}
 	}
-	if !sawGenericAsset || !sawSupportGroup || !sawGroup {
-		t.Fatalf("expected generic-asset, group, and support/group in permission catalog, got %+v", catResp.GetResourceTypes())
+	if !sawGenericAsset || !sawSupportGroup || !sawGroup || !sawRole {
+		t.Fatalf("expected generic-asset, group, role, and support/group in permission catalog, got %+v", catResp.GetResourceTypes())
 	}
 	// ── Auth: missing/unknown token → Unauthenticated ─────────────────────
 	if _, err := cli.ListAvailablePermissions(metadata.NewOutgoingContext(ctx, bearer("bogus")), &messagesv1.ListAvailablePermissionsRequest{}); status.Code(err) != codes.Unauthenticated {
@@ -927,6 +937,29 @@ func TestManagement_EndToEnd(t *testing.T) {
 	})
 	if err != nil || len(rolePermsViewPage2.GetPermissions()) != 1 || rolePermsViewPage2.GetNextCursor() != "" {
 		t.Fatalf("expected page 2 without next_cursor, got %+v err=%v", rolePermsViewPage2, err)
+	}
+	// Verify opaque cursor contract: raw integer and cross-endpoint cursors are rejected.
+	if _, err := cli.ListRolePermissions(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListRolePermissionsRequest{
+		RoleId: roleID,
+		After:  "1",
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for raw integer cursor, got %v", err)
+	}
+	if _, err := cli.ListRoles(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListRolesRequest{
+		After: rolePermsViewPage1.GetNextCursor(),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for cross-endpoint cursor, got %v", err)
+	}
+	roleCatalog, err := cli.ListAvailablePermissions(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListAvailablePermissionsRequest{
+		ResourceType: "role",
+	})
+	if err != nil || len(roleCatalog.GetResourceTypes()) != 1 {
+		t.Fatalf("expected manageable role in ListAvailablePermissions, got %+v err=%v", roleCatalog, err)
+	}
+	for _, perm := range roleCatalog.GetResourceTypes()[0].GetPermissionTypes() {
+		if perm == "assignee" {
+			t.Fatal("role#assignee must not be exposed in ListAvailablePermissions")
+		}
 	}
 	rolePermsExact, err := cli.ListRolePermissions(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListRolePermissionsRequest{
 		RoleId:         roleID,
