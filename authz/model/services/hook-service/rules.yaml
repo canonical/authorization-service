@@ -1,6 +1,6 @@
 version: "1"
 service: hook-service
-revision: "2026.09.22.1"
+revision: "2026.12.17.1"
 description: |
   Route protection rules for the federated hook-service admin API.
   Enforces coarse-grained authorization requiring role:admin assignee membership across all admin endpoints.
@@ -86,3 +86,9 @@ rules:
         permission: assignee
         object_resource_type: role
         object_resource_id: 'admin'
+backfill:
+  - object_resource_type: group
+    role_types:
+      admin: [can_delete]
+      editor: [can_edit]
+      viewer: [can_view]

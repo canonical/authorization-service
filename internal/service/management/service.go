@@ -15,7 +15,6 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"log/slog"
-	"slices"
 	"time"
 	"unicode"
 
@@ -122,7 +121,6 @@ type caller struct {
 	sub           string
 	tokenTenantID string
 	tenantID      string
-	groups        []string
 	contextual    []client.ClientContextualTupleKey
 }
 
@@ -167,7 +165,7 @@ func (s *Service) authenticate(ctx context.Context, bearerToken string, tenantPa
 		}
 	}
 
-	ctxTuples, normalizedGroups, err := buildContextualTuples(claims.GetSub(), claims.GetGroups())
+	ctxTuples, err := buildContextualTuples(claims.GetSub(), claims.GetGroups())
 	if err != nil {
 		s.logger.WarnContext(ctx, "Invalid groups claim in management token", "subject", claims.GetSub(), "tenant", tenant)
 		return nil, errUnauthenticated
@@ -177,7 +175,6 @@ func (s *Service) authenticate(ctx context.Context, bearerToken string, tenantPa
 		sub:           claims.GetSub(),
 		tokenTenantID: tokenTenant,
 		tenantID:      tenant,
-		groups:        normalizedGroups,
 		contextual:    ctxTuples,
 	}, nil
 }
@@ -193,14 +190,13 @@ var (
 )
 
 // buildContextualTuples builds deduplicated contextual group membership tuples
-// and returns the deduplicated canonical group identifiers.
-func buildContextualTuples(userSub string, groups []string) ([]client.ClientContextualTupleKey, []string, error) {
+// from canonical lowercase group UUIDs.
+func buildContextualTuples(userSub string, groups []string) ([]client.ClientContextualTupleKey, error) {
 	if len(groups) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 	seen := make(map[string]struct{}, min(len(groups), maxContextualGroups))
 	out := make([]client.ClientContextualTupleKey, 0, min(len(groups), maxContextualGroups))
-	normalized := make([]string, 0, min(len(groups), maxContextualGroups))
 	user := "user:" + userSub
 	for _, g := range groups {
 		if g == "" {
@@ -208,19 +204,18 @@ func buildContextualTuples(userSub string, groups []string) ([]client.ClientCont
 		}
 		canonical, ok := permissions.CanonicalGroupUUID(g)
 		if !ok {
-			return nil, nil, fmt.Errorf("invalid group identifier")
+			return nil, fmt.Errorf("invalid group identifier")
 		}
 		if _, ok := seen[canonical]; ok {
 			continue
 		}
 		if len(out) >= maxContextualGroups {
-			return nil, nil, fmt.Errorf("group count exceeds maximum")
+			return nil, fmt.Errorf("group count exceeds maximum")
 		}
 		seen[canonical] = struct{}{}
 		out = append(out, client.ClientContextualTupleKey{User: user, Relation: "member", Object: "group:" + canonical})
-		normalized = append(normalized, canonical)
 	}
-	return out, normalized, nil
+	return out, nil
 }
 
 // requireAdmin enforces the tenant/global admin gate for role and assignment
@@ -263,16 +258,18 @@ func (s *Service) requireTenantRead(ctx context.Context, c *caller, tenant strin
 	return nil
 }
 
-// requireGroupRead enforces the Phase 1 interim group read gate: the caller must
-// be a contextual member of group:{groupID} (with tenant read access) or a
-// tenant/global admin.
-func (s *Service) requireGroupRead(ctx context.Context, c *caller, tenant, groupID string) error {
-	// Fast path: caller's token lists the group, but still enforce tenant read
-	// so a group member cannot probe cross-tenant or global role metadata.
-	if slices.Contains(c.groups, groupID) {
-		return s.requireTenantRead(ctx, c, tenant)
+// requireGroupAccess enforces an OpenFGA access check on group:{groupID}. The
+// relation is "can_view" or "can_edit"; group#member (contextual) satisfies
+// can_view through the model's "or member" rewrite.
+func (s *Service) requireGroupAccess(ctx context.Context, c *caller, groupID, relation string) error {
+	allowed, err := s.check(ctx, c, "user:"+c.sub, relation, "group:"+groupID)
+	if err != nil {
+		return err
 	}
-	return s.requireAdmin(ctx, c, tenant)
+	if !allowed {
+		return errPermissionDenied
+	}
+	return nil
 }
 
 // requireActiveRole verifies roleID references an active role in the tenant.

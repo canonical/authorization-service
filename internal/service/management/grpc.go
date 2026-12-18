@@ -127,6 +127,20 @@ func (s *GRPCServer) auth(ctx context.Context, tenantParam *string) (*caller, er
 	return c, nil
 }
 
+// authStrictTenant authenticates the request and enforces strict jwt.tenant_id
+// scoping, rejecting an empty token tenant claim or a mismatched ?tenant=
+// parameter with PermissionDenied.
+func (s *GRPCServer) authStrictTenant(ctx context.Context, tenantParam *string) (*caller, error) {
+	c, err := s.auth(ctx, tenantParam)
+	if err != nil {
+		return nil, err
+	}
+	if c.tokenTenantID == "" || (tenantParam != nil && *tenantParam != c.tokenTenantID) {
+		return nil, mapErr(errPermissionDenied)
+	}
+	return c, nil
+}
+
 // setAccepted sets the 202 Accepted status and Location header for async mutations.
 // When the resolved tenant differs from the token tenant, ?tenant= is preserved
 // so following Location inspects the same tenant scope.
@@ -589,19 +603,18 @@ func (s *GRPCServer) ListUserPermissions(ctx context.Context, req *messagesv1.Li
 }
 
 func (s *GRPCServer) ListGroupPermissions(ctx context.Context, req *messagesv1.ListGroupPermissionsRequest) (*messagesv1.ListManagementPermissionsResponse, error) {
-	c, err := s.auth(ctx, req.Tenant)
+	c, err := s.authStrictTenant(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
 	if !permissions.ValidateGroupUUID(req.GetGroupId()) {
 		return nil, mapErr(errInvalidArgument)
 	}
-	tenant := c.tenantID
-	if err := s.svc.requireGroupRead(ctx, c, tenant, req.GetGroupId()); err != nil {
+	if err := s.svc.requireGroupAccess(ctx, c, req.GetGroupId(), "can_view"); err != nil {
 		return nil, mapErr(err)
 	}
 	return s.listPermissions(func(f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
-		return s.svc.mgmt.ListGroupPermissions(ctx, tenant, req.GetGroupId(), f)
+		return s.svc.mgmt.ListGroupPermissions(ctx, c.tokenTenantID, req.GetGroupId(), f)
 	}, req.GetResourceType(), req.GetResourceId(), req.GetPermissionType(), req.GetExact(), req.GetAfter(), req.GetPageSize())
 }
 
@@ -867,15 +880,14 @@ func (s *GRPCServer) RemoveUserRole(ctx context.Context, req *messagesv1.RemoveR
 }
 
 func (s *GRPCServer) ListGroupRoles(ctx context.Context, req *messagesv1.ListGroupRolesRequest) (*messagesv1.ListRolesResponse, error) {
-	c, err := s.auth(ctx, req.Tenant)
+	c, err := s.authStrictTenant(ctx, req.Tenant)
 	if err != nil {
 		return nil, err
 	}
 	if !permissions.ValidateGroupUUID(req.GetGroupId()) {
 		return nil, mapErr(errInvalidArgument)
 	}
-	tenant := c.tenantID
-	if err := s.svc.requireGroupRead(ctx, c, tenant, req.GetGroupId()); err != nil {
+	if err := s.svc.requireGroupAccess(ctx, c, req.GetGroupId(), "can_view"); err != nil {
 		return nil, mapErr(err)
 	}
 	after, err := parseCursor(req.GetAfter())
@@ -886,7 +898,7 @@ func (s *GRPCServer) ListGroupRoles(ctx context.Context, req *messagesv1.ListGro
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	roles, next, err := s.svc.mgmt.ListGroupRoles(ctx, tenant, req.GetGroupId(), after, pageSize)
+	roles, next, err := s.svc.mgmt.ListGroupRoles(ctx, c.tokenTenantID, req.GetGroupId(), after, pageSize)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -903,68 +915,42 @@ func (s *GRPCServer) ListGroupRoles(ctx context.Context, req *messagesv1.ListGro
 // TODO(#160): revisit whether role assignment requires caller privilege checks
 // against role grants or continues following tenant-admin IAM delegation.
 func (s *GRPCServer) AssignGroupRole(ctx context.Context, req *messagesv1.AssignGroupRoleRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.Tenant)
-	if err != nil {
-		return nil, err
-	}
-	if !permissions.ValidateGroupUUID(req.GetGroupId()) {
-		return nil, mapErr(errInvalidArgument)
-	}
-	tenant := c.tenantID
-	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
-		return nil, mapErr(err)
-	}
-	roleID, err := parseRoleID(req.GetRoleId())
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	if err := s.svc.requireActiveRole(ctx, tenant, roleID); err != nil {
-		return nil, mapErr(err)
-	}
-	ops := []*messagesv1.PermissionOperation{{
-		Op:       messagesv1.PermissionOp_PERMISSION_OP_WRITE,
-		Subject:  "group:" + req.GetGroupId() + "#member",
-		Relation: "assignee",
-		Object:   "role:" + roleID,
-	}}
-	opID, err := s.svc.enqueue(ctx, c, tenant, "assign_group_role", ops, idempotencyKey(ctx), req)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	setAccepted(ctx, opID, tenant, c.tokenTenantID)
-	return &messagesv1.MutationAccepted{OperationId: opID, Status: "received"}, nil
+	return s.mutateGroupRole(ctx, req.Tenant, req.GetGroupId(), req.GetRoleId(), messagesv1.PermissionOp_PERMISSION_OP_WRITE, "assign_group_role", req)
 }
 
 func (s *GRPCServer) RemoveGroupRole(ctx context.Context, req *messagesv1.RemoveGroupRoleAssignmentRequest) (*messagesv1.MutationAccepted, error) {
-	c, err := s.auth(ctx, req.Tenant)
+	return s.mutateGroupRole(ctx, req.Tenant, req.GetGroupId(), req.GetRoleId(), messagesv1.PermissionOp_PERMISSION_OP_DELETE, "remove_group_role", req)
+}
+
+func (s *GRPCServer) mutateGroupRole(ctx context.Context, reqTenant *string, groupID, rawRoleID string, op messagesv1.PermissionOp, rpc string, request proto.Message) (*messagesv1.MutationAccepted, error) {
+	c, err := s.authStrictTenant(ctx, reqTenant)
 	if err != nil {
 		return nil, err
 	}
-	if !permissions.ValidateGroupUUID(req.GetGroupId()) {
+	if !permissions.ValidateGroupUUID(groupID) {
 		return nil, mapErr(errInvalidArgument)
 	}
-	tenant := c.tenantID
-	if err := s.svc.requireAdmin(ctx, c, tenant); err != nil {
+	if err := s.svc.requireGroupAccess(ctx, c, groupID, "can_edit"); err != nil {
 		return nil, mapErr(err)
 	}
-	roleID, err := parseRoleID(req.GetRoleId())
+	roleID, err := parseRoleID(rawRoleID)
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	if err := s.svc.requireActiveRole(ctx, tenant, roleID); err != nil {
+	if err := s.svc.requireActiveRole(ctx, c.tokenTenantID, roleID); err != nil {
 		return nil, mapErr(err)
 	}
 	ops := []*messagesv1.PermissionOperation{{
-		Op:       messagesv1.PermissionOp_PERMISSION_OP_DELETE,
-		Subject:  "group:" + req.GetGroupId() + "#member",
+		Op:       op,
+		Subject:  "group:" + groupID + "#member",
 		Relation: "assignee",
 		Object:   "role:" + roleID,
 	}}
-	opID, err := s.svc.enqueue(ctx, c, tenant, "remove_group_role", ops, idempotencyKey(ctx), req)
+	opID, err := s.svc.enqueue(ctx, c, c.tokenTenantID, rpc, ops, idempotencyKey(ctx), request)
 	if err != nil {
 		return nil, mapErr(err)
 	}
-	setAccepted(ctx, opID, tenant, c.tokenTenantID)
+	setAccepted(ctx, opID, c.tokenTenantID, c.tokenTenantID)
 	return &messagesv1.MutationAccepted{OperationId: opID, Status: "received"}, nil
 }
 

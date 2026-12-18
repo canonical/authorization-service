@@ -33,9 +33,9 @@ type openFGAApplier struct {
 	modelID string
 	metrics ApplierMetrics
 
-	typesMu      sync.Mutex
-	grantObjType []string
-	typesLoaded  bool
+	typesMu     sync.Mutex
+	modelTypes  []fgaSdk.TypeDefinition
+	modelLoaded bool
 }
 
 // NewOpenFGAApplier constructs the production TupleApplier with no-op metrics.
@@ -82,26 +82,11 @@ func (a *openFGAApplier) ReadRoleTuples(ctx context.Context, roleID string) ([]c
 		return tuples, nil
 	}
 
-	objectTypes, err := a.roleGrantObjectTypes(ctx)
+	objectTypes, err := a.subjectGrantObjectTypes(ctx, "role", "role", "assignee")
 	if err != nil {
 		return nil, err
 	}
-	for _, objectType := range objectTypes {
-		remaining := maxTuplesPerWrite - len(tuples)
-		if remaining <= 0 {
-			break
-		}
-		prefix := objectType + ":"
-		grants, err := a.readTuples(ctx, client.ClientReadRequest{
-			User:   &roleSubject,
-			Object: &prefix,
-		}, remaining)
-		if err != nil {
-			return nil, err
-		}
-		tuples = append(tuples, grants...)
-	}
-	return tuples, nil
+	return a.readSubjectTuples(ctx, tuples, roleSubject, objectTypes)
 }
 
 // ReadObjectTuples returns up to maxTuplesPerWrite tuples in OpenFGA
@@ -112,15 +97,64 @@ func (a *openFGAApplier) ReadObjectTuples(ctx context.Context, object string) ([
 	}, maxTuplesPerWrite)
 }
 
-// roleGrantObjectTypes returns the OpenFGA object types in the configured model
-// that accept role#assignee grants (excluding "role" and "group"). OpenFGA Read
-// requires a non-empty object type prefix whenever a tuple_key filter is supplied.
-func (a *openFGAApplier) roleGrantObjectTypes(ctx context.Context) ([]string, error) {
+// ReadGroupSubjectTuples returns up to maxTuplesPerWrite tuples in OpenFGA
+// where the group acts as a subject (group:<id>#member) across all object types
+// that accept group#member. The caller repeats the read after each delete batch
+// until it returns empty.
+func (a *openFGAApplier) ReadGroupSubjectTuples(ctx context.Context, groupID string) ([]client.ClientTupleKey, error) {
+	groupSubject := "group:" + groupID + "#member"
+
+	objectTypes, err := a.subjectGrantObjectTypes(ctx, "", "group", "member")
+	if err != nil {
+		return nil, err
+	}
+	return a.readSubjectTuples(ctx, make([]client.ClientTupleKey, 0, maxTuplesPerWrite), groupSubject, objectTypes)
+}
+
+func (a *openFGAApplier) readSubjectTuples(ctx context.Context, tuples []client.ClientTupleKey, subject string, objectTypes []string) ([]client.ClientTupleKey, error) {
+	for _, objectType := range objectTypes {
+		remaining := maxTuplesPerWrite - len(tuples)
+		if remaining <= 0 {
+			break
+		}
+		prefix := objectType + ":"
+		grants, err := a.readTuples(ctx, client.ClientReadRequest{
+			User:   &subject,
+			Object: &prefix,
+		}, remaining)
+		if err != nil {
+			return nil, err
+		}
+		tuples = append(tuples, grants...)
+	}
+	return tuples, nil
+}
+
+// subjectGrantObjectTypes returns the OpenFGA object types in the configured
+// model (excluding skipType) that accept subjType#subjRel as a subject. The
+// underlying authorization model is fetched once and cached under typesMu.
+func (a *openFGAApplier) subjectGrantObjectTypes(ctx context.Context, skipType, subjType, subjRel string) ([]string, error) {
+	typeDefs, err := a.loadModelTypeDefinitions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var types []string
+	for _, td := range typeDefs {
+		t := td.GetType()
+		if t == skipType || !typeAcceptsSubject(td, subjType, subjRel) {
+			continue
+		}
+		types = append(types, t)
+	}
+	return types, nil
+}
+
+func (a *openFGAApplier) loadModelTypeDefinitions(ctx context.Context) ([]fgaSdk.TypeDefinition, error) {
 	a.typesMu.Lock()
-	if a.typesLoaded {
-		types := a.grantObjType
+	if a.modelLoaded {
+		defs := a.modelTypes
 		a.typesMu.Unlock()
-		return types, nil
+		return defs, nil
 	}
 	a.typesMu.Unlock()
 
@@ -133,28 +167,21 @@ func (a *openFGAApplier) roleGrantObjectTypes(ctx context.Context) ([]string, er
 	}
 	resp, err := a.fga.ReadAuthorizationModelExecute(req)
 	if err != nil {
-		return nil, fmt.Errorf("read authorization model for role cleanup: %w", err)
+		return nil, fmt.Errorf("read authorization model for cleanup: %w", err)
 	}
 
-	var types []string
 	model := resp.GetAuthorizationModel()
-	for _, td := range model.GetTypeDefinitions() {
-		t := td.GetType()
-		if t == "role" || t == "group" || !typeAcceptsRoleAssignee(td) {
-			continue
-		}
-		types = append(types, t)
-	}
+	defs := model.GetTypeDefinitions()
 	a.typesMu.Lock()
-	a.grantObjType = types
-	a.typesLoaded = true
+	a.modelTypes = defs
+	a.modelLoaded = true
 	a.typesMu.Unlock()
-	return types, nil
+	return defs, nil
 }
 
-// typeAcceptsRoleAssignee reports whether any relation on td accepts role#assignee.
+// typeAcceptsSubject reports whether any relation on td accepts subjType#subjRel.
 // When metadata is absent (synthetic unit-test fixtures), any relation-bearing type matches.
-func typeAcceptsRoleAssignee(td fgaSdk.TypeDefinition) bool {
+func typeAcceptsSubject(td fgaSdk.TypeDefinition, subjType, subjRel string) bool {
 	if len(td.GetRelations()) == 0 {
 		return false
 	}
@@ -163,8 +190,8 @@ func typeAcceptsRoleAssignee(td fgaSdk.TypeDefinition) bool {
 		return true
 	}
 	for _, rm := range meta.GetRelations() {
-		for _, ref := range rm.GetDirectlyRelatedUserTypes() {
-			if ref.GetType() == "role" && ref.GetRelation() == "assignee" {
+		for _, drut := range rm.GetDirectlyRelatedUserTypes() {
+			if drut.GetType() == subjType && drut.GetRelation() == subjRel {
 				return true
 			}
 		}

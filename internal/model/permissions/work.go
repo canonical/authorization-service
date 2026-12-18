@@ -106,12 +106,19 @@ func FormatSubject(baseSubject string, userSetRelation *string) string {
 	return baseSubject
 }
 
-// ValidatePersistedObject rejects persisted tuple operations whose target object
-// uses the core "group" type (core group memberships are ephemeral contextual
-// tuples derived from STS TokenClaims.groups).
-func ValidatePersistedObject(object string) error {
-	if typ, _, ok := strings.Cut(object, ":"); ok && typ == "group" {
-		return fmt.Errorf("persisted tuples targeting core type %q are forbidden; group memberships are contextual-only", typ)
+// ValidatePersistedTuple rejects persisted tuple operations that would store the
+// ephemeral core "group#member" membership as a persisted tuple or target a
+// non-UUID group object. Group memberships are derived from STS TokenClaims.groups
+// and injected as contextual tuples at request time, so only non-member relations
+// on canonical lowercase UUID group:<uuid> objects may be persisted.
+func ValidatePersistedTuple(relation, object string) error {
+	if typ, id, ok := strings.Cut(object, ":"); ok {
+		if IsEphemeralRelation(typ, relation) {
+			return fmt.Errorf("persisted tuples targeting core type %q with relation %q are forbidden; group memberships are contextual-only", typ, relation)
+		}
+		if typ == "group" && !ValidateGroupUUID(id) {
+			return fmt.Errorf("group object %q must use a canonical lowercase UUID", object)
+		}
 	}
 	return nil
 }

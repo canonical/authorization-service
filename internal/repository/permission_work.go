@@ -97,6 +97,7 @@ type ResourceWorkRepository interface {
 	ListBackfillGrants(ctx context.Context, serviceSlug, objectType, tenant string) ([]permissions.BackfillTupleGrant, error)
 	MirrorResourceChunk(ctx context.Context, id, service string, writes, deletes []permissions.Tuple, createdResources []permissions.ResourceRecord) error
 	DeleteObjectTuples(ctx context.Context, objectType, objectID string) error
+	DeleteGroupSubjectTuples(ctx context.Context, groupID string) error
 	RecordResourceProcessed(ctx context.Context, id, service string, writes, deletes []permissions.Tuple, createdResources, deletedResources []permissions.ResourceRecord) error
 	ListResourcesForBackfill(ctx context.Context, serviceSlug, tenant string, afterSeqID int64, limit int) ([]permissions.ResourceRecord, int64, error)
 }
@@ -435,6 +436,37 @@ func (r *PostgresPermissionWorkRepository) DeleteObjectTuples(ctx context.Contex
 		WHERE object_type = $1 AND object_id = $2
 	`, objectType, objectID); err != nil {
 		return fmt.Errorf("failed to delete authorization_tuples for object %s:%s: %w", objectType, objectID, err)
+	}
+	return nil
+}
+
+// DeleteGroupSubjectTuples removes group_roles rows and subject-side
+// group:<groupID>#member mirror rows from authorization_tuples in a single
+// transaction. Called right after OpenFGA subject drain completes so retries on
+// both DELETED and DELETED-then-CREATED envelopes leave no stale mirror rows.
+func (r *PostgresPermissionWorkRepository) DeleteGroupSubjectTuples(ctx context.Context, groupID string) (err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery("delete_group_subject_tuples", err, time.Since(start)) }()
+
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin group subject cleanup tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err = tx.Exec(ctx, `
+		DELETE FROM authorization_tuples
+		WHERE subject_type = 'group' AND subject_id = $1 AND user_set_subject_relation = 'member'
+	`, groupID); err != nil {
+		return fmt.Errorf("failed to delete subject-side authorization_tuples for group %s: %w", groupID, err)
+	}
+	if _, err = tx.Exec(ctx, `
+		DELETE FROM group_roles WHERE group_id = $1
+	`, groupID); err != nil {
+		return fmt.Errorf("failed to delete group_roles for group %s: %w", groupID, err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return fmt.Errorf("failed to commit group subject cleanup for group %s: %w", groupID, err)
 	}
 	return nil
 }

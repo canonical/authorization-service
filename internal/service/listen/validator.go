@@ -83,6 +83,9 @@ func validateOperation(op *messagesv1.PermissionOperation, serviceSlug string) e
 	if err := validateObjectTypeID(op.GetObject(), serviceSlug); err != nil {
 		return fmt.Errorf("object: %w", err)
 	}
+	if err := permissions.ValidatePersistedTuple(op.GetRelation(), op.GetObject()); err != nil {
+		return fmt.Errorf("tuple: %w", err)
+	}
 	return nil
 }
 
@@ -95,6 +98,9 @@ func validateResourceEvent(ev *messagesv1.ResourceLifecycleEvent, serviceSlug st
 		return fmt.Errorf("unspecified or unknown resource event op %q", ev.GetOp())
 	}
 	if err := validateObjectTypeID(ev.GetObject(), serviceSlug); err != nil {
+		return fmt.Errorf("object: %w", err)
+	}
+	if err := permissions.ValidatePersistedTuple("", ev.GetObject()); err != nil {
 		return fmt.Errorf("object: %w", err)
 	}
 	return nil
@@ -139,13 +145,9 @@ func validateTypeID(v string) error {
 }
 
 // validateObjectTypeID checks a value has the "type:id" shape with non-empty
-// parts, rejects persisted writes targeting the core "group" type, and enforces
-// namespace == serviceSlug for scoped types.
+// parts and enforces namespace == serviceSlug for scoped types.
 func validateObjectTypeID(v, serviceSlug string) error {
 	if err := validateTypeID(v); err != nil {
-		return err
-	}
-	if err := permissions.ValidatePersistedObject(v); err != nil {
 		return err
 	}
 
