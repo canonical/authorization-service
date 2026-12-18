@@ -18,7 +18,7 @@ import (
 	"time"
 	"unicode"
 
-	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	messagesv1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 	stsclaims "github.com/canonical/authorization-service/client/v1/sts"
 	stsv1 "github.com/canonical/identity-platform-api/gen/go/sts/v1"
 	"github.com/canonical/authorization-service/internal/model/permissions"

@@ -11,7 +11,7 @@ import (
 	kafkago "github.com/segmentio/kafka-go"
 	"google.golang.org/protobuf/proto"
 
-	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	messagesv1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 	kafkaintegration "github.com/canonical/authorization-service/internal/integration/kafka"
 	"github.com/canonical/authorization-service/internal/service/listen"
 	"github.com/canonical/authorization-service/tests/integration/suite"

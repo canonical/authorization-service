@@ -19,7 +19,7 @@ import (
 	"github.com/openfga/go-sdk/client"
 	"google.golang.org/protobuf/proto"
 
-	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	messagesv1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/model/permissions"
 	"github.com/canonical/authorization-service/internal/service/listen"

@@ -24,7 +24,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/wait"
 	"google.golang.org/protobuf/proto"
 
-	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	messagesv1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 	cmdauthz "github.com/canonical/authorization-service/cmd/authz"
 	"github.com/canonical/authorization-service/config"
 	"github.com/canonical/authorization-service/internal/metrics"

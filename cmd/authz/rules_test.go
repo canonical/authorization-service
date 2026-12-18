@@ -1,7 +1,7 @@
 // Copyright 2026 Canonical Ltd.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//go:generate mockgen -build_flags=--mod=mod -package=mocks -destination=mocks/mock_rules_client.go github.com/canonical/authorization-service/api/v1 RuleIngestionServiceClient
+//go:generate mockgen -build_flags=--mod=mod -package=mocks -destination=mocks/mock_rules_client.go github.com/canonical/identity-platform-api/gen/go/authz/v1 RuleIngestionServiceClient
 
 package authz
 
@@ -18,7 +18,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/metadata"
 
-	rulesv1 "github.com/canonical/authorization-service/api/v1"
+	rulesv1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 	"github.com/canonical/authorization-service/cmd/authz/mocks"
 	"github.com/canonical/authorization-service/internal/model/rules"
 )

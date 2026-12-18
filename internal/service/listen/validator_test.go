@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	messagesv1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 )
 
 func validEnvelope() *messagesv1.PermissionUpdateEnvelope {

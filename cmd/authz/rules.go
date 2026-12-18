@@ -16,7 +16,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"gopkg.in/yaml.v3"
 
-	rulesv1 "github.com/canonical/authorization-service/api/v1"
+	rulesv1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 	"github.com/canonical/authorization-service/internal/model/rules"
 	rulesvc "github.com/canonical/authorization-service/internal/service/rules"
 )
