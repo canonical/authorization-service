@@ -166,11 +166,12 @@ type support/group
 	require.NoError(t, err)
 	assert.Equal(t, []string{"member"}, checks)
 
-	// Core primitives remain excluded even when defining can_edit (e.g. #153).
-	assert.False(t, insp.IsAssignable("group", "can_edit"))
+	// Core primitives remain excluded; group is now a manageable resource type.
+	assert.True(t, insp.IsAssignable("group", "can_edit"))
 	assert.False(t, insp.IsAssignable("service", "can_edit"))
-	_, err = insp.RequiredGrantChecks("group", "can_edit")
-	assert.Error(t, err)
+	checks, err = insp.RequiredGrantChecks("group", "can_edit")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"can_edit"}, checks)
 	_, err = insp.RequiredGrantChecks("service", "can_edit")
 	assert.Error(t, err)
 }
@@ -500,4 +501,48 @@ condition non_expired_grant(current_time: timestamp) {
 	assert.False(t, insp.IsAssignable("doc", "can_temp"))
 	assert.False(t, insp.IsAssignable("doc", "can_cond_role"))
 	assert.True(t, insp.IsAssignable("doc", "can_direct"))
+}
+
+func TestModelInspector_ManageableCoreGroupCatalogAndExpansion(t *testing.T) {
+	insp := compileModel(t, `
+model
+  schema 1.1
+
+type user
+
+type group
+  relations
+    define member: [user]
+    define can_delete: [user, role#assignee]
+    define can_edit: [user, role#assignee] or can_delete
+    define can_view: [user, role#assignee] or can_edit or member
+
+type role
+  relations
+    define assignee: [user, group#member]
+`)
+
+	catalog := insp.AssignableCatalog("group")
+	require.Contains(t, catalog, "group")
+	assert.Equal(t, []string{"can_delete", "can_edit", "can_view"}, catalog["group"])
+	assert.False(t, insp.IsAssignable("group", "member"))
+	assert.False(t, insp.IsAssignable("group", "member", "user"))
+	assert.True(t, insp.IsAssignable("group", "can_view", "role"))
+
+	checks, err := insp.RequiredGrantChecks("group", "can_view")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"can_edit"}, checks)
+	_, err = insp.RequiredGrantChecks("group", "member")
+	require.Error(t, err)
+
+	expanded, err := insp.ExpandPermissionType("group", "can_view", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"can_delete", "can_edit", "can_view"}, expanded)
+	exact, err := insp.ExpandPermissionType("group", "can_view", true)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"can_view"}, exact)
+
+	expandedAll, err := insp.ExpandPermissionTypeAll("can_view")
+	require.NoError(t, err)
+	assert.Equal(t, []TypeRelations{{ResourceType: "group", Relations: []string{"can_delete", "can_edit", "can_view"}}}, expandedAll)
 }

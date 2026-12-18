@@ -534,17 +534,6 @@ func TestGRPCServer_ReviewSecurityFixes(t *testing.T) {
 		assert.Equal(t, codes.PermissionDenied, status.Code(err))
 	})
 
-	t.Run("group member read requires tenant read access", func(t *testing.T) {
-		srv, _, _, _ := newHandlerTestServer(t, map[string]any{
-			"sub":       "u-member",
-			"tenant_id": "t1",
-			"groups":    []any{"55555555-6666-7777-8888-999999999999"},
-		}, func(client.ClientBatchCheckItem) bool { return false })
-		other := "t2"
-		_, err := srv.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{Tenant: &other, GroupId: "55555555-6666-7777-8888-999999999999"})
-		assert.Equal(t, codes.PermissionDenied, status.Code(err))
-	})
-
 	t.Run("Location includes query tenant when different from token tenant", func(t *testing.T) {
 		var hdr metadata.MD
 		ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer tok"))
@@ -645,13 +634,21 @@ func TestGRPCServer_ReviewSecurityFixes(t *testing.T) {
 }
 
 func TestGRPCServer_MixedCaseGroupReadGate(t *testing.T) {
-	srvMember, _, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-member", "tenant_id": "t1", "groups": []any{"66666666-7777-8888-8999-AAAAAAAAAAAA"}}, func(item client.ClientBatchCheckItem) bool {
-		return item.Relation == "can_view" && item.Object == "tenant:t1"
+	const groupID = "66666666-7777-8888-8999-aaaaaaaaaaaa"
+	srvMember, _, _, fga := newHandlerTestServer(t, map[string]any{"sub": "u-member", "tenant_id": "t1", "groups": []any{"66666666-7777-8888-8999-AAAAAAAAAAAA"}}, func(item client.ClientBatchCheckItem) bool {
+		return item.Relation == "can_view" && item.Object == "group:"+groupID
 	})
-	_, err := srvMember.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: "66666666-7777-8888-8999-aaaaaaaaaaaa"})
+	_, err := srvMember.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: groupID})
 	require.NoError(t, err)
-	_, err = srvMember.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{GroupId: "66666666-7777-8888-8999-aaaaaaaaaaaa"})
+	_, err = srvMember.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{GroupId: groupID})
 	require.NoError(t, err)
+	require.NotEmpty(t, fga.checks)
+	require.NotEmpty(t, fga.checks[0].ContextualTuples)
+	assert.Equal(t, client.ClientContextualTupleKey{
+		User:     "user:u-member",
+		Relation: "member",
+		Object:   "group:" + groupID,
+	}, fga.checks[0].ContextualTuples[0])
 }
 
 func TestGRPCServer_AdditionalHandlersAndAuthBranches(t *testing.T) {
@@ -726,9 +723,9 @@ func TestGRPCServer_AdditionalHandlersAndAuthBranches(t *testing.T) {
 		_, err = srvAdmin.ListUserRoles(incomingBearer("tok"), &messagesv1.ListUserRolesRequest{UserId: "u-other"})
 		require.NoError(t, err)
 
-		// Contextual group member with tenant read access can read ListGroupPermissions.
+		// Contextual group member with group read access can read ListGroupPermissions.
 		srvMember, _, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-member", "tenant_id": "t1", "groups": []any{"66666666-7777-8888-8999-aaaaaaaaaaaa"}}, func(item client.ClientBatchCheckItem) bool {
-			return item.Relation == "can_view" && item.Object == "tenant:t1"
+			return item.Relation == "can_view" && item.Object == "group:66666666-7777-8888-8999-aaaaaaaaaaaa"
 		})
 		_, err = srvMember.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: "66666666-7777-8888-8999-aaaaaaaaaaaa"})
 		require.NoError(t, err)
@@ -769,3 +766,86 @@ func (s *testHeaderTransportStream) SetHeader(md metadata.MD) error {
 }
 func (s *testHeaderTransportStream) SendHeader(md metadata.MD) error { return s.SetHeader(md) }
 func (s *testHeaderTransportStream) SetTrailer(metadata.MD) error    { return nil }
+
+func TestGRPCServer_GroupEndpoints_AuthorizationAndStrictTenant(t *testing.T) {
+	const groupID = "66666666-7777-8888-8999-aaaaaaaaaaaa"
+	const roleID = "00000000-0000-7000-8000-0000000000a1"
+	otherTenant := "t2"
+
+	t.Run("rejects empty jwt.tenant_id across all four group endpoints", func(t *testing.T) {
+		srv, _, wr, _ := newHandlerTestServer(t, map[string]any{"sub": "u-editor"}, func(client.ClientBatchCheckItem) bool { return true })
+		_, err := srv.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: groupID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = srv.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{GroupId: groupID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = srv.AssignGroupRole(incomingBearer("tok"), &messagesv1.AssignGroupRoleRequest{GroupId: groupID, RoleId: roleID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = srv.RemoveGroupRole(incomingBearer("tok"), &messagesv1.RemoveGroupRoleAssignmentRequest{GroupId: groupID, RoleId: roleID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		assert.Empty(t, wr.inserted)
+	})
+
+	t.Run("rejects mismatched ?tenant= across all four group endpoints", func(t *testing.T) {
+		srv, _, wr, _ := newHandlerTestServer(t, map[string]any{"sub": "u-editor", "tenant_id": "t1"}, func(client.ClientBatchCheckItem) bool { return true })
+		_, err := srv.ListGroupPermissions(incomingBearer("tok"), &messagesv1.ListGroupPermissionsRequest{GroupId: groupID, Tenant: &otherTenant})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = srv.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{GroupId: groupID, Tenant: &otherTenant})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = srv.AssignGroupRole(incomingBearer("tok"), &messagesv1.AssignGroupRoleRequest{GroupId: groupID, RoleId: roleID, Tenant: &otherTenant})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = srv.RemoveGroupRole(incomingBearer("tok"), &messagesv1.RemoveGroupRoleAssignmentRequest{GroupId: groupID, RoleId: roleID, Tenant: &otherTenant})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		assert.Empty(t, wr.inserted)
+	})
+
+	t.Run("AssignGroupRole and RemoveGroupRole require can_edit on group without requireAdmin", func(t *testing.T) {
+		// Group editor lacks tenant:t1 can_edit and role:admin, holds only group:{id} can_edit.
+		srvEditor, mr, wr, _ := newHandlerTestServer(t, map[string]any{"sub": "u-group-editor", "tenant_id": "t1"}, func(item client.ClientBatchCheckItem) bool {
+			return item.Relation == "can_edit" && item.Object == "group:"+groupID
+		})
+		mr.roles["t1:"+roleID] = &permissions.Role{ID: roleID, Tenant: "t1", Name: "editors"}
+
+		_, err := srvEditor.AssignGroupRole(incomingBearer("tok"), &messagesv1.AssignGroupRoleRequest{GroupId: groupID, RoleId: roleID})
+		require.NoError(t, err)
+		_, err = srvEditor.RemoveGroupRole(incomingBearer("tok"), &messagesv1.RemoveGroupRoleAssignmentRequest{GroupId: groupID, RoleId: roleID})
+		require.NoError(t, err)
+		require.Len(t, wr.inserted, 2)
+
+		// Tenant admin without group:{id} can_edit is denied.
+		srvTenantOnly, mr2, wr2, _ := newHandlerTestServer(t, map[string]any{"sub": "u-tenant-admin", "tenant_id": "t1"}, func(item client.ClientBatchCheckItem) bool {
+			return item.Object == "tenant:t1" || item.Object == "role:admin"
+		})
+		mr2.roles["t1:"+roleID] = &permissions.Role{ID: roleID, Tenant: "t1", Name: "editors"}
+		_, err = srvTenantOnly.AssignGroupRole(incomingBearer("tok"), &messagesv1.AssignGroupRoleRequest{GroupId: groupID, RoleId: roleID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = srvTenantOnly.RemoveGroupRole(incomingBearer("tok"), &messagesv1.RemoveGroupRoleAssignmentRequest{GroupId: groupID, RoleId: roleID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		assert.Empty(t, wr2.inserted)
+	})
+
+	t.Run("AssignGroupRole and RemoveGroupRole reject missing role in jwt.tenant_id", func(t *testing.T) {
+		srvEditor, mr, wr, _ := newHandlerTestServer(t, map[string]any{"sub": "u-group-editor", "tenant_id": "t1"}, func(item client.ClientBatchCheckItem) bool {
+			return item.Relation == "can_edit" && item.Object == "group:"+groupID
+		})
+		// Role exists only in another tenant, not in t1.
+		mr.roles["t2:"+roleID] = &permissions.Role{ID: roleID, Tenant: "t2", Name: "editors"}
+
+		_, err := srvEditor.AssignGroupRole(incomingBearer("tok"), &messagesv1.AssignGroupRoleRequest{GroupId: groupID, RoleId: roleID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		_, err = srvEditor.RemoveGroupRole(incomingBearer("tok"), &messagesv1.RemoveGroupRoleAssignmentRequest{GroupId: groupID, RoleId: roleID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+		assert.Empty(t, wr.inserted)
+	})
+
+	t.Run("ListGroupRoles allows non-member with can_view and denies non-member without can_view", func(t *testing.T) {
+		srvViewer, _, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-viewer", "tenant_id": "t1"}, func(item client.ClientBatchCheckItem) bool {
+			return item.Relation == "can_view" && item.Object == "group:"+groupID
+		})
+		_, err := srvViewer.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{GroupId: groupID})
+		require.NoError(t, err)
+
+		srvDenied, _, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-stranger", "tenant_id": "t1"}, func(client.ClientBatchCheckItem) bool { return false })
+		_, err = srvDenied.ListGroupRoles(incomingBearer("tok"), &messagesv1.ListGroupRolesRequest{GroupId: groupID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	})
+}

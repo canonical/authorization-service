@@ -618,7 +618,7 @@ func TestValidateSeedFile(t *testing.T) {
 	})
 
 	t.Run("backfill validation rejects reserved container and core types", func(t *testing.T) {
-		for _, reserved := range []string{"tenant", "user", "group", "role", "service"} {
+		for _, reserved := range []string{"tenant", "user", "role", "service"} {
 			sf := rules.SeedFile{
 				Version:  "1",
 				Service:  "svc-x",
@@ -645,6 +645,62 @@ func TestValidateSeedFile(t *testing.T) {
 			require.Error(t, err, "expected reserved type %q to be rejected", reserved)
 			assert.ErrorContains(t, err, "reserved container or core type and cannot be backfilled")
 		}
+	})
+
+	t.Run("backfill validation allows manageable core group type", func(t *testing.T) {
+		sf := rules.SeedFile{
+			Version:  "1",
+			Service:  "hook-service",
+			Revision: "1.0",
+			Rules: []rules.SeedRule{
+				{
+					Method: "GET",
+					Match:  "/api/v0/authz/groups",
+					Tuples: []rules.SeedTuple{
+						{UserResourceType: "user", Permission: "can_view", ObjectResourceType: "group", ObjectResourceId: "global"},
+					},
+				},
+			},
+			Backfill: []rules.SeedBackfill{
+				{
+					ObjectResourceType: "group",
+					RoleTypes: map[string][]string{
+						"admin":  {"can_delete"},
+						"editor": {"can_edit"},
+						"viewer": {"can_view"},
+					},
+				},
+			},
+		}
+		require.NoError(t, ValidateSeedFile(sf))
+	})
+
+	t.Run("backfill validation rejects contextual-only group member relation", func(t *testing.T) {
+		sf := rules.SeedFile{
+			Version:  "1",
+			Service:  "hook-service",
+			Revision: "1.0",
+			Rules: []rules.SeedRule{
+				{
+					Method: "GET",
+					Match:  "/api/v0/authz/groups",
+					Tuples: []rules.SeedTuple{
+						{UserResourceType: "user", Permission: "can_view", ObjectResourceType: "group", ObjectResourceId: "global"},
+					},
+				},
+			},
+			Backfill: []rules.SeedBackfill{
+				{
+					ObjectResourceType: "group",
+					RoleTypes: map[string][]string{
+						"viewer": {"member"},
+					},
+				},
+			},
+		}
+		err := ValidateSeedFile(sf)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "contextual-only and cannot be backfilled")
 	})
 }
 

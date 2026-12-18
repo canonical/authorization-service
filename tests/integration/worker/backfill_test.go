@@ -507,3 +507,178 @@ func TestWorker_ResourceBackfill_EndToEnd(t *testing.T) {
 		}, 15*time.Second, 100*time.Millisecond, "expected --run-id rerun to restore 3 tuples for %s", targetObj)
 	})
 }
+
+func TestWorker_GroupBackfillAndCleanup_EndToEnd(t *testing.T) {
+	ctx := context.Background()
+	fgaClient, modelID := startOpenFGAContainer(t, ctx)
+
+	pgClient, pool := newTestPostgres(t)
+	_, err := pool.Exec(ctx, "DELETE FROM role_type_mappings; DELETE FROM authorization_resources; DELETE FROM authorization_rule_tuple; DELETE FROM authorization_rule; DELETE FROM federated_service")
+	require.NoError(t, err)
+
+	reg := metrics.NewRegistry()
+	repoRec := metrics.NewRepositoryRecorder(reg)
+	workRepo := repository.NewPostgresPermissionWorkRepository(pgClient, repoRec)
+	mgmtRepo := repository.NewPostgresManagementRepository(pgClient, repoRec)
+	ruleRepo := repository.NewPostgresRuleRepository(pgClient, repoRec)
+	seeder := ruleservice.NewRuleSeeder(pgClient, ruleRepo)
+
+	seedHook := rules.SeedFile{
+		Version:     "1",
+		Service:     "hook-service",
+		Revision:    "1.0.0",
+		Description: "Hook service",
+		Rules: []rules.SeedRule{
+			{
+				Method:   "GET",
+				Match:    "/api/v0/authz/groups",
+				Priority: 100,
+				Tuples: []rules.SeedTuple{
+					{UserResourceType: "role", Permission: "assignee", ObjectResourceType: "role", ObjectResourceId: "admin"},
+				},
+			},
+		},
+		Backfill: []rules.SeedBackfill{
+			{
+				ObjectResourceType: "group",
+				RoleTypes: map[string][]string{
+					"admin":  {"can_delete"},
+					"editor": {"can_edit"},
+					"viewer": {"can_view"},
+				},
+			},
+		},
+	}
+	_, err = seeder.SeedAll(ctx, []rules.SeedFile{seedHook})
+	require.NoError(t, err)
+
+	applier := worker.NewOpenFGAApplierWithMetrics(fgaClient, modelID, metrics.NewApplierRecorder(reg))
+	proc := worker.NewProcessor(
+		workRepo,
+		applier,
+		listen.NewDecoder(),
+		5,
+		metrics.NewProcessorRecorder(reg),
+		suite.TestLogger,
+		worker.WithResourceBackfill(workRepo, mgmtRepo),
+	)
+	w := worker.NewWorker(workRepo, proc, 50, 50*time.Millisecond, time.Minute, metrics.NewWorkerLoopRecorder(reg), suite.TestLogger)
+
+	runCtx, stopWorker := context.WithCancel(ctx)
+	errCh := startWorker(runCtx, w)
+	defer func() {
+		stopWorker()
+		require.NoError(t, <-errCh)
+	}()
+
+	suffix := suite.UniqueSuffix()
+	tenant := "t-grp-" + suffix
+	gid := uuid.Must(uuid.NewV7()).String()
+	groupObj := "group:" + gid
+	groupSubj := groupObj + "#member"
+
+	// 1. CREATED group:<uuid> backfills tenant system roles on group:<uuid>.
+	idemCreate := "grp-create-" + suffix
+	insertResourceEventRow(t, workRepo, "hook-service", idemCreate, tenant, []*messagesv1.ResourceLifecycleEvent{
+		{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: groupObj},
+	})
+	waitForStatus(t, pool, "hook-service", idemCreate, "processed")
+	assert.Equal(t, 1, countTrackedResources(t, pool, tenant, "hook-service", "group", gid))
+	assert.Equal(t, 3, countObjectTuplesInPG(t, pool, groupObj))
+
+	// 2. Grant custom role -> group can_edit, assign group#member -> two roles, and direct group#member -> asset.
+	customRoleID := uuid.Must(uuid.NewV7()).String()
+	keepRoleID := uuid.Must(uuid.NewV7()).String()
+	_, err = mgmtRepo.UpsertRole(ctx, &permissions.Role{ID: customRoleID, Tenant: tenant, Name: "grp-editors-" + suffix})
+	require.NoError(t, err)
+	_, err = mgmtRepo.UpsertRole(ctx, &permissions.Role{ID: keepRoleID, Tenant: tenant, Name: "grp-keepers-" + suffix})
+	require.NoError(t, err)
+
+	idemGrants := "grp-grants-" + suffix
+	insertResourceEventRow(t, workRepo, "authorization-service", idemGrants, tenant, nil,
+		writeOperation("role:"+customRoleID+"#assignee", "can_edit", groupObj),
+		writeOperation(groupSubj, "assignee", "role:"+customRoleID),
+		writeOperation(groupSubj, "assignee", "role:"+keepRoleID),
+		writeOperation(groupSubj, "can_view", "tenant:"+tenant),
+	)
+	waitForStatus(t, pool, "authorization-service", idemGrants, "processed")
+
+	var groupRolesAfterGrants int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM group_roles WHERE group_id = $1`, gid).Scan(&groupRolesAfterGrants))
+	assert.Equal(t, 2, groupRolesAfterGrants)
+
+	for _, tc := range []struct{ user, rel, obj string }{
+		{"role:" + customRoleID + "#assignee", "can_edit", groupObj},
+		{groupSubj, "assignee", "role:" + customRoleID},
+		{groupSubj, "assignee", "role:" + keepRoleID},
+		{groupSubj, "can_view", "tenant:" + tenant},
+	} {
+		chk, err := fgaClient.Check(ctx).Body(client.ClientCheckRequest{User: tc.user, Relation: tc.rel, Object: tc.obj}).Execute()
+		require.NoError(t, err)
+		assert.True(t, chk.GetAllowed(), "expected %s %s %s to be allowed", tc.user, tc.rel, tc.obj)
+	}
+
+	// 3. Soft-delete customRoleID and ensure OpenFGA role -> group grant is purged.
+	_, found, err := mgmtRepo.SoftDeleteRole(ctx, tenant, customRoleID, func() (permissions.WorkRow, error) {
+		msgID := "role-del-" + suffix
+		payload, mErr := proto.Marshal(&messagesv1.PermissionUpdateEnvelope{
+			Version:        "1",
+			Service:        "authorization-service",
+			MessageId:      msgID,
+			IdempotencyKey: msgID,
+			Tenant:         &tenant,
+		})
+		if mErr != nil {
+			return permissions.WorkRow{}, mErr
+		}
+		return permissions.WorkRow{
+			Service:        "authorization-service",
+			MessageID:      msgID,
+			IdempotencyKey: msgID,
+			Version:        "1",
+			IngestionTime:  time.Now().UTC(),
+			Payload:        payload,
+			CleanupRoleID:  &customRoleID,
+		}, nil
+	})
+	require.NoError(t, err)
+	require.True(t, found)
+	waitForStatus(t, pool, "authorization-service", "role-del-"+suffix, "processed")
+
+	chkRoleGroup, err := fgaClient.Check(ctx).Body(client.ClientCheckRequest{
+		User:     "role:" + customRoleID + "#assignee",
+		Relation: "can_edit",
+		Object:   groupObj,
+	}).Execute()
+	require.NoError(t, err)
+	assert.False(t, chkRoleGroup.GetAllowed())
+
+	// 4. DELETED group:<uuid> removes object-side + subject-side OpenFGA tuples, group_roles, authorization_tuples, and authorization_resources.
+	idemDel := "grp-del-" + suffix
+	insertResourceEventRow(t, workRepo, "hook-service", idemDel, tenant, []*messagesv1.ResourceLifecycleEvent{
+		{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED, Object: groupObj},
+	})
+	waitForStatus(t, pool, "hook-service", idemDel, "processed")
+
+	assert.Equal(t, 0, countObjectTuplesInPG(t, pool, groupObj))
+	assert.Equal(t, 0, countTrackedResources(t, pool, tenant, "hook-service", "group", gid))
+
+	var groupRoleCount, subjectTupleCount int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM group_roles WHERE group_id = $1`, gid).Scan(&groupRoleCount))
+	assert.Equal(t, 0, groupRoleCount)
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM authorization_tuples WHERE subject_type = 'group' AND subject_id = $1 AND user_set_subject_relation = 'member'`, gid).Scan(&subjectTupleCount))
+	assert.Equal(t, 0, subjectTupleCount)
+
+	for _, tc := range []struct{ user, rel, obj string }{
+		{groupSubj, "assignee", "role:" + keepRoleID},
+		{groupSubj, "can_view", "tenant:" + tenant},
+	} {
+		chk, err := fgaClient.Check(ctx).Body(client.ClientCheckRequest{User: tc.user, Relation: tc.rel, Object: tc.obj}).Execute()
+		require.NoError(t, err)
+		assert.False(t, chk.GetAllowed())
+	}
+
+	readResp, err := fgaClient.Read(ctx).Body(client.ClientReadRequest{Object: &groupObj}).Execute()
+	require.NoError(t, err)
+	assert.Empty(t, readResp.GetTuples())
+}

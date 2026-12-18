@@ -122,15 +122,17 @@ type fakeResourceRepo struct {
 	grants           map[string][]permissions.BackfillTupleGrant
 	grantsErr        error
 
-	createdResources    []permissions.ResourceRecord
-	deletedResources    []permissions.ResourceRecord
-	mirrorErr           error
-	deleteObjTuplesErr  error
-	deletedTupleObjects []string
-	mirroredWrites      [][]permissions.Tuple
-	mirroredDeletes     [][]permissions.Tuple
-	mirroredCreated     [][]permissions.ResourceRecord
-	onMirrorDeletes     func(deletes []permissions.Tuple)
+	createdResources      []permissions.ResourceRecord
+	deletedResources      []permissions.ResourceRecord
+	mirrorErr             error
+	deleteObjTuplesErr    error
+	deleteGroupSubjectErr error
+	deletedTupleObjects   []string
+	deletedGroupSubjects  []string
+	mirroredWrites        [][]permissions.Tuple
+	mirroredDeletes       [][]permissions.Tuple
+	mirroredCreated       [][]permissions.ResourceRecord
+	onMirrorDeletes       func(deletes []permissions.Tuple)
 }
 
 func (f *fakeResourceRepo) ServiceOwnsBackfillType(_ context.Context, serviceSlug, objectType string) (bool, error) {
@@ -182,6 +184,15 @@ func (f *fakeResourceRepo) DeleteObjectTuples(_ context.Context, objectType, obj
 	return nil
 }
 
+func (f *fakeResourceRepo) DeleteGroupSubjectTuples(_ context.Context, groupID string) error {
+	f.calls = append(f.calls, "DeleteGroupSubjectTuples")
+	if f.deleteGroupSubjectErr != nil {
+		return f.deleteGroupSubjectErr
+	}
+	f.deletedGroupSubjects = append(f.deletedGroupSubjects, groupID)
+	return nil
+}
+
 func (f *fakeResourceRepo) RecordResourceProcessed(
 	_ context.Context,
 	id, service string,
@@ -217,19 +228,21 @@ func (f *fakeRoleEnsurer) EnsureSystemRoles(_ context.Context, tenant string) er
 
 // fakeApplier records the tuples applied and returns a configurable error.
 type fakeApplier struct {
-	err          error
-	readObjErr   error
-	applyFn      func(call int, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error
-	applyCalls   int
-	writes       []client.ClientTupleKey
-	deletes      []client.ClientTupleKeyWithoutCondition
-	allWrites    []client.ClientTupleKey
-	allDeletes   []client.ClientTupleKeyWithoutCondition
-	called       bool
-	roleTuples   []client.ClientTupleKey
-	objectTuples map[string][]client.ClientTupleKey
-	readCalls    int
-	readObjCalls int
+	err              error
+	readObjErr       error
+	readSubjectErr   error
+	applyFn          func(call int, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error
+	applyCalls       int
+	writes           []client.ClientTupleKey
+	deletes          []client.ClientTupleKeyWithoutCondition
+	allWrites        []client.ClientTupleKey
+	allDeletes       []client.ClientTupleKeyWithoutCondition
+	called           bool
+	roleTuples       []client.ClientTupleKey
+	objectTuples     map[string][]client.ClientTupleKey
+	readCalls        int
+	readObjCalls     int
+	readSubjectCalls int
 }
 
 func (a *fakeApplier) ApplyTuples(_ context.Context, writes []client.ClientTupleKey, deletes []client.ClientTupleKeyWithoutCondition) error {
@@ -265,15 +278,20 @@ func (a *fakeApplier) ApplyTuples(_ context.Context, writes []client.ClientTuple
 	}
 	if len(deletes) > 0 && len(a.objectTuples) > 0 {
 		for _, d := range deletes {
-			list := a.objectTuples[d.Object]
-			filtered := list[:0]
-			for _, cur := range list {
-				if cur.User == d.User && cur.Relation == d.Relation && cur.Object == d.Object {
+			for _, key := range []string{d.Object, d.User} {
+				list := a.objectTuples[key]
+				if len(list) == 0 {
 					continue
 				}
-				filtered = append(filtered, cur)
+				filtered := list[:0]
+				for _, cur := range list {
+					if cur.User == d.User && cur.Relation == d.Relation && cur.Object == d.Object {
+						continue
+					}
+					filtered = append(filtered, cur)
+				}
+				a.objectTuples[key] = filtered
 			}
-			a.objectTuples[d.Object] = filtered
 		}
 	}
 	return nil
@@ -296,6 +314,18 @@ func (a *fakeApplier) ReadObjectTuples(_ context.Context, object string) ([]clie
 		return nil, a.readObjErr
 	}
 	all := a.objectTuples[object]
+	if len(all) > maxTuplesPerWrite {
+		return append([]client.ClientTupleKey(nil), all[:maxTuplesPerWrite]...), nil
+	}
+	return append([]client.ClientTupleKey(nil), all...), nil
+}
+
+func (a *fakeApplier) ReadGroupSubjectTuples(_ context.Context, groupID string) ([]client.ClientTupleKey, error) {
+	a.readSubjectCalls++
+	if a.readSubjectErr != nil {
+		return nil, a.readSubjectErr
+	}
+	all := a.objectTuples["group:"+groupID+"#member"]
 	if len(all) > maxTuplesPerWrite {
 		return append([]client.ClientTupleKey(nil), all[:maxTuplesPerWrite]...), nil
 	}
@@ -1005,9 +1035,12 @@ func TestProcessRow_ResourceEvent_Malformed_IsPermanent(t *testing.T) {
 	}
 }
 func TestProcessRow_CoreGroupObject_IsPermanent(t *testing.T) {
+	const validGID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	for _, op := range []*messagesv1.PermissionOperation{
-		writeOp("user:u1", "member", "group:g-1"),
-		deleteOp("user:u1", "member", "group:g-1"),
+		writeOp("user:u1", "member", "group:"+validGID),
+		deleteOp("user:u1", "member", "group:"+validGID),
+		writeOp("user:u1", "can_view", "group:g-1"),
+		writeOp("user:u1", "can_view", "group:AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"),
 	} {
 		repo := &fakeRepo{}
 		applier := &fakeApplier{}
@@ -1023,10 +1056,54 @@ func TestProcessRow_CoreGroupObject_IsPermanent(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if applier.called {
-			t.Fatal("applier must not be called for core group object")
+			t.Fatal("applier must not be called for invalid core group object")
 		}
 		if repo.failedID != "row-group" || repo.failedCode != "invalid_operation" {
 			t.Fatalf("expected permanent invalid_operation, got %+v", repo)
+		}
+	}
+
+	// Non-UUID group in ResourceLifecycleEvent fails permanently as invalid_resource_event.
+	{
+		repo := &fakeRepo{}
+		applier := &fakeApplier{}
+		metrics := &fakeMetrics{}
+		p := NewProcessor(repo, applier, listenDecoder(), 5, metrics, testLogger(),
+			WithResourceBackfill(&fakeResourceRepo{}, &fakeRoleEnsurer{}))
+		row := permissions.ClaimedRow{
+			ID:      "row-group-event",
+			Service: "hook-service",
+			Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+				Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED,
+				Object: "group:g-1",
+			}),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if repo.failedID != "row-group-event" || repo.failedCode != "invalid_resource_event" {
+			t.Fatalf("expected permanent invalid_resource_event, got %+v", repo)
+		}
+	}
+}
+
+func TestProcessRow_CoreGroupObject_NonMemberAllowed(t *testing.T) {
+	const validGID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	{
+		repo := &fakeRepo{}
+		applier := &fakeApplier{}
+		metrics := &fakeMetrics{}
+		p := newTestProcessor(repo, applier, 5, metrics)
+		row := permissions.ClaimedRow{
+			ID:      "row-group-can-view",
+			Service: "payments",
+			Payload: encodeEnvelope(t, writeOp("user:u1", "can_view", "group:"+validGID)),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !applier.called || len(applier.writes) != 1 || applier.writes[0].Object != "group:"+validGID {
+			t.Fatalf("expected group can_view write to succeed, got %+v", applier)
 		}
 	}
 
@@ -1369,7 +1446,7 @@ func TestProcessRow_RoleCleanupMultiBatchAndProjectionRetry(t *testing.T) {
 	})
 }
 
-func TestTypeAcceptsRoleAssignee(t *testing.T) {
+func TestTypeAcceptsSubject(t *testing.T) {
 	roleRef := fgaSdk.RelationReference{Type: "role"}
 	roleRef.SetRelation("assignee")
 	userRef := fgaSdk.RelationReference{Type: "user"}
@@ -1383,8 +1460,8 @@ func TestTypeAcceptsRoleAssignee(t *testing.T) {
 			},
 		},
 	}
-	if !typeAcceptsRoleAssignee(withRole) {
-		t.Fatal("expected generic-asset with role#assignee to be included")
+	if !typeAcceptsSubject(withRole, "role", "assignee") {
+		t.Fatal("expected generic-asset to accept subject role#assignee")
 	}
 
 	withoutRole := fgaSdk.TypeDefinition{
@@ -1396,8 +1473,8 @@ func TestTypeAcceptsRoleAssignee(t *testing.T) {
 			},
 		},
 	}
-	if typeAcceptsRoleAssignee(withoutRole) {
-		t.Fatal("expected support/group without role#assignee to be excluded")
+	if typeAcceptsSubject(withoutRole, "role", "assignee") {
+		t.Fatal("expected support/group not to accept subject role#assignee")
 	}
 }
 
@@ -1938,6 +2015,9 @@ func TestProcessRow_ResourceDeleted_DrainFailureAndBoundaryPaths(t *testing.T) {
 		if len(applier.allDeletes) != 200 {
 			t.Fatalf("deleted %d tuples, want 200", len(applier.allDeletes))
 		}
+		if applier.readSubjectCalls != 0 {
+			t.Fatalf("expected non-group delete not to call ReadGroupSubjectTuples, got %d", applier.readSubjectCalls)
+		}
 	})
 
 	t.Run("shared page budget bounds multiple DELETED objects in one claim", func(t *testing.T) {
@@ -2189,6 +2269,231 @@ func TestProcessRow_ResourceDeleted_DrainFailureAndBoundaryPaths(t *testing.T) {
 		}
 		if len(resRepo.deletedResources) != 1 || resRepo.deletedResources[0].ObjectID != "gone" {
 			t.Fatalf("expected final chunk to commit deletedResources=[gone], got %+v", resRepo.deletedResources)
+		}
+	})
+}
+
+func TestProcessRow_ResourceDeleted_GroupDrainsObjectAndSubjectAndBudget(t *testing.T) {
+	const gid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+	t.Run("drains object-side and subject-side tuples then marks processed", func(t *testing.T) {
+		resRepo := &fakeResourceRepo{
+			ownsBackfillType: map[string]bool{"hook-service:group": true},
+		}
+		applier := &fakeApplier{
+			objectTuples: map[string][]client.ClientTupleKey{
+				"group:" + gid: {
+					{User: "role:r1#assignee", Relation: "can_view", Object: "group:" + gid},
+				},
+				"group:" + gid + "#member": {
+					{User: "group:" + gid + "#member", Relation: "assignee", Object: "role:r2"},
+					{User: "group:" + gid + "#member", Relation: "can_delete", Object: "tenant:300"},
+				},
+			},
+		}
+		p := NewProcessor(resRepo, applier, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo, &fakeRoleEnsurer{}))
+
+		row := permissions.ClaimedRow{
+			ID:      "row-group-delete-full",
+			Service: "hook-service",
+			Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+				Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+				Object: "group:" + gid,
+			}),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resRepo.processedID != "row-group-delete-full" {
+			t.Fatalf("expected processed, got %q (retry=%q failed=%q)", resRepo.processedID, resRepo.retryID, resRepo.failedID)
+		}
+		if len(applier.allDeletes) != 3 {
+			t.Fatalf("expected 3 deleted tuples across object+subject pages, got %+v", applier.allDeletes)
+		}
+		if applier.readSubjectCalls == 0 {
+			t.Fatal("expected group delete to call ReadGroupSubjectTuples")
+		}
+		if len(resRepo.deletedGroupSubjects) != 1 || resRepo.deletedGroupSubjects[0] != gid {
+			t.Fatalf("expected DeleteGroupSubjectTuples(%s), got %+v", gid, resRepo.deletedGroupSubjects)
+		}
+		if len(resRepo.deletedResources) != 1 || resRepo.deletedResources[0].ObjectType != "group" || resRepo.deletedResources[0].ObjectID != gid {
+			t.Fatalf("expected deleted group resource record, got %+v", resRepo.deletedResources)
+		}
+	})
+
+	t.Run("shares remainingBatches budget across object and subject drains and resumes", func(t *testing.T) {
+		var objTuples []client.ClientTupleKey
+		for i := range 2 * maxTuplesPerWrite {
+			objTuples = append(objTuples, client.ClientTupleKey{
+				User:     fmt.Sprintf("user:u%d", i),
+				Relation: "can_view",
+				Object:   "group:" + gid,
+			})
+		}
+		resRepo := &fakeResourceRepo{
+			ownsBackfillType: map[string]bool{"hook-service:group": true},
+		}
+		applier := &fakeApplier{
+			objectTuples: map[string][]client.ClientTupleKey{
+				"group:" + gid: objTuples,
+				"group:" + gid + "#member": {
+					{User: "group:" + gid + "#member", Relation: "assignee", Object: "role:r1"},
+				},
+			},
+		}
+		p := NewProcessor(resRepo, applier, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo, &fakeRoleEnsurer{}))
+		p.maxDeleteBatches = 2
+
+		row := permissions.ClaimedRow{
+			ID:      "row-group-budget",
+			Service: "hook-service",
+			Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+				Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+				Object: "group:" + gid,
+			}),
+		}
+		// Claim 1 drains 2 object pages and yields before subject page.
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("claim 1 unexpected error: %v", err)
+		}
+		if resRepo.retryID != "row-group-budget" || resRepo.retryCode != "group_subject_delete_incomplete" {
+			t.Fatalf("expected group_subject_delete_incomplete retry after exhausting shared budget, got retryID=%q code=%q processed=%q",
+				resRepo.retryID, resRepo.retryCode, resRepo.processedID)
+		}
+
+		// Claim 2 resumes and finishes the subject drain and sweeps both sides.
+		resRepo.retryID, resRepo.retryCode = "", ""
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("claim 2 unexpected error: %v", err)
+		}
+		if resRepo.processedID != "row-group-budget" {
+			t.Fatalf("claim 2 expected processed, got processed=%q retry=%q", resRepo.processedID, resRepo.retryID)
+		}
+		if len(resRepo.deletedGroupSubjects) != 1 || resRepo.deletedGroupSubjects[0] != gid {
+			t.Fatalf("expected DeleteGroupSubjectTuples on resume, got %+v", resRepo.deletedGroupSubjects)
+		}
+	})
+
+	t.Run("classifies transient and permanent group subject read errors", func(t *testing.T) {
+		resRepo := &fakeResourceRepo{ownsBackfillType: map[string]bool{"hook-service:group": true}}
+		applier := &fakeApplier{readSubjectErr: errors.New("connection refused")}
+		p := NewProcessor(resRepo, applier, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo, &fakeRoleEnsurer{}))
+		row := permissions.ClaimedRow{
+			ID:      "row-group-subj-transient",
+			Service: "hook-service",
+			Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+				Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+				Object: "group:" + gid,
+			}),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resRepo.retryCode != "group_subject_delete_read_failed" {
+			t.Fatalf("expected group_subject_delete_read_failed, got retry=%q failed=%q", resRepo.retryCode, resRepo.failedCode)
+		}
+
+		resRepo2 := &fakeResourceRepo{ownsBackfillType: map[string]bool{"hook-service:group": true}}
+		applier2 := &fakeApplier{readSubjectErr: fgaSdk.FgaApiValidationError{}}
+		p2 := NewProcessor(resRepo2, applier2, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo2, &fakeRoleEnsurer{}))
+		row2 := row
+		row2.ID = "row-group-subj-perm"
+		if err := p2.ProcessRow(context.Background(), row2); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resRepo2.failedCode != "group_subject_delete_read_rejected" {
+			t.Fatalf("expected group_subject_delete_read_rejected, got failed=%q retry=%q", resRepo2.failedCode, resRepo2.retryCode)
+		}
+	})
+
+	t.Run("drops queued subject-side writes when DELETED group follows in same envelope", func(t *testing.T) {
+		resRepo := &fakeResourceRepo{ownsBackfillType: map[string]bool{"hook-service:group": true}}
+		applier := &fakeApplier{}
+		p := NewProcessor(resRepo, applier, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo, &fakeRoleEnsurer{}))
+		row := permissions.ClaimedRow{
+			ID:      "row-group-drop-subj",
+			Service: "hook-service",
+			Payload: encodeResourceEnvelope(t, "300",
+				[]*messagesv1.PermissionOperation{
+					writeOp("group:"+gid+"#member", "assignee", "role:r1"),
+					writeOp("user:u1", "can_view", "group:"+gid),
+				},
+				&messagesv1.ResourceLifecycleEvent{
+					Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+					Object: "group:" + gid,
+				},
+			),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(applier.allWrites) != 0 {
+			t.Fatalf("expected both object and subject writes to be dropped on DELETED group, got %+v", applier.allWrites)
+		}
+	})
+
+	t.Run("sweeps group subject rows during purgeBeforeWrites on DELETED then CREATED group", func(t *testing.T) {
+		resRepo := &fakeResourceRepo{
+			ownsBackfillType: map[string]bool{"hook-service:group": true},
+			grants: map[string][]permissions.BackfillTupleGrant{
+				"300:hook-service:group": {{RoleID: "r-admin", Relation: "can_delete"}},
+			},
+		}
+		applier := &fakeApplier{}
+		p := NewProcessor(resRepo, applier, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo, &fakeRoleEnsurer{}))
+		row := permissions.ClaimedRow{
+			ID:      "row-group-recreate",
+			Service: "hook-service",
+			Payload: encodeResourceEnvelope(t, "300", nil,
+				&messagesv1.ResourceLifecycleEvent{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED, Object: "group:" + gid},
+				&messagesv1.ResourceLifecycleEvent{Op: messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_CREATED, Object: "group:" + gid},
+			),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resRepo.processedID != "row-group-recreate" {
+			t.Fatalf("expected processed, got %q", resRepo.processedID)
+		}
+		if len(resRepo.deletedGroupSubjects) != 1 || resRepo.deletedGroupSubjects[0] != gid {
+			t.Fatalf("expected DeleteGroupSubjectTuples during purgeBeforeWrites, got %+v", resRepo.deletedGroupSubjects)
+		}
+		if len(applier.allWrites) != 1 || applier.allWrites[0].Object != "group:"+gid {
+			t.Fatalf("expected fresh CREATED write after purge, got %+v", applier.allWrites)
+		}
+	})
+
+	t.Run("marks retryable when DeleteGroupSubjectTuples fails after subject drain", func(t *testing.T) {
+		resRepo := &fakeResourceRepo{
+			ownsBackfillType:      map[string]bool{"hook-service:group": true},
+			deleteGroupSubjectErr: errors.New("pg lock timeout"),
+		}
+		applier := &fakeApplier{}
+		p := NewProcessor(resRepo, applier, listenDecoder(), 5, &fakeMetrics{}, testLogger(),
+			WithResourceBackfill(resRepo, &fakeRoleEnsurer{}))
+		row := permissions.ClaimedRow{
+			ID:      "row-group-subj-sweep-err",
+			Service: "hook-service",
+			Payload: encodeResourceEnvelope(t, "300", nil, &messagesv1.ResourceLifecycleEvent{
+				Op:     messagesv1.ResourceEventOp_RESOURCE_EVENT_OP_DELETED,
+				Object: "group:" + gid,
+			}),
+		}
+		if err := p.ProcessRow(context.Background(), row); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resRepo.retryID != "row-group-subj-sweep-err" || resRepo.retryCode != "bookkeeping_failed" || resRepo.retryIncAttempt {
+			t.Fatalf("expected bookkeeping_failed retry with incAttempt=false, got id=%q code=%q inc=%v",
+				resRepo.retryID, resRepo.retryCode, resRepo.retryIncAttempt)
+		}
+		if resRepo.processedID != "" {
+			t.Fatalf("must not mark processed when DeleteGroupSubjectTuples fails, got %q", resRepo.processedID)
 		}
 	})
 }

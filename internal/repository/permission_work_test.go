@@ -790,3 +790,64 @@ func TestPermissionWork_ListResourcesForBackfill(t *testing.T) {
 		}
 	})
 }
+
+func TestPermissionWork_DeleteGroupSubjectTuples(t *testing.T) {
+	const gid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+	t.Run("deletes subject tuples then group_roles and commits", func(t *testing.T) {
+		mockDB, pool := setupWorkMocks(t)
+		metrics := &fakeQueryMetrics{}
+		repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
+
+		mockDB.EXPECT().
+			Begin(gomock.Any()).
+			DoAndReturn(func(ctx context.Context) (interface{}, error) {
+				pool.ExpectBegin()
+				pool.ExpectExec(`DELETE FROM authorization_tuples\s+WHERE subject_type = 'group' AND subject_id = \$1 AND user_set_subject_relation = 'member'`).
+					WithArgs(gid).
+					WillReturnResult(pgxmock.NewResult("DELETE", 3))
+				pool.ExpectExec(`DELETE FROM group_roles WHERE group_id = \$1`).
+					WithArgs(gid).
+					WillReturnResult(pgxmock.NewResult("DELETE", 2))
+				pool.ExpectCommit()
+				return pool.Begin(ctx)
+			})
+
+		if err := repo.DeleteGroupSubjectTuples(context.Background(), gid); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := pool.ExpectationsWereMet(); err != nil {
+			t.Fatalf("unmet expectations: %v", err)
+		}
+		assertObserveQuery(t, metrics, "delete_group_subject_tuples", false)
+	})
+
+	t.Run("rolls back when group_roles delete fails", func(t *testing.T) {
+		mockDB, pool := setupWorkMocks(t)
+		metrics := &fakeQueryMetrics{}
+		repo := NewPostgresPermissionWorkRepository(mockDB, metrics)
+
+		mockDB.EXPECT().
+			Begin(gomock.Any()).
+			DoAndReturn(func(ctx context.Context) (interface{}, error) {
+				pool.ExpectBegin()
+				pool.ExpectExec(`DELETE FROM authorization_tuples\s+WHERE subject_type = 'group' AND subject_id = \$1 AND user_set_subject_relation = 'member'`).
+					WithArgs(gid).
+					WillReturnResult(pgxmock.NewResult("DELETE", 3))
+				pool.ExpectExec(`DELETE FROM group_roles WHERE group_id = \$1`).
+					WithArgs(gid).
+					WillReturnError(errors.New("group_roles delete failed"))
+				pool.ExpectRollback()
+				return pool.Begin(ctx)
+			})
+
+		err := repo.DeleteGroupSubjectTuples(context.Background(), gid)
+		if err == nil {
+			t.Fatal("expected error when group_roles delete fails")
+		}
+		if err := pool.ExpectationsWereMet(); err != nil {
+			t.Fatalf("unmet expectations: %v", err)
+		}
+		assertObserveQuery(t, metrics, "delete_group_subject_tuples", true)
+	})
+}

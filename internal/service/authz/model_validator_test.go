@@ -467,6 +467,44 @@ backfill:
 		assert.ErrorContains(t, err, `"support"`)
 		assert.ErrorContains(t, err, `"asset-service"`)
 	})
+
+	t.Run("accepts hook-service extending core group type with backfill mapping", func(t *testing.T) {
+		fsys := fstest.MapFS{
+			"fga.mod": &fstest.MapFile{
+				Data: []byte("schema: \"1.2\"\ncontents:\n  - core/core.fga\n  - services/hook-service/hook-service.fga\n"),
+			},
+			"core/core.fga": &fstest.MapFile{
+				Data: []byte("module core\n\ntype user\n\ntype group\n  relations\n    define member: [user]\n\ntype role\n  relations\n    define assignee: [user, group#member]\n"),
+			},
+			"services/hook-service/hook-service.fga": &fstest.MapFile{
+				Data: []byte("module hook-service\n\nextend type group\n  relations\n    define can_delete: [user, role#assignee]\n    define can_edit: [user, role#assignee] or can_delete\n    define can_view: [user, role#assignee] or can_edit or member\n"),
+			},
+			"services/hook-service/rules.yaml": &fstest.MapFile{
+				Data: []byte(`version: "1"
+service: hook-service
+revision: "1.0"
+rules:
+  - method: GET
+    match: /api/v0/authz/groups/{groupId}
+    tuples:
+      - user_resource_type: user
+        permission: can_view
+        object_resource_type: group
+        object_resource_id: "{groupId}"
+backfill:
+  - object_resource_type: group
+    role_types:
+      admin:
+        - can_delete
+      editor:
+        - can_edit
+      viewer:
+        - can_view
+`),
+			},
+		}
+		assert.NoError(t, ValidateModelAndRulesFS(fsys, nil))
+	})
 }
 
 func TestValidateModelAndRulesFS_ModelDrivenSubjectTypes(t *testing.T) {
