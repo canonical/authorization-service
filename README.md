@@ -432,8 +432,11 @@ reusing a key with a different request returns `409 Conflict`.
 
 Permission listings are **direct-only** (stored `authorization_tuples`, no
 server-side role/group expansion); clients compose effective views from the
-`/roles` links plus the direct permission endpoints. The generated OpenAPI v2/v3
-specs live in `openapi/` (`api.swagger.json`, `api.yaml`).
+`/roles` links plus the direct permission endpoints. All list endpoints return
+**opaque, versioned, endpoint-scoped `base64url` cursors** in `next_cursor`
+(raw integer sequence IDs and cross-endpoint cursors return `400 Bad Request`).
+The generated OpenAPI v2/v3 specs live in `openapi/` (`api.swagger.json`,
+`api.yaml`).
 
 #### Authorization Model: `can_edit` Baseline, Attenuation & Type Eligibility
 
