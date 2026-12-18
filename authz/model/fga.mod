@@ -5,4 +5,5 @@ contents:
   - services/storage/storage.fga
   - services/support/support.fga
   - services/tenant-service/tenant-service.fga
+  - services/vendor/vendor.fga
 

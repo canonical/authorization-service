@@ -28,6 +28,8 @@ profile.cov
 go.work
 go.work.sum
 vendor
+# Re-include the vendor service model, which the pattern above matches.
+!authz/model/services/vendor/
 # env file
 .env
 
