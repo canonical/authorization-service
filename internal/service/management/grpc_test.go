@@ -69,6 +69,9 @@ type handlerMgmtRepo struct {
 	mgmtRepo
 	roleUsers          map[string][]string
 	roleUsersNext      int64
+	roleGroups         map[string][]string
+	roleGroupsNext     int64
+	roleGroupsErr      error
 	lastPermFilter     repository.PermissionFilter
 	getRoleCalls       int
 	upsertWrittenFalse bool
@@ -91,6 +94,13 @@ func (m *handlerMgmtRepo) GetRole(ctx context.Context, tenant, id string) (*perm
 
 func (m *handlerMgmtRepo) ListRoleUsers(_ context.Context, tenant, roleID string, _ int64, _ int) ([]string, int64, error) {
 	return m.roleUsers[tenant+":"+roleID], m.roleUsersNext, nil
+}
+
+func (m *handlerMgmtRepo) ListRoleGroups(_ context.Context, tenant, roleID string, _ int64, _ int) ([]string, int64, error) {
+	if m.roleGroupsErr != nil {
+		return nil, 0, m.roleGroupsErr
+	}
+	return m.roleGroups[tenant+":"+roleID], m.roleGroupsNext, nil
 }
 
 func (m *handlerMgmtRepo) ListUserPermissions(_ context.Context, _, _ string, f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
@@ -752,6 +762,32 @@ func TestGRPCServer_AdditionalHandlersAndAuthBranches(t *testing.T) {
 		ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer   "))
 		_, err := srv.ListAvailablePermissions(ctx, &messagesv1.ListAvailablePermissionsRequest{})
 		assert.Equal(t, codes.Unauthenticated, status.Code(err))
+	})
+
+	t.Run("ListRoleGroups enforces tenant read, 404, cursor pagination, and repo error mapping", func(t *testing.T) {
+		const g1 = "11111111-1111-4111-8111-111111111111"
+		srvNoRead, _, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-1", "tenant_id": "t1"}, func(client.ClientBatchCheckItem) bool { return false })
+		_, err := srvNoRead.ListRoleGroups(incomingBearer("tok"), &messagesv1.ListRoleGroupsRequest{RoleId: roleID})
+		assert.Equal(t, codes.PermissionDenied, status.Code(err))
+
+		srv, repo, _, _ := newHandlerTestServer(t, map[string]any{"sub": "u-1", "tenant_id": "t1"}, func(client.ClientBatchCheckItem) bool { return true })
+		_, err = srv.ListRoleGroups(incomingBearer("tok"), &messagesv1.ListRoleGroupsRequest{RoleId: "not-a-uuid"})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+
+		_, err = srv.ListRoleGroups(incomingBearer("tok"), &messagesv1.ListRoleGroupsRequest{RoleId: roleID})
+		assert.Equal(t, codes.NotFound, status.Code(err))
+
+		repo.roles = map[string]*permissions.Role{"t1:" + roleID: {ID: roleID, Tenant: "t1", Name: "editors"}}
+		repo.roleGroups = map[string][]string{"t1:" + roleID: {g1}}
+		repo.roleGroupsNext = 42
+		resp, err := srv.ListRoleGroups(incomingBearer("tok"), &messagesv1.ListRoleGroupsRequest{RoleId: roleID, PageSize: 1})
+		require.NoError(t, err)
+		assert.Equal(t, []string{g1}, resp.GetGroupIds())
+		assert.Equal(t, "42", resp.GetNextCursor())
+
+		repo.roleGroupsErr = errors.New("db unavailable")
+		_, err = srv.ListRoleGroups(incomingBearer("tok"), &messagesv1.ListRoleGroupsRequest{RoleId: roleID})
+		assert.Equal(t, codes.Internal, status.Code(err))
 	})
 }
 

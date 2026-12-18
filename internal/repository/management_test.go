@@ -406,6 +406,31 @@ func TestManagementRepository_ListUserRoles_And_ListGroupRoles(t *testing.T) {
 		assert.Equal(t, []string{"admin"}, roles[0].RoleTypes)
 	})
 
+	t.Run("ListRoleGroups", func(t *testing.T) {
+		mockDB, pool := setupMocks(t)
+		repo := NewPostgresManagementRepository(mockDB, nil)
+
+		g1 := "11111111-1111-4111-8111-111111111111"
+		g2 := "22222222-2222-4222-8222-222222222222"
+		rows := pgxmock.NewRows([]string{"group_id", "seq_id"}).
+			AddRow(g1, int64(15)).
+			AddRow(g2, int64(18))
+
+		mockDB.EXPECT().
+			Query(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, query string, args ...interface{}) (interface{}, error) {
+				pool.ExpectQuery("FROM group_roles gr").
+					WithArgs("r1", "t-1", int64(5), 2).
+					WillReturnRows(rows)
+				return pool.Query(ctx, query, args...)
+			})
+
+		groupIDs, next, err := repo.ListRoleGroups(context.Background(), "t-1", "r1", 5, 1)
+		require.NoError(t, err)
+		assert.Equal(t, int64(15), next)
+		assert.Equal(t, []string{g1}, groupIDs)
+	})
+
 	t.Run("ListGroupRoles", func(t *testing.T) {
 		mockDB, pool := setupMocks(t)
 		repo := NewPostgresManagementRepository(mockDB, nil)

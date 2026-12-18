@@ -184,6 +184,9 @@ func (m *mgmtRepo) ListUserRoles(context.Context, string, string, int64, int) ([
 func (m *mgmtRepo) ListRoleUsers(context.Context, string, string, int64, int) ([]string, int64, error) {
 	return nil, 0, nil
 }
+func (m *mgmtRepo) ListRoleGroups(context.Context, string, string, int64, int) ([]string, int64, error) {
+	return nil, 0, nil
+}
 func (m *mgmtRepo) ListGroupRoles(context.Context, string, string, int64, int) ([]permissions.Role, int64, error) {
 	return nil, 0, nil
 }
