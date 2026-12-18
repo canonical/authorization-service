@@ -209,6 +209,20 @@
       },
       "type": "object"
     },
+    "v1ListRoleGroupsResponse": {
+      "properties": {
+        "groupIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "nextCursor": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "v1ListRoleTypesResponse": {
       "properties": {
         "roleTypes": {
@@ -937,6 +951,57 @@
           }
         },
         "summary": "UpsertRole creates or updates a role in the target tenant.",
+        "tags": [
+          "RebacManagementService"
+        ]
+      }
+    },
+    "/api/v1/roles/{roleId}/groups": {
+      "get": {
+        "operationId": "ListRoleGroups",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "roleId",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "in": "query",
+            "name": "tenant",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "description": "1-100, default 50; values \u003e 100 return INVALID_ARGUMENT",
+            "format": "int32",
+            "in": "query",
+            "name": "pageSize",
+            "required": false,
+            "type": "integer"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1ListRoleGroupsResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "summary": "ListRoleGroups returns canonical group UUIDs directly assigned to an\nactive role in the target tenant.",
         "tags": [
           "RebacManagementService"
         ]

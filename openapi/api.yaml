@@ -130,6 +130,15 @@ components:
                         $ref: '#/components/schemas/v1PermissionGrant'
                     type: array
             type: object
+        v1ListRoleGroupsResponse:
+            properties:
+                groupIds:
+                    items:
+                        type: string
+                    type: array
+                nextCursor:
+                    type: string
+            type: object
         v1ListRoleTypesResponse:
             properties:
                 roleTypes:
@@ -696,6 +705,47 @@ paths:
             summary: UpsertRole creates or updates a role in the target tenant.
             tags:
                 - RebacManagementService
+    /api/v1/roles/{roleId}/groups:
+        get:
+            operationId: ListRoleGroups
+            parameters:
+                - in: path
+                  name: roleId
+                  required: true
+                  schema:
+                    type: string
+                - in: query
+                  name: tenant
+                  schema:
+                    type: string
+                - in: query
+                  name: after
+                  schema:
+                    type: string
+                - description: 1-100, default 50; values > 100 return INVALID_ARGUMENT
+                  in: query
+                  name: pageSize
+                  schema:
+                    format: int32
+                    type: integer
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/v1ListRoleGroupsResponse'
+                    description: A successful response.
+                default:
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/rpcStatus'
+                    description: An unexpected error response.
+            summary: |-
+                ListRoleGroups returns canonical group UUIDs directly assigned to an
+                active role in the target tenant.
+            tags:
+                - RebacManagementService
     /api/v1/roles/{roleId}/permissions:
         delete:
             operationId: RevokeRolePermissions
@@ -1156,8 +1206,9 @@ tags:
         asynchronous permission-update work.
       name: RebacManagementService
     - description: |-
-        RuleIngestionService provides internal programmatic gRPC endpoints for
-        validating, applying, and inspecting federated service endpoint route rules.
-        The deployment network is the access-control boundary. Callers do not
-        present application credentials.
+        RuleIngestionService provides internal gRPC endpoints for validating, applying,
+        and inspecting federated service endpoint route rules.
+        Phase 1 runs on the shared internal gRPC listener (:9091) without application
+        credentials, intended for the in-pod CLI (via Juju action/relation) with
+        GRPCRoute disabled. Any workload reaching port 9091 can call these RPCs.
       name: RuleIngestionService

@@ -36,6 +36,14 @@ service RebacManagementService {
     };
   }
 
+  // ListRoleGroups returns canonical group UUIDs directly assigned to an
+  // active role in the target tenant.
+  rpc ListRoleGroups(ListRoleGroupsRequest) returns (ListRoleGroupsResponse) {
+    option (google.api.http) = {
+      get: "/api/v1/roles/{role_id}/groups"
+    };
+  }
+
   // UpsertRole creates or updates a role in the target tenant.
   rpc UpsertRole(UpsertRoleRequest) returns (UpsertRoleResponse) {
     option (google.api.http) = {
@@ -356,6 +364,18 @@ message ListRoleUsersRequest {
 
 message ListRoleUsersResponse {
   repeated string user_ids = 1;
+  string next_cursor = 2;
+}
+
+message ListRoleGroupsRequest {
+  optional string tenant = 1;
+  string role_id = 2;
+  string after = 3;
+  int32 page_size = 4; // 1-100, default 50; values > 100 return INVALID_ARGUMENT
+}
+
+message ListRoleGroupsResponse {
+  repeated string group_ids = 1;
   string next_cursor = 2;
 }
 message ListRolePermissionsRequest {
