@@ -33,9 +33,17 @@ func (s stubServerConfig) GetHTTPAddress() string {
 
 type fakeManagementServer struct {
 	messagesv1.UnimplementedRebacManagementServiceServer
-	metadata     chan metadata.MD
-	listCalls    int
-	gotRoleSlugs []string
+	metadata         chan metadata.MD
+	listCalls        int
+	gotRoleSlugs     []string
+	gotRoleGroupsReq *messagesv1.ListRoleGroupsRequest
+}
+
+func (f *fakeManagementServer) ListRoleGroups(_ context.Context, req *messagesv1.ListRoleGroupsRequest) (*messagesv1.ListRoleGroupsResponse, error) {
+	f.gotRoleGroupsReq = req
+	return &messagesv1.ListRoleGroupsResponse{
+		GroupIds: []string{"11111111-1111-4111-8111-111111111111"},
+	}, nil
 }
 
 func (f *fakeManagementServer) ListRoleTypes(_ context.Context, _ *messagesv1.ListRoleTypesRequest) (*messagesv1.ListRoleTypesResponse, error) {
@@ -316,4 +324,27 @@ func TestGateway_RoleTypesRouting(t *testing.T) {
 	}
 	assert.Equal(t, 1, fake.listCalls)
 	assert.Equal(t, []string{"admin", "support.approver"}, fake.gotRoleSlugs)
+}
+
+func TestGateway_RoleGroupsRouting(t *testing.T) {
+	logger, _ := testutil.CapturingLogger(t)
+	gw, err := NewGateway(stubServerConfig{addr: "127.0.0.1:0"}, metrics.NewRegistry(), logger)
+	require.NoError(t, err)
+
+	fake := &fakeManagementServer{metadata: make(chan metadata.MD, 1)}
+	require.NoError(t, messagesv1.RegisterRebacManagementServiceHandlerServer(context.Background(), gw.mux, fake))
+
+	ts := httptest.NewServer(gw.server.Handler)
+	defer ts.Close()
+
+	const roleID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+	resp, err := ts.Client().Get(ts.URL + "/api/v1/roles/" + roleID + "/groups?after=5&page_size=10")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NotNil(t, fake.gotRoleGroupsReq)
+	assert.Equal(t, roleID, fake.gotRoleGroupsReq.GetRoleId())
+	assert.Equal(t, "5", fake.gotRoleGroupsReq.GetAfter())
+	assert.Equal(t, int32(10), fake.gotRoleGroupsReq.GetPageSize())
 }

@@ -13,7 +13,7 @@ Portal and service clients need domain APIs to manage roles, role memberships, a
 - Expose a uniform ReBAC management contract over gRPC and REST (`api/proto/v1/management.proto`) without leaking raw tuples or model DSL.
 - Route all permission, user-role, and group-role mutations through `permission_update_work` (`202 Accepted`) to keep one write pipeline with `worker` (`openspec/specs/permission-update-ingestion/spec.md`).
 - Enforce handler-level attenuation using the `can_edit` baseline directive (callers must hold `can_edit` and the requested `permission_type`, granting at most what they hold) with caller contextual `groups` injected.
-- Serve `GET /api/v1/{users,roles,groups}/{id}/permissions` as direct-link cursor-paginated projections with concentric `permission_type` expansion and `exact=true`, while `/roles` and `/roles/{role_id}/users` expose stored role links.
+- Serve `GET /api/v1/{users,roles,groups}/{id}/permissions` as direct-link cursor-paginated projections with concentric `permission_type` expansion and `exact=true`, while `/roles`, `/roles/{role_id}/users`, and `/roles/{role_id}/groups` expose stored role links.
 
 **Non-Goals:**
 
@@ -150,17 +150,21 @@ The service SHALL expose `GET /api/v1/roles`, `GET /api/v1/roles/{role_id}`, `PU
 
 #### Scenario: Soft-deleting a role and enqueueing cleanup
 - **WHEN** an authorized caller invokes `DELETE /api/v1/roles/{role_id}` for an active role in the target `tenant`
-- **THEN** `serve` marks the role deleted so subsequent `GET /api/v1/roles`, `GET /api/v1/roles/{role_id}/users`, `GET /api/v1/users/{user_id}/roles`, and `GET /api/v1/groups/{group_id}/roles` exclude it immediately, enqueues cleanup, and returns HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` and `operation_id`
+- **THEN** `serve` marks the role deleted so subsequent `GET /api/v1/roles`, `GET /api/v1/roles/{role_id}/users`, `GET /api/v1/roles/{role_id}/groups`, `GET /api/v1/users/{user_id}/roles`, and `GET /api/v1/groups/{group_id}/roles` exclude it immediately, enqueues cleanup, and returns HTTP `202 Accepted` with `Location: /api/v1/operations/{operation_id}` and `operation_id`
 
 ### Requirement: Role Assignee Listing
-The service SHALL expose `GET /api/v1/roles/{role_id}/users` returning the users directly assigned to an active role in the target tenant using cursor pagination (`after`, `page_size`). Reads SHALL require tenant read access and SHALL exclude group-inherited assignments and soft-deleted roles.
+The service SHALL expose `GET /api/v1/roles/{role_id}/users` returning user IDs directly assigned to an active role in the target tenant. The service SHALL expose `GET /api/v1/roles/{role_id}/groups` returning canonical group UUIDs directly assigned to an active role in the target tenant. Both endpoints SHALL use cursor pagination (`after`, `page_size`). Reads SHALL require tenant read access and SHALL exclude soft-deleted roles and group-inherited user assignments.
 
 #### Scenario: Listing users assigned to a role
 - **WHEN** an authorized caller invokes `GET /api/v1/roles/{role_id}/users` for an active role in the target tenant
 - **THEN** `serve` returns HTTP `200 OK` with the directly assigned user IDs ordered by cursor sequence and a `next_cursor` when more results exist
 
+#### Scenario: Listing groups assigned to a role
+- **WHEN** an authorized caller invokes `GET /api/v1/roles/{role_id}/groups` for an active role in the target tenant
+- **THEN** `serve` returns HTTP `200 OK` with the directly assigned canonical group UUIDs ordered by cursor sequence and a `next_cursor` when more results exist
+
 #### Scenario: Rejecting role-assignee listing for an unknown or deleted role
-- **WHEN** an authorized caller invokes `GET /api/v1/roles/{role_id}/users` for a role that does not exist, belongs to another tenant, or is soft-deleted
+- **WHEN** an authorized caller invokes `GET /api/v1/roles/{role_id}/users` or `GET /api/v1/roles/{role_id}/groups` for a role that does not exist, belongs to another tenant, or is soft-deleted
 - **THEN** `serve` returns HTTP `404 Not Found` / gRPC `NotFound`
 
 ### Requirement: Permission Catalog Discovery and Reserved Type Exclusion

@@ -94,6 +94,15 @@ func TestGeneratedOpenAPIContract(t *testing.T) {
 		t.Error("ListRoleUsers missing 200 response")
 	}
 
+	roleGroups, ok := paths["/api/v1/roles/{roleId}/groups"].(map[string]any)
+	if !ok {
+		t.Fatal("api.swagger.json missing /api/v1/roles/{roleId}/groups")
+	}
+	getGroups := roleGroups["get"].(map[string]any)
+	if _, ok := getGroups["responses"].(map[string]any)["200"]; !ok {
+		t.Error("ListRoleGroups missing 200 response")
+	}
+
 	for path, rawItem := range paths {
 		if !strings.HasPrefix(path, "/api/v1/") {
 			continue

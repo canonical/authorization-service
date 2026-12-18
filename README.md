@@ -382,7 +382,7 @@ View the results by opening `coverage.html` in your browser.
 
 ### gRPC Service Endpoints (Port `9091`)
 - **ReBAC Management Service**: `authorization.service.api.v1.RebacManagementService`
-  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`, `ListRoleUsers`
+  - Roles: `ListRoles`, `GetRole`, `UpsertRole`, `DeleteRole`, `ListRoleUsers`, `ListRoleGroups`
   - Role types catalog: `ListRoleTypes`, `GetRoleType`
   - Permission catalog: `ListAvailablePermissions`
   - Direct permissions: `ListRolePermissions`, `GrantRolePermissions`, `RevokeRolePermissions`, `ListUserPermissions`, `GrantUserPermissions`, `RevokeUserPermissions`, `ListGroupPermissions` (read-only)
@@ -427,6 +427,7 @@ reusing a key with a different request returns `409 Conflict`.
   - `GET /api/v1/users/{user_id}/roles`, `POST /api/v1/users/{user_id}/roles`, `DELETE /api/v1/users/{user_id}/roles/{role_id}`
   - `GET /api/v1/groups/{group_id}/roles`, `POST /api/v1/groups/{group_id}/roles`, `DELETE /api/v1/groups/{group_id}/roles/{role_id}` (`GET` requires `can_view` and `POST`/`DELETE` require `can_edit` on `group:{group_id}` with strict `jwt.tenant_id`)
   - `GET /api/v1/roles/{role_id}/users` lists direct user assignees
+  - `GET /api/v1/roles/{role_id}/groups` lists direct group assignees
 - Operation status: `GET /api/v1/operations/{operation_id}`
 
 Permission listings are **direct-only** (stored `authorization_tuples`, no

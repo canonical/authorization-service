@@ -44,6 +44,7 @@ type ManagementRepository interface {
 	ListUserRoles(ctx context.Context, tenant, userID string, after int64, pageSize int) ([]permissions.Role, int64, error)
 	ListGroupRoles(ctx context.Context, tenant, groupID string, after int64, pageSize int) ([]permissions.Role, int64, error)
 	ListRoleUsers(ctx context.Context, tenant, roleID string, after int64, pageSize int) ([]string, int64, error)
+	ListRoleGroups(ctx context.Context, tenant, roleID string, after int64, pageSize int) ([]string, int64, error)
 	// Direct permission projections
 	ListUserPermissions(ctx context.Context, tenant, userID string, f PermissionFilter) ([]permissions.DirectGrant, int64, error)
 	ListRolePermissions(ctx context.Context, tenant, roleID string, f PermissionFilter) ([]permissions.DirectGrant, int64, error)
@@ -346,45 +347,62 @@ func (r *PostgresManagementRepository) ListGroupPermissions(ctx context.Context,
 
 // ListRoleUsers returns user IDs directly assigned to an active role in the
 // tenant via seq_id keyset pagination.
-func (r *PostgresManagementRepository) ListRoleUsers(ctx context.Context, tenant, roleID string, after int64, pageSize int) (userIDs []string, next int64, err error) {
-	start := time.Now()
-	defer func() { r.metrics.ObserveQuery("management_list_role_users", err, time.Since(start)) }()
-
-	if pageSize <= 0 {
-		pageSize = 50
-	}
-
-	rows, err := r.db.Query(ctx, `
+func (r *PostgresManagementRepository) ListRoleUsers(ctx context.Context, tenant, roleID string, after int64, pageSize int) ([]string, int64, error) {
+	return r.listRoleSubjects(ctx, "management_list_role_users", "role user", `
 		SELECT ur.user_id, ur.seq_id
 		FROM user_roles ur
 		JOIN roles r ON r.id = ur.role_id
 		WHERE ur.role_id = $1 AND r.tenant = $2 AND r.deleted_at IS NULL AND ur.seq_id > $3
 		ORDER BY ur.seq_id ASC
 		LIMIT $4
-	`, roleID, tenant, after, pageSize+1)
+	`, tenant, roleID, after, pageSize)
+}
+
+// ListRoleGroups returns canonical group UUIDs directly assigned to an active
+// role in the tenant via seq_id keyset pagination.
+func (r *PostgresManagementRepository) ListRoleGroups(ctx context.Context, tenant, roleID string, after int64, pageSize int) ([]string, int64, error) {
+	return r.listRoleSubjects(ctx, "management_list_role_groups", "role group", `
+		SELECT gr.group_id, gr.seq_id
+		FROM group_roles gr
+		JOIN roles r ON r.id = gr.role_id
+		WHERE gr.role_id = $1 AND r.tenant = $2 AND r.deleted_at IS NULL AND gr.seq_id > $3
+		ORDER BY gr.seq_id ASC
+		LIMIT $4
+	`, tenant, roleID, after, pageSize)
+}
+
+func (r *PostgresManagementRepository) listRoleSubjects(ctx context.Context, metricOp, subjectLabel, query, tenant, roleID string, after int64, pageSize int) (ids []string, next int64, err error) {
+	start := time.Now()
+	defer func() { r.metrics.ObserveQuery(metricOp, err, time.Since(start)) }()
+
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+
+	rows, err := r.db.Query(ctx, query, roleID, tenant, after, pageSize+1)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to list role users: %w", err)
+		return nil, 0, fmt.Errorf("failed to list %ss: %w", subjectLabel, err)
 	}
 	defer rows.Close()
 
 	var seqs []int64
 	for rows.Next() {
-		var userID string
+		var id string
 		var seq int64
-		if err := rows.Scan(&userID, &seq); err != nil {
-			return nil, 0, fmt.Errorf("failed to scan role user: %w", err)
+		if err := rows.Scan(&id, &seq); err != nil {
+			return nil, 0, fmt.Errorf("failed to scan %s: %w", subjectLabel, err)
 		}
-		userIDs = append(userIDs, userID)
+		ids = append(ids, id)
 		seqs = append(seqs, seq)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	if len(userIDs) > pageSize {
+	if len(ids) > pageSize {
 		next = seqs[pageSize-1]
-		userIDs = userIDs[:pageSize]
+		ids = ids[:pageSize]
 	}
-	return userIDs, next, nil
+	return ids, next, nil
 }
 
 // listDirectQueries runs a direct-only keyset scan on authorization_tuples for

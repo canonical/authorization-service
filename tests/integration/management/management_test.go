@@ -876,6 +876,16 @@ func TestManagement_EndToEnd(t *testing.T) {
 	if err := processor.ProcessRow(ctx, claimOne()); err != nil {
 		t.Fatalf("process group assignment: %v", err)
 	}
+	// Verify ListRoleGroups returns the assigned group UUID.
+	roleGroupsResp, err := cli.ListRoleGroups(metadata.NewOutgoingContext(ctx, bearer("tok-plain")), &messagesv1.ListRoleGroupsRequest{
+		RoleId: roleID,
+	})
+	if err != nil {
+		t.Fatalf("ListRoleGroups: %v", err)
+	}
+	if len(roleGroupsResp.GetGroupIds()) != 1 || roleGroupsResp.GetGroupIds()[0] != groupOps {
+		t.Fatalf("expected %s in ListRoleGroups, got %+v", groupOps, roleGroupsResp.GetGroupIds())
+	}
 	if _, err := cli.GrantRolePermissions(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.GrantRolePermissionsRequest{
 		RoleId: roleID,
 		Items: []*messagesv1.PermissionItem{
@@ -1176,6 +1186,11 @@ func TestManagement_EndToEnd(t *testing.T) {
 		RoleId: roleID,
 	}); status.Code(err) != codes.NotFound {
 		t.Fatalf("expected NotFound for deleted role assignees, got %v", err)
+	}
+	if _, err := cli.ListRoleGroups(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.ListRoleGroupsRequest{
+		RoleId: roleID,
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for deleted role group assignees, got %v", err)
 	}
 	if _, err := cli.RemoveUserRole(metadata.NewOutgoingContext(ctx, bearer("tok-group-admin")), &messagesv1.RemoveRoleAssignmentRequest{
 		UserId: "u-bob",
