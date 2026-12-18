@@ -15,6 +15,7 @@ import (
 
 type RuleMatcherInterface interface {
 	Match(candidates []*rules.RuleWithTuples, path string) (*rules.RuleWithTuples, error)
+	ExtractMatches(pathRegex, path string) (rules.RegexMatches, error)
 }
 
 type TupleResolverInterface interface {
