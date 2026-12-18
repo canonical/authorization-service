@@ -151,7 +151,7 @@ func (s *Service) authenticate(ctx context.Context, bearerToken string, tenantPa
 			return nil, errUnauthenticated
 		}
 	}
-	if !permissions.ValidateGroupID(claims.GetSub()) {
+	if !permissions.ValidateSubjectID(claims.GetSub()) {
 		return nil, errUnauthenticated
 	}
 
@@ -167,7 +167,7 @@ func (s *Service) authenticate(ctx context.Context, bearerToken string, tenantPa
 		}
 	}
 
-	ctxTuples, err := buildContextualTuples(claims.GetSub(), claims.GetGroups())
+	ctxTuples, normalizedGroups, err := buildContextualTuples(claims.GetSub(), claims.GetGroups())
 	if err != nil {
 		s.logger.WarnContext(ctx, "Invalid groups claim in management token", "subject", claims.GetSub(), "tenant", tenant)
 		return nil, errUnauthenticated
@@ -177,7 +177,7 @@ func (s *Service) authenticate(ctx context.Context, bearerToken string, tenantPa
 		sub:           claims.GetSub(),
 		tokenTenantID: tokenTenant,
 		tenantID:      tenant,
-		groups:        claims.GetGroups(),
+		groups:        normalizedGroups,
 		contextual:    ctxTuples,
 	}, nil
 }
@@ -192,35 +192,35 @@ var (
 	errFailedPrecondition = errors.New("failed precondition")
 )
 
-func isValidGroupID(id string) bool {
-	return permissions.ValidateGroupID(id)
-}
-
-// buildContextualTuples builds deduplicated contextual group membership tuples.
-func buildContextualTuples(userSub string, groups []string) ([]client.ClientContextualTupleKey, error) {
+// buildContextualTuples builds deduplicated contextual group membership tuples
+// and returns the deduplicated canonical group identifiers.
+func buildContextualTuples(userSub string, groups []string) ([]client.ClientContextualTupleKey, []string, error) {
 	if len(groups) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	seen := make(map[string]struct{}, min(len(groups), maxContextualGroups))
 	out := make([]client.ClientContextualTupleKey, 0, min(len(groups), maxContextualGroups))
+	normalized := make([]string, 0, min(len(groups), maxContextualGroups))
 	user := "user:" + userSub
 	for _, g := range groups {
 		if g == "" {
 			continue
 		}
-		if !isValidGroupID(g) {
-			return nil, fmt.Errorf("invalid group identifier")
+		canonical, ok := permissions.CanonicalGroupUUID(g)
+		if !ok {
+			return nil, nil, fmt.Errorf("invalid group identifier")
 		}
-		if _, ok := seen[g]; ok {
+		if _, ok := seen[canonical]; ok {
 			continue
 		}
 		if len(out) >= maxContextualGroups {
-			return nil, fmt.Errorf("group count exceeds maximum")
+			return nil, nil, fmt.Errorf("group count exceeds maximum")
 		}
-		seen[g] = struct{}{}
-		out = append(out, client.ClientContextualTupleKey{User: user, Relation: "member", Object: "group:" + g})
+		seen[canonical] = struct{}{}
+		out = append(out, client.ClientContextualTupleKey{User: user, Relation: "member", Object: "group:" + canonical})
+		normalized = append(normalized, canonical)
 	}
-	return out, nil
+	return out, normalized, nil
 }
 
 // requireAdmin enforces the tenant/global admin gate for role and assignment

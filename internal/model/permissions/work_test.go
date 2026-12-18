@@ -36,15 +36,15 @@ func TestFormatSubject(t *testing.T) {
 	})
 }
 
-func TestValidateGroupID(t *testing.T) {
+func TestValidateSubjectID(t *testing.T) {
 	valid := []string{"g-eng", "01923abc-7def-7abc-8def-0123456789ab", "a"}
 	for _, id := range valid {
-		assert.True(t, ValidateGroupID(id), "expected %q to be valid", id)
+		assert.True(t, ValidateSubjectID(id), "expected %q to be valid", id)
 	}
 
 	invalid := []string{"", "*", "g#x", "g:x", "g x", "g\nx", "g\x00x"}
 	for _, id := range invalid {
-		assert.False(t, ValidateGroupID(id), "expected %q to be invalid", id)
+		assert.False(t, ValidateSubjectID(id), "expected %q to be invalid", id)
 	}
 
 	// 251-byte ID exceeds the limit.
@@ -52,12 +52,45 @@ func TestValidateGroupID(t *testing.T) {
 	for i := range long {
 		long[i] = 'a'
 	}
-	assert.False(t, ValidateGroupID(string(long)), "expected 251-byte id to be invalid")
+	assert.False(t, ValidateSubjectID(string(long)), "expected 251-byte id to be invalid")
 
 	// 250-byte ID is the accepted boundary.
 	boundary := make([]byte, 250)
 	for i := range boundary {
 		boundary[i] = 'a'
 	}
-	assert.True(t, ValidateGroupID(string(boundary)), "expected 250-byte id to be valid")
+	assert.True(t, ValidateSubjectID(string(boundary)), "expected 250-byte id to be valid")
+}
+
+func TestCanonicalGroupUUID(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", true},
+		{"AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", true},
+		{"{aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee}", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", true},
+		{"urn:uuid:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", true},
+		{"aaaaaaaabbbb4ccc8dddeeeeeeeeeeee", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", true},
+		{"00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000000", true},
+		{"xaaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee#", "", false},
+		{"not-a-uuid", "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := CanonicalGroupUUID(tc.in)
+		assert.Equal(t, tc.ok, ok, tc.in)
+		assert.Equal(t, tc.want, got, tc.in)
+	}
+}
+
+func TestValidateGroupUUID(t *testing.T) {
+	assert.True(t, ValidateGroupUUID("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"))
+	assert.False(t, ValidateGroupUUID("AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"))
+	assert.False(t, ValidateGroupUUID("{aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee}"))
+	assert.False(t, ValidateGroupUUID("urn:uuid:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"))
+	assert.False(t, ValidateGroupUUID("aaaaaaaabbbb4ccc8dddeeeeeeeeeeee"))
+	assert.False(t, ValidateGroupUUID("not-a-uuid"))
+	assert.False(t, ValidateGroupUUID(""))
 }

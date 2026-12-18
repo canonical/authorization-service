@@ -132,7 +132,7 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 			Object:   "role:r1",
 		},
 		{
-			User:     "group:g-eng#member",
+			User:     "group:11111111-1111-4111-8111-111111111111#member",
 			Relation: "assignee",
 			Object:   "role:r-eng",
 		},
@@ -200,7 +200,7 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 	claimsCharlieGroupsJSON, _ := json.Marshal(map[string]any{
 		"sub":       "charlie@example.com",
 		"tenant_id": "Canonical",
-		"groups":    []string{"g-eng", "g-eng", "g-other"},
+		"groups":    []string{"11111111-1111-4111-8111-111111111111", "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"},
 	})
 	mockVerifier.EXPECT().
 		Verify(gomock.Any(), accessTokenCharlieGroups).
@@ -219,7 +219,7 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 	claimsCharlieBadGroupJSON, _ := json.Marshal(map[string]any{
 		"sub":       "charlie-badgroup@example.com",
 		"tenant_id": "Canonical",
-		"groups":    []string{"g-eng#member"},
+		"groups":    []string{"11111111-1111-4111-8111-111111111111", "g-eng"},
 	})
 	mockVerifier.EXPECT().
 		Verify(gomock.Any(), accessTokenCharlieBadGroup).
@@ -228,7 +228,7 @@ func TestCheck_EnvoyIntegration(t *testing.T) {
 
 	excessGroups := make([]string, 101)
 	for i := range excessGroups {
-		excessGroups[i] = fmt.Sprintf("g-%03d", i)
+		excessGroups[i] = fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
 	}
 	claimsCharlieTooManyGroupsJSON, _ := json.Marshal(map[string]any{
 		"sub":       "charlie-toomanygroups@example.com",

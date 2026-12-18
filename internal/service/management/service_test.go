@@ -335,14 +335,15 @@ func TestAuthenticate_ResolvesTenantAndContextualGroups(t *testing.T) {
 	svc, _ := newTestService(t, map[string]any{
 		"sub":       "u1",
 		"tenant_id": "t1",
-		"groups":    []any{"g-eng", "g-eng", "g-ops"},
+		"groups":    []any{"11111111-2222-4333-8444-555555555555", "11111111-2222-4333-8444-555555555555", "22222222-3333-4444-8555-666666666666"},
 	}, true)
 	c, err := svc.authenticate(context.Background(), "token", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "u1", c.sub)
 	assert.Equal(t, "t1", c.tenantID)
-	// Deduplicated contextual tuples.
+	// Deduplicated contextual tuples and normalized group list.
 	assert.Len(t, c.contextual, 2)
+	assert.Equal(t, []string{"11111111-2222-4333-8444-555555555555", "22222222-3333-4444-8555-666666666666"}, c.groups)
 
 	// Explicit tenant param overrides the token claim, including an explicitly
 	// empty value selecting global scope.
@@ -360,19 +361,10 @@ func TestAuthenticate_ResolvesTenantAndContextualGroups(t *testing.T) {
 func TestAuthenticate_RejectsInvalidGroupID(t *testing.T) {
 	svc, _ := newTestService(t, map[string]any{
 		"sub":    "u1",
-		"groups": []any{"g bad"},
+		"groups": []any{"admins"},
 	}, true)
 	_, err := svc.authenticate(context.Background(), "token", nil)
 	require.ErrorIs(t, err, errUnauthenticated)
-}
-
-func TestIsValidGroupID(t *testing.T) {
-	assert.True(t, isValidGroupID("g-eng"))
-	assert.False(t, isValidGroupID(""))
-	assert.False(t, isValidGroupID("*"))
-	assert.False(t, isValidGroupID("g:x"))
-	assert.False(t, isValidGroupID("g#x"))
-	assert.False(t, isValidGroupID("g x"))
 }
 
 func TestInspectGrantPayload(t *testing.T) {
@@ -514,22 +506,34 @@ func TestEnqueue_ReplaysExistingOperationOnDuplicate(t *testing.T) {
 func TestBuildContextualTuples_GroupLimit(t *testing.T) {
 	groups := make([]string, 100)
 	for i := range groups {
-		groups[i] = fmt.Sprintf("g-%d", i)
+		groups[i] = fmt.Sprintf("%08d-0000-4000-8000-000000000000", i)
 	}
-	tuples, err := buildContextualTuples("u1", groups)
+	tuples, _, err := buildContextualTuples("u1", groups)
 	require.NoError(t, err)
 	assert.Len(t, tuples, 100)
 
 	// Duplicates do not count towards the cap.
-	withDuplicate := append(append([]string{}, groups...), "g-0")
-	tuples, err = buildContextualTuples("u1", withDuplicate)
+	withDuplicate := append(append([]string{}, groups...), "00000000-0000-4000-8000-000000000000")
+	tuples, _, err = buildContextualTuples("u1", withDuplicate)
 	require.NoError(t, err)
 	assert.Len(t, tuples, 100)
 
-	tooMany := append(append([]string{}, groups...), "g-100")
-	_, err = buildContextualTuples("u1", tooMany)
+	tooMany := append(append([]string{}, groups...), "00000100-0000-4000-8000-000000000000")
+	_, _, err = buildContextualTuples("u1", tooMany)
 	require.Error(t, err)
 }
+
+func TestBuildContextualTuples_NormalizesAndDedups(t *testing.T) {
+	tuples, normalized, err := buildContextualTuples("u1", []string{
+		"AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+		"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+	})
+	require.NoError(t, err)
+	require.Len(t, tuples, 1)
+	assert.Equal(t, "group:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", tuples[0].Object)
+	assert.Equal(t, []string{"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}, normalized)
+}
+
 func TestEnqueue_RejectsMismatchedReplay(t *testing.T) {
 	svc, wr := newTestService(t, map[string]any{"sub": "u1"}, true)
 	wr.err = repository.ErrDuplicate

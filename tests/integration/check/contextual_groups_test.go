@@ -83,7 +83,7 @@ func TestCheck_ContextualGroups_Integration(t *testing.T) {
 	// Write group#member -> role#assignee -> generic-asset:doc-1 + tenant:t-a (no user->group tuple stored).
 	tuples := []client.ClientTupleKey{
 		{
-			User:     "group:g-eng#member",
+			User:     "group:11111111-2222-4333-8444-555555555555#member",
 			Relation: "assignee",
 			Object:   "role:r-eng",
 		},
@@ -98,7 +98,7 @@ func TestCheck_ContextualGroups_Integration(t *testing.T) {
 			Object:   "tenant:t-a",
 		},
 		{
-			User:     "group:g-tenant-a#member",
+			User:     "group:88888888-9999-aaaa-8bbb-cccccccccccc#member",
 			Relation: "assignee",
 			Object:   "role:r-tenant-a",
 		},
@@ -122,12 +122,12 @@ func TestCheck_ContextualGroups_Integration(t *testing.T) {
 		Times(7)
 
 	tokens := map[string]*oidc.IDToken{
-		"jwt-ok":          newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{"g-other", "g-other", "g-eng"}})),
-		"jwt-otheronly":   newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{"g-other"}})),
+		"jwt-ok":          newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{"33333333-4444-5555-8666-777777777777", "33333333-4444-5555-8666-777777777777", "11111111-2222-4333-8444-555555555555"}})),
+		"jwt-otheronly":   newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{"33333333-4444-5555-8666-777777777777"}})),
 		"jwt-nogroups":    newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical"})),
 		"jwt-emptygroups": newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{}})),
-		"jwt-crosstenant": newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "t-b", "groups": []string{"g-tenant-a"}})),
-		"jwt-badgroup":    newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{"g-eng#member"}})),
+		"jwt-crosstenant": newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "t-b", "groups": []string{"88888888-9999-aaaa-8bbb-cccccccccccc"}})),
+		"jwt-badgroup":    newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": []string{"11111111-2222-4333-8444-555555555555", "g-eng"}})),
 		"jwt-toomany":     newTestIDToken(t, mustMarshalJSON(t, map[string]any{"sub": "u-charlie", "tenant_id": "Canonical", "groups": makeManyGroups(101)})),
 	}
 	mockVerifier.EXPECT().
@@ -235,7 +235,7 @@ func mustMarshalJSON(t *testing.T, v any) []byte {
 func makeManyGroups(n int) []string {
 	out := make([]string, n)
 	for i := range out {
-		out[i] = fmt.Sprintf("g-%03d", i)
+		out[i] = fmt.Sprintf("%08d-0000-4000-8000-000000000000", i)
 	}
 	return out
 }
