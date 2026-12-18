@@ -6,6 +6,7 @@ toolchain go1.27.5
 
 require (
 	github.com/Masterminds/squirrel v1.5.4
+	github.com/canonical/identity-platform-api/gen/go/sts v0.0.0-20261218202257-35f4f4cba853
 	github.com/coreos/go-oidc/v3 v3.17.0
 	github.com/envoyproxy/go-control-plane/envoy v1.37.0
 	github.com/go-playground/validator/v10 v10.30.6

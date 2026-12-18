@@ -91,10 +91,6 @@ protogen: buf-update
 	@echo "Generating protobuf server code..."
 	@$(BUF) generate api/proto
 
-protogen-client: buf-update
-	@echo "Generating protobuf client code..."
-	@$(BUF) generate --template ./buf.gen.client.yaml
-
 deps:
 	@echo "Downloading Go dependencies..."
 	@go mod download

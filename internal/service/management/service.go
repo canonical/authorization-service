@@ -19,7 +19,8 @@ import (
 	"unicode"
 
 	messagesv1 "github.com/canonical/authorization-service/api/v1"
-	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
+	stsclaims "github.com/canonical/authorization-service/client/v1/sts"
+	stsv1 "github.com/canonical/identity-platform-api/gen/go/sts/v1"
 	"github.com/canonical/authorization-service/internal/model/permissions"
 	"github.com/canonical/authorization-service/internal/repository"
 )
@@ -141,7 +142,7 @@ func (s *Service) authenticate(ctx context.Context, bearerToken string, tenantPa
 
 	var claims stsv1.TokenClaims
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, &claims); err != nil {
-		cleaned, shouldRetry, normErr := stsv1.NormalizeRFC7519Claims(raw)
+		cleaned, shouldRetry, normErr := stsclaims.NormalizeRFC7519Claims(raw)
 		if normErr != nil || !shouldRetry {
 			return nil, errUnauthenticated
 		}
