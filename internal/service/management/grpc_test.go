@@ -275,7 +275,21 @@ func TestGRPCServer_ListRoleUsers(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, []string{"u-1", "u-2"}, resp.GetUserIds())
-		assert.Equal(t, "42", resp.GetNextCursor())
+		assert.Equal(t, encodeCursor(cursorScopeRoleUsers, 42), resp.GetNextCursor())
+	})
+
+	t.Run("rejects raw integer and cross-endpoint cursor", func(t *testing.T) {
+		_, err := srv.ListRoleUsers(incomingBearer("tok"), &messagesv1.ListRoleUsersRequest{
+			RoleId: roleID,
+			After:  "42",
+		})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+
+		_, err = srv.ListRoleUsers(incomingBearer("tok"), &messagesv1.ListRoleUsersRequest{
+			RoleId: roleID,
+			After:  encodeCursor(cursorScopeRoles, 42),
+		})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 	})
 
 	t.Run("rejects oversized page_size", func(t *testing.T) {
@@ -783,7 +797,13 @@ func TestGRPCServer_AdditionalHandlersAndAuthBranches(t *testing.T) {
 		resp, err := srv.ListRoleGroups(incomingBearer("tok"), &messagesv1.ListRoleGroupsRequest{RoleId: roleID, PageSize: 1})
 		require.NoError(t, err)
 		assert.Equal(t, []string{g1}, resp.GetGroupIds())
-		assert.Equal(t, "42", resp.GetNextCursor())
+		assert.Equal(t, encodeCursor(cursorScopeRoleGroups, 42), resp.GetNextCursor())
+
+		_, err = srv.ListRoleGroups(incomingBearer("tok"), &messagesv1.ListRoleGroupsRequest{RoleId: roleID, After: "42"})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+
+		_, err = srv.ListRoleGroups(incomingBearer("tok"), &messagesv1.ListRoleGroupsRequest{RoleId: roleID, After: encodeCursor(cursorScopeRoleUsers, 42)})
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 
 		repo.roleGroupsErr = errors.New("db unavailable")
 		_, err = srv.ListRoleGroups(incomingBearer("tok"), &messagesv1.ListRoleGroupsRequest{RoleId: roleID})
