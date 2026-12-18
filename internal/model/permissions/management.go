@@ -177,12 +177,12 @@ func ValidateGroupUUID(id string) bool {
 // ValidateObject reports whether typ and id form a syntactically valid OpenFGA
 // "<type>:<id>" object reference (non-empty type and id, id != "*", total
 // length <= 256 bytes, and id free of "#", ":", whitespace, and control chars).
-// When typ is "group", id must also be a canonical lowercase UUID.
+// When typ is "group" or "role", id must also be a canonical lowercase UUID.
 func ValidateObject(typ, id string) bool {
 	if typ == "" || id == "" || id == "*" || len(typ)+1+len(id) > 256 {
 		return false
 	}
-	if typ == "group" {
+	if typ == "group" || typ == "role" {
 		return ValidateGroupUUID(id)
 	}
 	return isValidIDChars(id)

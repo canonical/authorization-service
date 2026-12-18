@@ -61,7 +61,7 @@ type typeInfo struct {
 
 func isReservedCoreType(typeName string) bool {
 	switch typeName {
-	case "user", "role", "service":
+	case "user", "service":
 		return true
 	default:
 		return false
@@ -74,6 +74,14 @@ func isReservedCoreType(typeName string) bool {
 // TokenClaims.groups and injected as contextual tuples at request time.
 func IsEphemeralRelation(typeName, relName string) bool {
 	return typeName == "group" && relName == "member"
+}
+
+// IsReservedMembershipRelation reports whether (typeName, relName) is a
+// membership relation (group#member or role#assignee) that must never be
+// surfaced in the permission catalog, expanded in permission filters, granted
+// via /api/v1/*/permissions, or mapped in backfill rules.
+func IsReservedMembershipRelation(typeName, relName string) bool {
+	return IsEphemeralRelation(typeName, relName) || (typeName == "role" && relName == "assignee")
 }
 
 func isScopedGroupType(typeName string) bool {
@@ -99,7 +107,7 @@ func NewModelInspector(model *openfgav1.AuthorizationModel) (*ModelInspector, er
 
 		meta := td.GetMetadata().GetRelations()
 		for relName, rewrite := range td.GetRelations() {
-			if IsEphemeralRelation(td.GetType(), relName) {
+			if IsReservedMembershipRelation(td.GetType(), relName) {
 				continue
 			}
 			ri := &relationInfo{rewrite: rewrite}
@@ -384,7 +392,7 @@ func (m *ModelInspector) collectConcentric(typeName string, us *openfgav1.Userse
 		if ref == "" {
 			return fmt.Errorf("computed userset on type %q has empty relation reference", typeName)
 		}
-		if IsEphemeralRelation(typeName, ref) {
+		if IsReservedMembershipRelation(typeName, ref) {
 			return nil
 		}
 		sub, err := m.computeImplied(typeName, ref, seen)

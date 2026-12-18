@@ -618,7 +618,7 @@ func TestValidateSeedFile(t *testing.T) {
 	})
 
 	t.Run("backfill validation rejects reserved container and core types", func(t *testing.T) {
-		for _, reserved := range []string{"tenant", "user", "role", "service"} {
+		for _, reserved := range []string{"tenant", "user", "service"} {
 			sf := rules.SeedFile{
 				Version:  "1",
 				Service:  "svc-x",
@@ -645,6 +645,47 @@ func TestValidateSeedFile(t *testing.T) {
 			require.Error(t, err, "expected reserved type %q to be rejected", reserved)
 			assert.ErrorContains(t, err, "reserved container or core type and cannot be backfilled")
 		}
+	})
+
+	t.Run("backfill validation allows manageable core role type and rejects role#assignee", func(t *testing.T) {
+		valid := rules.SeedFile{
+			Version:  "1",
+			Service:  "authorization-service",
+			Revision: "1.0",
+			Rules: []rules.SeedRule{
+				{
+					Method: "GET",
+					Match:  "/api/v1/roles/{role_id}",
+					Tuples: []rules.SeedTuple{
+						{UserResourceType: "user", Permission: "can_view", ObjectResourceType: "role", ObjectResourceId: "{role_id}"},
+					},
+				},
+			},
+			Backfill: []rules.SeedBackfill{
+				{
+					ObjectResourceType: "role",
+					RoleTypes: map[string][]string{
+						"admin":  {"can_delete"},
+						"editor": {"can_edit"},
+						"viewer": {"can_view"},
+					},
+				},
+			},
+		}
+		require.NoError(t, ValidateSeedFile(valid))
+
+		invalid := valid
+		invalid.Backfill = []rules.SeedBackfill{
+			{
+				ObjectResourceType: "role",
+				RoleTypes: map[string][]string{
+					"viewer": {"assignee"},
+				},
+			},
+		}
+		err := ValidateSeedFile(invalid)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "reserved membership relation and cannot be backfilled")
 	})
 
 	t.Run("backfill validation allows manageable core group type", func(t *testing.T) {
