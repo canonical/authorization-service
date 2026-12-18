@@ -25,7 +25,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
-	rulesv1 "github.com/canonical/authorization-service/api/v1"
+	rulesv1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 	"github.com/canonical/authorization-service/internal/integration/postgres"
 	"github.com/canonical/authorization-service/internal/logging"

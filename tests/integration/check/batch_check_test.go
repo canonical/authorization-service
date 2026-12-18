@@ -25,7 +25,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
-	v1 "github.com/canonical/authorization-service/api/v1"
+	v1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 	cmdauthz "github.com/canonical/authorization-service/cmd/authz"
 	"github.com/canonical/authorization-service/config"
 	"github.com/canonical/authorization-service/internal/metrics"

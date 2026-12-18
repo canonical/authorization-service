@@ -20,7 +20,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	messagesv1 "github.com/canonical/authorization-service/api/v1"
+	messagesv1 "github.com/canonical/identity-platform-api/gen/go/authz/v1"
 	"github.com/canonical/authorization-service/config"
 	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/metrics"

@@ -4,12 +4,10 @@ GO_BIN?=app
 BINARY_PATH?=bin/$(GO_BIN)
 BINARY_ARCHS?=amd64 arm64 riscv64
 CMD_PATH=./
-PROTO_PATH=api/proto/v1
 CGO_ENABLED?=0
 GOOS?=$(shell $(GO) env GOOS)
 GOARCH?=$(shell $(GO) env GOARCH)
 GO_TEST_PARALLEL?=10
-BUF=./bin/buf
 
 MAKEFLAGS += --no-print-directory
 # Every target is PHONY
@@ -23,7 +21,6 @@ help:
 	@echo "  make test         - Run unit tests"
 	@echo "  make test-int     - Run integration tests"
 	@echo "  make coverage     - Generate coverage report"
-	@echo "  make protogen     - Generate protobuf code"
 	@echo "  make mocks        - Generate mocks using go:generate"
 	@echo "  make deps         - Download Go dependencies"
 	@echo "  make start-deps   - Start Docker dependencies"
@@ -80,16 +77,7 @@ coverage:
 	@echo "Coverage report: coverage.html"
 
 
-setup-protogen:
-	@./scripts/setup-protogen.sh
-
-buf-update: setup-protogen
-	@echo "Updating Buf dependencies..."
-	@$(BUF) dep update
-
-protogen: buf-update
-	@echo "Generating protobuf server code..."
-	@$(BUF) generate api/proto
+# Protobuf definitions and Go code generation now live in canonical/identity-platform-api.
 
 deps:
 	@echo "Downloading Go dependencies..."
