@@ -24,7 +24,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 
-	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
+	stsv1 "github.com/canonical/identity-platform-api/gen/go/sts/v1"
 	cmdauthz "github.com/canonical/authorization-service/cmd/authz"
 	"github.com/canonical/authorization-service/config"
 	"github.com/canonical/authorization-service/internal/model/rules"

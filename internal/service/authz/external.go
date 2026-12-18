@@ -23,7 +23,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/encoding/protojson"
 
-	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
+	stsclaims "github.com/canonical/authorization-service/client/v1/sts"
+	stsv1 "github.com/canonical/identity-platform-api/gen/go/sts/v1"
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/model/permissions"
@@ -309,7 +310,7 @@ func (s *ExternalAuthzService) extractJWTClaims(ctx context.Context, token strin
 		// go-oidc already verified aud, iat, and exp; tolerate RFC 7519 array aud
 		// or fractional NumericDate values that strict scalar protojson rejects,
 		// while still rejecting duplicate top-level keys and non-RFC7519 errors.
-		cleaned, shouldRetry, normErr := stsv1.NormalizeRFC7519Claims(rawClaims)
+		cleaned, shouldRetry, normErr := stsclaims.NormalizeRFC7519Claims(rawClaims)
 		if normErr != nil || !shouldRetry {
 			return nil, errors.New("invalid token claims")
 		}
