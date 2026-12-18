@@ -140,6 +140,7 @@ func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Trace
 	if cfg.HasComponent(ComponentValkey) {
 		if cfg.Valkey != nil && cfg.Valkey.Enabled {
 			integrations.Valkey, err = valkey.NewClient(
+				context.Background(),
 				valkey.Config{
 					Address:  cfg.Valkey.Address,
 					Username: cfg.Valkey.Username,
@@ -164,6 +165,7 @@ func InitializeIntegrations(cfg *Config, logger *slog.Logger, tracer trace.Trace
 	// Initialize Postgres
 	if cfg.Postgres != nil && cfg.HasComponent(ComponentPostgres) {
 		integrations.Postgres, err = postgres.NewClient(
+			context.Background(),
 			cfg.Postgres.ToClientConfig(),
 			logger,
 			tracer,
