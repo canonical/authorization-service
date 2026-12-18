@@ -400,11 +400,13 @@ View the results by opening `coverage.html` in your browser.
 The `RebacManagementService` is exposed over REST through the gRPC gateway. All
 endpoints authenticate an STS `Bearer` token (decoding `sts.v1.TokenClaims`:
 `sub`, `tenant_id`, `groups`), resolve an optional `tenant` scope, and inject
-ephemeral contextual `group#member` tuples into OpenFGA checks. Omit `tenant` to
-use the token's `tenant_id`; supply `tenant=""` to select global scope. List
-endpoints accept `page_size` up to 100. Non-exact `permission_type` filters accept
-an optional `resource_type`; omit it to expand across all applicable resource
-types.
+ephemeral contextual `group#member` tuples into OpenFGA checks. On non-group
+endpoints, omit `tenant` to use the token's `tenant_id` or supply `tenant=""` to
+select global scope; `/api/v1/groups/{group_id}/*` endpoints scope strictly to
+non-empty `jwt.tenant_id` and reject empty `jwt.tenant_id`, `tenant=""`, or
+mismatched `?tenant=` with `403 Forbidden`. List endpoints accept `page_size` up to
+100. Non-exact `permission_type` filters accept an optional `resource_type`; omit
+it to expand across all applicable resource types.
 
 Asynchronous mutations return `202 Accepted` with
 `Location: /api/v1/operations/{operation_id}` (appending `?tenant={tenant}` when
@@ -420,10 +422,10 @@ reusing a key with a different request returns `409 Conflict`.
 - Direct permissions (keyset-paginated, `resource_type`/`resource_id`/`permission_type`/`exact` filters):
   - `GET|POST|DELETE /api/v1/roles/{role_id}/permissions`
   - `GET|POST|DELETE /api/v1/users/{user_id}/permissions`
-  - `GET /api/v1/groups/{group_id}/permissions` (read-only)
+  - `GET /api/v1/groups/{group_id}/permissions` (read-only; requires `can_view` on `group:{group_id}` and strict `jwt.tenant_id`)
 - Role assignments:
   - `GET /api/v1/users/{user_id}/roles`, `POST /api/v1/users/{user_id}/roles`, `DELETE /api/v1/users/{user_id}/roles/{role_id}`
-  - `GET /api/v1/groups/{group_id}/roles`, `POST /api/v1/groups/{group_id}/roles`, `DELETE /api/v1/groups/{group_id}/roles/{role_id}`
+  - `GET /api/v1/groups/{group_id}/roles`, `POST /api/v1/groups/{group_id}/roles`, `DELETE /api/v1/groups/{group_id}/roles/{role_id}` (`GET` requires `can_view` and `POST`/`DELETE` require `can_edit` on `group:{group_id}` with strict `jwt.tenant_id`)
   - `GET /api/v1/roles/{role_id}/users` lists direct user assignees
 - Operation status: `GET /api/v1/operations/{operation_id}`
 
@@ -456,16 +458,20 @@ the permissions they hold):
     also enforce tenant read access (`can_view` on `tenant:{tenant}`, or
     `assignee` on `role:admin` when `tenant == ""`), and `POST` checks that
     the target user holds `can_view` on `tenant:{tenant}` when `tenant != ""` (`#160`).
-- **Core primitive isolation**: Core primitives (`user`, `group`, `role`,
-  `service`) are excluded from `GET /api/v1/permissions` and rejected with
-  `400 Bad Request` on `POST` and `DELETE` under `/api/v1/{roles,users}/{id}/permissions`;
-  manage role and group access via `/api/v1/roles`, `/api/v1/users/{user_id}/roles`,
-  and `/api/v1/groups/{group_id}/roles`.
+- **Core primitive isolation**: Reserved core primitives (`user`, `role`,
+  `service`) and ephemeral `group#member` are excluded from `GET /api/v1/permissions`
+  and rejected with `400 Bad Request` on `POST` and `DELETE` under
+  `/api/v1/{roles,users}/{id}/permissions`. Manageable `group` relations
+  (`can_delete`, `can_edit`, `can_view`) are extended on core `type group` in
+  `authz/model/services/hook-service/hook-service.fga` (while `core.fga` keeps
+  only ephemeral `member`), exposed in `/api/v1/permissions`, and manageable
+  using canonical lowercase UUID group IDs; manage role assignments via
+  `/api/v1/roles`, `/api/v1/users/{user_id}/roles`, and `/api/v1/groups/{group_id}/roles`.
 - **Temporary `*/group` & standardization roadmap**: Federated types lacking
   `can_edit` (such as `support/feature`) are excluded until migrated (`#162`,
   `#163`), except scoped `<service>/group` (`*/group`, e.g. `support/group`)
   types, which remain temporarily assignable via `/api/v1/*/permissions` (checking
-  the requested relation directly) until `#153` standardizes first-class groups.
+  the requested relation directly) until those service modules are migrated (`#162`, `#163`).
 
 ### HTTP & Health Check Endpoints (Default Port `8070`)
 - `GET /healthz` - Liveness/readiness health check exposed across `serve`, `listen`, and `worker` via `internal/health` (returning `200 OK` with `Content-Type: application/json` and body `{"status":"SERVING"}`).

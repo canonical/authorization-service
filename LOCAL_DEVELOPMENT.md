@@ -354,12 +354,16 @@ concentric `permission_type` / `can_edit` filtering, and `GET
 with a `Location` header (appending `?tenant={tenant}` when overriding the token
 `tenant_id`). `PUT /api/v1/roles/{role_id}` is synchronous and returns `200 OK`.
 Send `Idempotency-Key` (max 255 bytes, no control characters; scoped per caller,
-RPC, and tenant) for safe retries. Omit `tenant` to use the token tenant; send
-`tenant=""` for global scope. List endpoints accept `page_size` up to 100.
+RPC, and tenant) for safe retries. On non-group endpoints, omit `tenant` to use
+the token tenant or send `tenant=""` for global scope; `/api/v1/groups/{group_id}/*`
+endpoints require non-empty `jwt.tenant_id`, reject `tenant=""` or mismatched
+`?tenant=` with `403`, and authorize `can_view`/`can_edit` on `group:{group_id}`.
+List endpoints accept `page_size` up to 100.
 Non-exact `permission_type` filters accept an optional `resource_type`; omit it
-to expand across all applicable resource types. Core types (`user`, `group`,
-`role`, `service`) are excluded from `/permissions` and rejected on `POST`/`DELETE`
-under `/api/v1/{roles,users}/{id}/permissions` (use `/roles` and `/groups`).
+to expand across all applicable resource types. Reserved core types (`user`,
+`role`, `service`) and ephemeral `group#member` are excluded from `/permissions`
+and rejected on `POST`/`DELETE` under `/api/v1/{roles,users}/{id}/permissions`
+(manageable `group` relations `can_delete`/`can_edit`/`can_view` are exposed).
 List the assignable permission and role-type catalogs with:
 
 ```bash
