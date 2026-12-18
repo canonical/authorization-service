@@ -112,14 +112,6 @@ Every Go source file (excluding generated mocks/protobufs) must start with the C
 // SPDX-License-Identifier: AGPL-3.0-only
 ```
 
-### 2.12 Known Debt
-
-Some code on `main` predates these rules and is being fixed in [#109](https://github.com/canonical/authorization-service/pull/109). Follow the rules above, not the existing pattern:
-
-- `postgres.Config.DSN()` builds the DSN with unescaped `fmt.Sprintf` (rule 2.5).
-- `internal/service/authz/external.go` parses the `Cookie` header by hand (rule 2.6).
-- Some service code logs without context, e.g. `s.logger.Debug` in `ExternalAuthzService.check` (rule 2.8).
-
 ---
 
 ## 3. Verification Workflow & Commands
