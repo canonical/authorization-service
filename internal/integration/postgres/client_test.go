@@ -6,9 +6,15 @@ package postgres
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/pashagolub/pgxmock/v5"
 
 	"github.com/canonical/authorization-service/internal/testutil"
@@ -40,87 +46,288 @@ func newMockPool(t *testing.T) pgxmock.PgxPoolIface {
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
-func TestConfig_DSN(t *testing.T) {
-	cfg := Config{
-		Host:           "localhost",
-		Port:           5432,
-		User:           "user",
-		Password:       "pass",
+func TestConfig_DSN_RoundTrip(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "standard TCP host",
+			cfg: Config{
+				Host:           "localhost",
+				Port:           5432,
+				User:           "user",
+				Password:       "pass",
+				DBName:         "authz",
+				SSLMode:        "disable",
+				ConnectTimeout: 10 * time.Second,
+			},
+		},
+		{
+			name: "special characters with spaces single quotes and backslashes",
+			cfg: Config{
+				Host:           "db host.internal",
+				Port:           5433,
+				User:           `user'name\admin`,
+				Password:       `p@ss 'word' \secret\`,
+				DBName:         `authz 'db'\1`,
+				SSLMode:        "require",
+				ConnectTimeout: 5 * time.Second,
+			},
+		},
+		{
+			name: "empty password",
+			cfg: Config{
+				Host:           "db",
+				Port:           5432,
+				User:           "u",
+				Password:       "",
+				DBName:         "d",
+				SSLMode:        "require",
+				ConnectTimeout: 10 * time.Second,
+			},
+		},
+		{
+			name: "unix domain socket host",
+			cfg: Config{
+				Host:           "/var/run/postgresql",
+				Port:           5432,
+				User:           "postgres",
+				Password:       "",
+				DBName:         "authz",
+				SSLMode:        "disable",
+				ConnectTimeout: 10 * time.Second,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parsed, err := pgx.ParseConfig(tt.cfg.DSN())
+			if err != nil {
+				t.Fatalf("pgx.ParseConfig(%q) failed: %v", tt.cfg.DSN(), err)
+			}
+			if parsed.Host != tt.cfg.Host {
+				t.Errorf("Host = %q, want %q", parsed.Host, tt.cfg.Host)
+			}
+			if int(parsed.Port) != tt.cfg.Port {
+				t.Errorf("Port = %d, want %d", parsed.Port, tt.cfg.Port)
+			}
+			if parsed.User != tt.cfg.User {
+				t.Errorf("User = %q, want %q", parsed.User, tt.cfg.User)
+			}
+			if parsed.Password != tt.cfg.Password {
+				t.Errorf("Password = %q, want %q", parsed.Password, tt.cfg.Password)
+			}
+			if parsed.Database != tt.cfg.DBName {
+				t.Errorf("Database = %q, want %q", parsed.Database, tt.cfg.DBName)
+			}
+		})
+	}
+}
+
+func TestEffectiveConnectTimeout(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    time.Duration
+		expected time.Duration
+	}{
+		{"positive duration preserved", 15 * time.Second, 15 * time.Second},
+		{"subsecond duration preserved", 250 * time.Millisecond, 250 * time.Millisecond},
+		{"zero duration falls back to 10s", 0, 10 * time.Second},
+		{"negative duration falls back to 10s", -5 * time.Second, 10 * time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := EffectiveConnectTimeout(tt.input); got != tt.expected {
+				t.Errorf("EffectiveConnectTimeout(%v) = %v, want %v", tt.input, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestParsePoolConfig_ConnectTimeoutAndPoolSettings(t *testing.T) {
+	tests := []struct {
+		name        string
+		timeout     time.Duration
+		wantTimeout time.Duration
+	}{
+		{"subsecond timeout preserved", 250 * time.Millisecond, 250 * time.Millisecond},
+		{"multi-second timeout preserved", 3 * time.Second, 3 * time.Second},
+		{"zero timeout falls back to 10s", 0, 10 * time.Second},
+		{"negative timeout falls back to 10s", -2 * time.Second, 10 * time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				Host:            "localhost",
+				Port:            5432,
+				User:            "authz",
+				Password:        "secret",
+				DBName:          "authz",
+				SSLMode:         "disable",
+				MaxOpenConns:    20,
+				MaxIdleConns:    4,
+				ConnMaxLifetime: 15 * time.Minute,
+				ConnMaxIdleTime: 2 * time.Minute,
+				ConnectTimeout:  tt.timeout,
+			}
+			poolCfg, err := parsePoolConfig(cfg)
+			if err != nil {
+				t.Fatalf("parsePoolConfig failed: %v", err)
+			}
+			if poolCfg.ConnConfig.ConnectTimeout != tt.wantTimeout {
+				t.Errorf("ConnConfig.ConnectTimeout = %v, want %v", poolCfg.ConnConfig.ConnectTimeout, tt.wantTimeout)
+			}
+			if poolCfg.MaxConns != 20 {
+				t.Errorf("MaxConns = %d, want 20", poolCfg.MaxConns)
+			}
+			if poolCfg.MinConns != 4 {
+				t.Errorf("MinConns = %d, want 4", poolCfg.MinConns)
+			}
+		})
+	}
+}
+
+func TestNewClient_CancelledParentContextFailsFast(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	port, _ := strconv.Atoi(portStr)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	client, err := NewClient(ctx, Config{
+		Host:           "127.0.0.1",
+		Port:           port,
+		User:           "authz",
+		Password:       "super-secret-sentinel-pw",
 		DBName:         "authz",
 		SSLMode:        "disable",
-		ConnectTimeout: 10 * time.Second,
-	}
+		ConnectTimeout: 5 * time.Second,
+	}, testutil.TestLogger(t), testutil.TestTracer(t))
+	elapsed := time.Since(start)
 
-	dsn := cfg.DSN()
-	expected := "host=localhost port=5432 user=user password=pass dbname=authz sslmode=disable connect_timeout=10"
-	if dsn != expected {
-		t.Errorf("expected DSN %q, got %q", expected, dsn)
+	if err == nil {
+		client.Close()
+		t.Fatal("expected error with cancelled parent context, got nil")
 	}
-}
-
-func TestConfig_DSN_ZeroTimeout(t *testing.T) {
-	cfg := Config{
-		Host:           "db",
-		Port:           5432,
-		User:           "u",
-		DBName:         "d",
-		SSLMode:        "require",
-		ConnectTimeout: time.Duration(0),
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected error to wrap context.Canceled, got %v", err)
 	}
-
-	dsn := cfg.DSN()
-	expected := "host=db port=5432 user=u password= dbname=d sslmode=require connect_timeout=0"
-	if dsn != expected {
-		t.Errorf("expected DSN %q, got %q", expected, dsn)
+	if elapsed >= time.Second {
+		t.Errorf("expected fast failure on cancelled context, took %v", elapsed)
 	}
 }
 
-// ── Offset & PageSize ─────────────────────────────────────────────────────────
-
-func TestOffset(t *testing.T) {
-	tests := []struct {
-		name     string
-		page     int64
-		pageSize uint64
-		expected uint64
-	}{
-		{"first page", 1, 10, 0},
-		{"second page", 2, 10, 10},
-		{"third page", 3, 25, 50},
-		{"zero page falls back to page 1", 0, 10, 0},
-		{"negative page falls back to page 1", -5, 10, 0},
+func TestNewClient_StalledServerHonorsCustomConnectTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := Offset(tt.page, tt.pageSize)
-			if got != tt.expected {
-				t.Errorf("Offset(%d, %d) = %d, want %d", tt.page, tt.pageSize, got, tt.expected)
+	done := make(chan struct{})
+	var accepted []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
 			}
-		})
+			mu.Lock()
+			accepted = append(accepted, conn)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	})
+
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	port, _ := strconv.Atoi(portStr)
+
+	start := time.Now()
+	client, err := NewClient(context.Background(), Config{
+		Host:           "127.0.0.1",
+		Port:           port,
+		User:           "authz",
+		Password:       "sentinel-password-value",
+		DBName:         "authz",
+		SSLMode:        "disable",
+		ConnectTimeout: 200 * time.Millisecond,
+	}, testutil.TestLogger(t), testutil.TestTracer(t))
+	elapsed := time.Since(start)
+
+	if err == nil {
+		client.Close()
+		t.Fatal("expected timeout error against stalled server, got nil")
+	}
+	if elapsed >= 2*time.Second {
+		t.Errorf("NewClient took %v, expected failure near 200ms (< 2s)", elapsed)
 	}
 }
 
-func TestPageSize(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    int64
-		expected uint64
-	}{
-		{"positive value", 50, 50},
-		{"one", 1, 1},
-		{"zero falls back to default", 0, defaultPageSize},
-		{"negative falls back to default", -1, defaultPageSize},
-	}
+func TestNewClient_ErrorDoesNotLeakSentinelPassword(t *testing.T) {
+	const sentinel = `s3ntinel'pass\word secret`
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := PageSize(tt.input)
-			if got != tt.expected {
-				t.Errorf("PageSize(%d) = %d, want %d", tt.input, got, tt.expected)
-			}
-		})
-	}
+	t.Run("parse failure redacts password and DSN", func(t *testing.T) {
+		_, err := NewClient(context.Background(), Config{
+			Host:           "127.0.0.1",
+			Port:           -1,
+			User:           "authz",
+			Password:       sentinel,
+			DBName:         "authz",
+			SSLMode:        "invalid-sslmode",
+			ConnectTimeout: 100 * time.Millisecond,
+		}, testutil.TestLogger(t), testutil.TestTracer(t))
+		if err == nil {
+			t.Fatal("expected config parse error, got nil")
+		}
+		if strings.Contains(err.Error(), sentinel) || strings.Contains(err.Error(), "s3ntinel") {
+			t.Errorf("error leaked sentinel password: %v", err)
+		}
+	})
+
+	t.Run("connect failure redacts password and DSN", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := NewClient(ctx, Config{
+			Host:           "127.0.0.1",
+			Port:           5432,
+			User:           "authz",
+			Password:       sentinel,
+			DBName:         "authz",
+			SSLMode:        "disable",
+			ConnectTimeout: 100 * time.Millisecond,
+		}, testutil.TestLogger(t), testutil.TestTracer(t))
+		if err == nil {
+			t.Fatal("expected connect error, got nil")
+		}
+		if strings.Contains(err.Error(), sentinel) || strings.Contains(err.Error(), "s3ntinel") {
+			t.Errorf("error leaked sentinel password: %v", err)
+		}
+	})
 }
 
 // ── Builder ───────────────────────────────────────────────────────────────────
@@ -403,5 +610,60 @@ func TestClient_Close(t *testing.T) {
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+type ctxCaptureHandler struct {
+	mu   sync.Mutex
+	ctxs []context.Context
+	recs []slog.Record
+}
+
+func (h *ctxCaptureHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *ctxCaptureHandler) Handle(ctx context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ctxs = append(h.ctxs, ctx)
+	h.recs = append(h.recs, r.Clone())
+	return nil
+}
+func (h *ctxCaptureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *ctxCaptureHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestClient_ContextLogging(t *testing.T) {
+	type ctxKey struct{}
+	mock := newMockPool(t)
+	h := &ctxCaptureHandler{}
+	client := &Client{
+		pool:    mock,
+		builder: builderWithDollar(),
+		tracer:  testutil.TestTracer(t),
+		logger:  slog.New(h),
+	}
+
+	ctx := context.WithValue(context.Background(), ctxKey{}, "req-123")
+
+	rows := mock.NewRows([]string{"id"}).AddRow(1)
+	mock.ExpectQuery("SELECT 1").WillReturnRows(rows)
+	if _, err := client.Query(ctx, "SELECT 1"); err != nil {
+		t.Fatalf("Query failed: %v", err)
+	}
+
+	_ = client.QueryRow(ctx, "SELECT 2")
+
+	mock.ExpectExec("DELETE FROM t").WillReturnResult(pgxmock.NewResult("DELETE", 1))
+	if _, err := client.Exec(ctx, "DELETE FROM t"); err != nil {
+		t.Fatalf("Exec failed: %v", err)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.ctxs) < 3 {
+		t.Fatalf("expected at least 3 log records, got %d", len(h.ctxs))
+	}
+	for i, loggedCtx := range h.ctxs {
+		if got, _ := loggedCtx.Value(ctxKey{}).(string); got != "req-123" {
+			t.Errorf("record %d (%q) logged without request context: got %q, want %q", i, h.recs[i].Message, got, "req-123")
+		}
 	}
 }

@@ -89,7 +89,7 @@ func runSeedCmd(cmd *cobra.Command, args []string) error {
 	}
 
 	// Initialize Postgres Client manually to avoid needing other services (like Valkey/OpenFGA) to be online.
-	pgClient, err := postgres.NewClient(cfg.Postgres.ToClientConfig(), logger, tracer)
+	pgClient, err := postgres.NewClient(ctx, cfg.Postgres.ToClientConfig(), logger, tracer)
 	if err != nil {
 		logger.ErrorContext(ctx, "Failed to initialize database client", "error", err)
 		return fmt.Errorf("postgres client initialization failed: %w", err)

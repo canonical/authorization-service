@@ -5,6 +5,7 @@ package rest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -100,10 +101,13 @@ func (g *Gateway) Start(grpcAddress string) error {
 	return g.server.ListenAndServe()
 }
 
-// Shutdown gracefully shuts down the gateway
+// Shutdown gracefully shuts down the gateway, forcing close if ctx expires.
 func (g *Gateway) Shutdown(ctx context.Context) error {
-	g.logger.Info("Shutting down REST gateway")
-	return g.server.Shutdown(ctx)
+	g.logger.InfoContext(ctx, "Shutting down REST gateway")
+	if err := g.server.Shutdown(ctx); err != nil {
+		return errors.Join(err, g.server.Close())
+	}
+	return nil
 }
 
 // managementHeaderMatcher maps the REST idempotency header into the gRPC
