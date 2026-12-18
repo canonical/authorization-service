@@ -14,7 +14,7 @@ The ReBAC management API exposes `GET /api/v1/roles/{role_id}/users` for direct 
 
 - Changing `GET /api/v1/users/{user_id}/roles` or adding a separate effective-roles endpoint (tracked in a follow-up PR).
 - Combining user and group assignees into a single `/assignees` endpoint (two `seq_id` sequences would require a composite cursor).
-- Adding new database tables or migrations (`group_roles` and `idx_group_roles_role` already exist).
+- Adding new database tables or migrations (`group_roles` and `idx_group_roles_role_seq` already exist).
 
 ## Capabilities
 
