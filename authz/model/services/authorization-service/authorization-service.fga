@@ -1,0 +1,7 @@
+module authorization-service
+
+extend type role
+  relations
+    define can_delete: [user, role#assignee]
+    define can_edit: [user, role#assignee] or can_delete
+    define can_view: [user, role#assignee] or can_edit or assignee

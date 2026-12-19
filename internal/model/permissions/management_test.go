@@ -147,4 +147,8 @@ func TestValidateObject(t *testing.T) {
 	assert.True(t, ValidateObject("group", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"))
 	assert.False(t, ValidateObject("group", "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"))
 	assert.False(t, ValidateObject("group", "not-a-uuid"))
+	assert.True(t, ValidateObject("role", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"))
+	assert.False(t, ValidateObject("role", "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"))
+	assert.False(t, ValidateObject("role", "admin"))
+	assert.False(t, ValidateObject("role", "not-a-uuid"))
 }

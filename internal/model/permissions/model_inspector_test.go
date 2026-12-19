@@ -546,3 +546,48 @@ type role
 	require.NoError(t, err)
 	assert.Equal(t, []TypeRelations{{ResourceType: "group", Relations: []string{"can_delete", "can_edit", "can_view"}}}, expandedAll)
 }
+
+func TestModelInspector_ManageableRoleExcludesAssignee(t *testing.T) {
+	insp := compileModel(t, `
+model
+  schema 1.1
+
+type user
+
+type group
+  relations
+    define member: [user]
+
+type role
+  relations
+    define assignee: [user, group#member]
+    define can_delete: [user, role#assignee]
+    define can_edit: [user, role#assignee] or can_delete
+    define can_view: [user, role#assignee] or can_edit or assignee
+`)
+
+	catalog := insp.AssignableCatalog("role")
+	require.Contains(t, catalog, "role")
+	assert.Equal(t, []string{"can_delete", "can_edit", "can_view"}, catalog["role"])
+	assert.False(t, insp.IsAssignable("role", "assignee"))
+	assert.False(t, insp.IsAssignable("role", "assignee", "user"))
+	assert.True(t, insp.IsAssignable("role", "can_view", "role"))
+	assert.True(t, insp.IsAssignable("role", "can_edit", "user"))
+
+	checks, err := insp.RequiredGrantChecks("role", "can_view")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"can_edit"}, checks)
+	_, err = insp.RequiredGrantChecks("role", "assignee")
+	require.Error(t, err)
+
+	expanded, err := insp.ExpandPermissionType("role", "can_view", false)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"can_delete", "can_edit", "can_view"}, expanded)
+	exact, err := insp.ExpandPermissionType("role", "can_view", true)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"can_view"}, exact)
+
+	expandedAll, err := insp.ExpandPermissionTypeAll("can_view")
+	require.NoError(t, err)
+	assert.Equal(t, []TypeRelations{{ResourceType: "role", Relations: []string{"can_delete", "can_edit", "can_view"}}}, expandedAll)
+}

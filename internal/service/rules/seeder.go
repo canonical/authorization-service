@@ -259,7 +259,6 @@ func ValidateSeedFile(f rules.SeedFile) error {
 	disallowedBackfillTypes := map[string]bool{
 		"tenant":  true,
 		"user":    true,
-		"role":    true,
 		"service": true,
 	}
 	seenBackfillTypes := make(map[string]bool)
@@ -314,6 +313,8 @@ func ValidateSeedFile(f rules.SeedFile) error {
 				}
 				if permissions.IsEphemeralRelation(b.ObjectResourceType, rel) {
 					errs = append(errs, fmt.Errorf("relation %q for role_type %q in backfill[%d] (%q) in file %s is contextual-only and cannot be backfilled", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))
+				} else if permissions.IsReservedMembershipRelation(b.ObjectResourceType, rel) {
+					errs = append(errs, fmt.Errorf("relation %q for role_type %q in backfill[%d] (%q) in file %s is a reserved membership relation and cannot be backfilled", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))
 				}
 				if seenRelations[rel] {
 					errs = append(errs, fmt.Errorf("duplicate relation %q for role_type %q at backfill[%d] (%q) in file %s", rel, roleType, bIdx, b.ObjectResourceType, f.FilePath))

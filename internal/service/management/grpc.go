@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -177,17 +176,6 @@ func mapErr(err error) error {
 	}
 }
 
-func parseCursor(after string) (int64, error) {
-	if after == "" {
-		return 0, nil
-	}
-	n, err := strconv.ParseInt(after, 10, 64)
-	if err != nil || n < 0 {
-		return 0, errInvalidArgument
-	}
-	return n, nil
-}
-
 // parseRoleID validates the canonical lowercase UUID form used by OpenFGA role
 // objects. Non-canonical aliases are rejected rather than canonicalized.
 func parseRoleID(id string) (string, error) {
@@ -264,7 +252,7 @@ func (s *GRPCServer) ListRoles(ctx context.Context, req *messagesv1.ListRolesReq
 	if err := s.svc.requireTenantRead(ctx, c, tenant); err != nil {
 		return nil, mapErr(err)
 	}
-	after, err := parseCursor(req.GetAfter())
+	after, err := decodeCursor(cursorScopeRoles, req.GetAfter())
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -281,7 +269,7 @@ func (s *GRPCServer) ListRoles(ctx context.Context, req *messagesv1.ListRolesReq
 		out.Roles = append(out.Roles, toProtoRole(&roles[i]))
 	}
 	if next > 0 {
-		out.NextCursor = strconv.FormatInt(next, 10)
+		out.NextCursor = encodeCursor(cursorScopeRoles, next)
 	}
 	return out, nil
 }
@@ -467,13 +455,14 @@ func (s *GRPCServer) GetRoleType(ctx context.Context, req *messagesv1.GetRoleTyp
 // ── Direct permission listing ─────────────────────────────────────────────
 
 func (s *GRPCServer) listPermissions(
+	cursorScope string,
 	listFn func(f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error),
 	reqResourceType, reqResourceID, reqPermissionType string,
 	exact bool,
 	after string,
 	pageSizeRaw int32,
 ) (*messagesv1.ListManagementPermissionsResponse, error) {
-	cursor, err := parseCursor(after)
+	cursor, err := decodeCursor(cursorScope, after)
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -513,7 +502,7 @@ func (s *GRPCServer) listPermissions(
 		out.Permissions = append(out.Permissions, toProtoGrant(&grants[i]))
 	}
 	if next > 0 {
-		out.NextCursor = strconv.FormatInt(next, 10)
+		out.NextCursor = encodeCursor(cursorScope, next)
 	}
 	return out, nil
 }
@@ -538,12 +527,12 @@ func (s *GRPCServer) ListRolePermissions(ctx context.Context, req *messagesv1.Li
 	if role == nil {
 		return nil, mapErr(errNotFound)
 	}
-	return s.listPermissions(func(f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
+	return s.listPermissions(cursorScopeRolePermissions, func(f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
 		return s.svc.mgmt.ListRolePermissions(ctx, tenant, roleID, f)
 	}, req.GetResourceType(), req.GetResourceId(), req.GetPermissionType(), req.GetExact(), req.GetAfter(), req.GetPageSize())
 }
 
-func (s *GRPCServer) prepareRoleSubjectList(ctx context.Context, reqTenant *string, roleIDRaw, afterRaw string, pageSizeRaw int32) (tenant, roleID string, after int64, pageSize int, err error) {
+func (s *GRPCServer) prepareRoleSubjectList(ctx context.Context, cursorScope string, reqTenant *string, roleIDRaw, afterRaw string, pageSizeRaw int32) (tenant, roleID string, after int64, pageSize int, err error) {
 	c, err := s.auth(ctx, reqTenant)
 	if err != nil {
 		return "", "", 0, 0, err
@@ -563,7 +552,7 @@ func (s *GRPCServer) prepareRoleSubjectList(ctx context.Context, reqTenant *stri
 	if role == nil {
 		return "", "", 0, 0, mapErr(errNotFound)
 	}
-	after, err = parseCursor(afterRaw)
+	after, err = decodeCursor(cursorScope, afterRaw)
 	if err != nil {
 		return "", "", 0, 0, mapErr(err)
 	}
@@ -575,7 +564,7 @@ func (s *GRPCServer) prepareRoleSubjectList(ctx context.Context, reqTenant *stri
 }
 
 func (s *GRPCServer) ListRoleUsers(ctx context.Context, req *messagesv1.ListRoleUsersRequest) (*messagesv1.ListRoleUsersResponse, error) {
-	tenant, roleID, after, pageSize, err := s.prepareRoleSubjectList(ctx, req.Tenant, req.GetRoleId(), req.GetAfter(), req.GetPageSize())
+	tenant, roleID, after, pageSize, err := s.prepareRoleSubjectList(ctx, cursorScopeRoleUsers, req.Tenant, req.GetRoleId(), req.GetAfter(), req.GetPageSize())
 	if err != nil {
 		return nil, err
 	}
@@ -585,13 +574,13 @@ func (s *GRPCServer) ListRoleUsers(ctx context.Context, req *messagesv1.ListRole
 	}
 	out := &messagesv1.ListRoleUsersResponse{UserIds: userIDs}
 	if next > 0 {
-		out.NextCursor = strconv.FormatInt(next, 10)
+		out.NextCursor = encodeCursor(cursorScopeRoleUsers, next)
 	}
 	return out, nil
 }
 
 func (s *GRPCServer) ListRoleGroups(ctx context.Context, req *messagesv1.ListRoleGroupsRequest) (*messagesv1.ListRoleGroupsResponse, error) {
-	tenant, roleID, after, pageSize, err := s.prepareRoleSubjectList(ctx, req.Tenant, req.GetRoleId(), req.GetAfter(), req.GetPageSize())
+	tenant, roleID, after, pageSize, err := s.prepareRoleSubjectList(ctx, cursorScopeRoleGroups, req.Tenant, req.GetRoleId(), req.GetAfter(), req.GetPageSize())
 	if err != nil {
 		return nil, err
 	}
@@ -601,7 +590,7 @@ func (s *GRPCServer) ListRoleGroups(ctx context.Context, req *messagesv1.ListRol
 	}
 	out := &messagesv1.ListRoleGroupsResponse{GroupIds: groupIDs}
 	if next > 0 {
-		out.NextCursor = strconv.FormatInt(next, 10)
+		out.NextCursor = encodeCursor(cursorScopeRoleGroups, next)
 	}
 	return out, nil
 }
@@ -621,7 +610,7 @@ func (s *GRPCServer) ListUserPermissions(ctx context.Context, req *messagesv1.Li
 			return nil, mapErr(err)
 		}
 	}
-	return s.listPermissions(func(f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
+	return s.listPermissions(cursorScopeUserPermissions, func(f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
 		return s.svc.mgmt.ListUserPermissions(ctx, tenant, userID, f)
 	}, req.GetResourceType(), req.GetResourceId(), req.GetPermissionType(), req.GetExact(), req.GetAfter(), req.GetPageSize())
 }
@@ -637,7 +626,7 @@ func (s *GRPCServer) ListGroupPermissions(ctx context.Context, req *messagesv1.L
 	if err := s.svc.requireGroupAccess(ctx, c, req.GetGroupId(), "can_view"); err != nil {
 		return nil, mapErr(err)
 	}
-	return s.listPermissions(func(f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
+	return s.listPermissions(cursorScopeGroupPermissions, func(f repository.PermissionFilter) ([]permissions.DirectGrant, int64, error) {
 		return s.svc.mgmt.ListGroupPermissions(ctx, c.tokenTenantID, req.GetGroupId(), f)
 	}, req.GetResourceType(), req.GetResourceId(), req.GetPermissionType(), req.GetExact(), req.GetAfter(), req.GetPageSize())
 }
@@ -808,7 +797,7 @@ func (s *GRPCServer) ListUserRoles(ctx context.Context, req *messagesv1.ListUser
 			return nil, mapErr(err)
 		}
 	}
-	after, err := parseCursor(req.GetAfter())
+	after, err := decodeCursor(cursorScopeUserRoles, req.GetAfter())
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -825,7 +814,7 @@ func (s *GRPCServer) ListUserRoles(ctx context.Context, req *messagesv1.ListUser
 		out.Roles = append(out.Roles, toProtoRole(&roles[i]))
 	}
 	if next > 0 {
-		out.NextCursor = strconv.FormatInt(next, 10)
+		out.NextCursor = encodeCursor(cursorScopeUserRoles, next)
 	}
 	return out, nil
 }
@@ -914,7 +903,7 @@ func (s *GRPCServer) ListGroupRoles(ctx context.Context, req *messagesv1.ListGro
 	if err := s.svc.requireGroupAccess(ctx, c, req.GetGroupId(), "can_view"); err != nil {
 		return nil, mapErr(err)
 	}
-	after, err := parseCursor(req.GetAfter())
+	after, err := decodeCursor(cursorScopeGroupRoles, req.GetAfter())
 	if err != nil {
 		return nil, mapErr(err)
 	}
@@ -931,7 +920,7 @@ func (s *GRPCServer) ListGroupRoles(ctx context.Context, req *messagesv1.ListGro
 		out.Roles = append(out.Roles, toProtoRole(&roles[i]))
 	}
 	if next > 0 {
-		out.NextCursor = strconv.FormatInt(next, 10)
+		out.NextCursor = encodeCursor(cursorScopeGroupRoles, next)
 	}
 	return out, nil
 }
