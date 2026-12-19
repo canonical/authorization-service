@@ -1,5 +1,70 @@
 # Changelog
 
+## [2.3.0](https://github.com/canonical/authorization-service/compare/v2.2.0...v2.3.0) (2026-12-19)
+
+
+### Features
+
+* **api:** define AuthorizationCheckService BatchCheck protobuf contract ([e6ef495](https://github.com/canonical/authorization-service/commit/e6ef49513436ab53ac35ed8ef57de71571d94c52))
+* **api:** define RebacManagementService protobuf, gateway, and OpenAPI specs ([d00ee1a](https://github.com/canonical/authorization-service/commit/d00ee1a218df2fa7a847498321222720d4a24b44))
+* **authz:** add offline authz validate, write-model --dry-run, and model/rules cross-validation ([a1bc429](https://github.com/canonical/authorization-service/commit/a1bc429bb39b76ddd8b925d728748e60113ba144))
+* **authz:** add offline authz validate, write-model --dry-run, and model/rules cross-validation ([#133](https://github.com/canonical/authorization-service/issues/133)) ([c4cc41b](https://github.com/canonical/authorization-service/commit/c4cc41b9ec68480d32c8893e8a8db125988e3468))
+* **authz:** allow group#member on role.assignee and drop owner ([8b3fbbe](https://github.com/canonical/authorization-service/commit/8b3fbbe547999f9efee9b9fead4fe48ca716f590))
+* **authz:** enforce strict UUID validation and lowercase normalization on group IDs ([49c46b3](https://github.com/canonical/authorization-service/commit/49c46b385439c5d1ad8457e1673ee6886adeaab4))
+* **authz:** implement BatchCheckService and Prometheus metrics ([14c7d0e](https://github.com/canonical/authorization-service/commit/14c7d0e6c7d8601f3e85c99493e9f9d600cc9235))
+* **authz:** inject STS TokenClaims groups as contextual tuples ([85d89e8](https://github.com/canonical/authorization-service/commit/85d89e85350d7b88f293f4613ba398c3beac9a70))
+* **authz:** promote group to a manageable resource type ([40da394](https://github.com/canonical/authorization-service/commit/40da394e29e4448cb515fcd61bc047d03bf7c381))
+* **cli:** add authz rules apply and get subcommands ([8d4b25d](https://github.com/canonical/authorization-service/commit/8d4b25de83ca06102b7fe8ca3b027dc2ef22742a))
+* **cli:** add backfill replay command and wire resource backfill in worker and seed ([e2ef0b3](https://github.com/canonical/authorization-service/commit/e2ef0b3e31a0fe8495b95922ec3c9c53f43a6e4b))
+* **client:** vendor sts.v1.TokenClaims proto and Go bindings ([8775798](https://github.com/canonical/authorization-service/commit/87757989953f4d65414fd0ec5684f13e6796edc8))
+* **db,model:** add rebac management schema, model inspector, and domain types ([e06b6ea](https://github.com/canonical/authorization-service/commit/e06b6eaf6f494242051ee5624477806e1042aaa2))
+* **db:** add 00005 schema for role_types, role_role_types, and authorization_resources ([582d67a](https://github.com/canonical/authorization-service/commit/582d67a0f8c6ac8368c8fb5aaa07cf119e32bb31))
+* **db:** add authorization_rule.match column in migration 00006 ([ae88530](https://github.com/canonical/authorization-service/commit/ae8853031815e715be4f1379af3aeda4471366e4))
+* **federate:** allow portal users to access tenant-service /me/tenants ([#132](https://github.com/canonical/authorization-service/issues/132)) ([f491161](https://github.com/canonical/authorization-service/commit/f4911610da29ed5db901026168738ae742aa80d9))
+* **federate:** federate storage service ([19f525a](https://github.com/canonical/authorization-service/commit/19f525a3b082797efa49570a87d9790592ebce6c))
+* **federate:** federate storage service ([#161](https://github.com/canonical/authorization-service/issues/161)) ([d15789f](https://github.com/canonical/authorization-service/commit/d15789fb22e565c068d66f8c4abaadbd74c2f9df))
+* **listen,worker:** add ResourceLifecycleEvent validation, ordered folding, and per-chunk OpenFGA mirroring ([5e18f61](https://github.com/canonical/authorization-service/commit/5e18f61533ddd6a87013503af3496eb2ad013370))
+* **listen,worker:** reject persisted writes targeting core group type ([6cc45aa](https://github.com/canonical/authorization-service/commit/6cc45aac14e36d564258e8bdde0b711c126371a3))
+* **management:** add read-only role-types catalog endpoints and system role guards ([4355a2e](https://github.com/canonical/authorization-service/commit/4355a2e82c9a80a8a7038a9885d206e666873ebf))
+* **management:** implement ListRoleGroups RPC handler ([f57a0be](https://github.com/canonical/authorization-service/commit/f57a0be21fa26b7e156e4961eb4aa540156b4dc3))
+* **management:** implement RebacManagementService, metrics, authz, and worker cleanup ([24c176c](https://github.com/canonical/authorization-service/commit/24c176c7b5efd8576245927ab0c86135cae54dab))
+* **proto:** add ListRoleGroups RPC and OpenAPI definition ([d9a8dcc](https://github.com/canonical/authorization-service/commit/d9a8dcc19f1b54779781e008d527388ea6589f60))
+* **proto:** add ResourceLifecycleEvent and read-only role-types catalog RPCs ([b753696](https://github.com/canonical/authorization-service/commit/b753696f5cba1ef4aa4b0aa8a89e11b53d32668c))
+* **proto:** define RuleIngestionService gRPC API and generate bindings ([80dff2a](https://github.com/canonical/authorization-service/commit/80dff2a2ea783e64ec5ca91e27bd1681fce94607))
+* **repo:** add management repository and permission_work projection updates ([028a80b](https://github.com/canonical/authorization-service/commit/028a80b3078e583738c7d6113a30d9ba8d2aee55))
+* **repository:** add ListRoleGroups keyset-paginated query ([41fd087](https://github.com/canonical/authorization-service/commit/41fd087a4d4fbd047694d744bcecb066535d3eaf))
+* **repository:** add role_types catalog, system roles, backfill queries, and per-chunk resource mirroring ([3d0839e](https://github.com/canonical/authorization-service/commit/3d0839eae76d1a2ba9080b93e5abb7123af76522))
+* **repository:** persist rule match templates and expose active rule reads ([7bb838e](https://github.com/canonical/authorization-service/commit/7bb838e9ebbfe733d510919fdca7b473c122e5d0))
+* **rules:** add backfill YAML validation, OpenFGA cross-validation, and role_type_mappings seeding ([da7a798](https://github.com/canonical/authorization-service/commit/da7a7985eef28fcfc79dc4281fb0d348e57d16ac))
+* **rules:** implement credential-free RuleIngestionService and metrics ([5e47b88](https://github.com/canonical/authorization-service/commit/5e47b88d52e7c2301cf46369e57a577efb4fa5b6))
+* **rules:** share OpenFGA cross-validation and add comparison and overlap helpers ([9d64826](https://github.com/canonical/authorization-service/commit/9d64826933eaa486e027433e14b02f604b5988d4))
+* **server,config,cmd:** wire RebacManagementService into gRPC, REST gateway, and serve ([75c2b1e](https://github.com/canonical/authorization-service/commit/75c2b1e9523cf66124aef55852bbdd252bc24b11))
+* **server:** enable gRPC server reflection unconditionally ([4b9d085](https://github.com/canonical/authorization-service/commit/4b9d085df3997d2b8c432d65469a4ba8306a4fb8))
+* **server:** wire BatchCheckService and enable gRPC reflection unconditionally ([35813ef](https://github.com/canonical/authorization-service/commit/35813efb7fd091da69c3fea22f851a91b3d40163))
+* **server:** wire RuleIngestionService into config, gRPC server, and serve ([fd3fcbe](https://github.com/canonical/authorization-service/commit/fd3fcbea9f8882ed98632479ad8f2e5983fc453d))
+* **worker:** attach tenant_match per OpenFGA model type restriction ([043c4c5](https://github.com/canonical/authorization-service/commit/043c4c5bc9a6069eb65ed9392370244704620199))
+
+
+### Bug Fixes
+
+* **api:** rename user to subject, add BatchCheckErrorCode, omit context ([6ebf0fa](https://github.com/canonical/authorization-service/commit/6ebf0fa838838867c7fb7612f1d850134c86f76b))
+* **authz:** address PR [#133](https://github.com/canonical/authorization-service/issues/133) review feedback ([526e3c5](https://github.com/canonical/authorization-service/commit/526e3c5d7856293db72edb9bf85c765797ba2a18))
+* **authz:** tighten validation, map FgaApiValidationError, refine metrics and tests ([1275063](https://github.com/canonical/authorization-service/commit/12750635eec5c1fbb5a9cf9c2dd2ce5a0b964cf5))
+* **deps:** remediate Go stdlib and x/net CVEs across CI, rock, and Docker ([832437b](https://github.com/canonical/authorization-service/commit/832437b3acba38ad4b74cc39d2a40fa7535fc5d6))
+* **deps:** update go deps ([63dbaaf](https://github.com/canonical/authorization-service/commit/63dbaafe223a28342c1509c0970fa977d1095d61))
+* **federate:** allow operators to run the storage bucket test ([2e6bac9](https://github.com/canonical/authorization-service/commit/2e6bac94480f3a85ffcc195e2a8aba034754f840))
+* **federate:** match storage download key as one segment ([5324078](https://github.com/canonical/authorization-service/commit/5324078feb71edb68e145a30c6303be6f4f1e3f6))
+* **federate:** match support routes on the /gateway/support prefix ([122e9c9](https://github.com/canonical/authorization-service/commit/122e9c95fc368d7877e5c179a176905a7b9fcf8e))
+* **federate:** match support routes on the /gateway/support prefix ([#144](https://github.com/canonical/authorization-service/issues/144)) ([8c93ebe](https://github.com/canonical/authorization-service/commit/8c93ebeab9fdc4b3e5a6c52dbedb337598839be5))
+* **federate:** remove storage health rule ([554f5c3](https://github.com/canonical/authorization-service/commit/554f5c3593734842e34c33bd8e5d83b7335829bf))
+* **federate:** remove storage token rule ([3bc90fa](https://github.com/canonical/authorization-service/commit/3bc90fac993a2833c46251ac2ead06288262a041))
+* **federate:** require can_edit for storage write routes ([811adbe](https://github.com/canonical/authorization-service/commit/811adbe8965b711f84edb2840f1645b4b454a051))
+* **federate:** use exact rules for storage bucket routes ([a41d7da](https://github.com/canonical/authorization-service/commit/a41d7dab3a1e1816d7926b4e555550e64695068b))
+* **rules:** add deterministic candidate tie-break, validation, timeouts, and CLI --service ([22d028e](https://github.com/canonical/authorization-service/commit/22d028ec77843e4c7635fed59e159c010631b260))
+* **rules:** address review feedback, model-driven subject types, and docs ([5f4d605](https://github.com/canonical/authorization-service/commit/5f4d6050af8e1f46a3aee8f1f575d7bf7b03bb83))
+* **server:** restore Development guard on gRPC reflection and clean up tests ([faefab1](https://github.com/canonical/authorization-service/commit/faefab12b35f48cc3bed13fcd5eb3d2473f6db86))
+* **worker:** sweep stale object mirror rows after drain and reconcile specs ([7e77468](https://github.com/canonical/authorization-service/commit/7e77468b87b93b9c276cddc455b118d25a6dfbd2))
+
 ## [2.2.0](https://github.com/canonical/authorization-service/compare/v2.1.0...v2.2.0) (2026-11-25)
 
 
