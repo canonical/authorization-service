@@ -1,13 +1,34 @@
 version: "1"
 service: support
-revision: "2026.12.07.1"
+revision: "2026.12.16.1"
 description: |
   Route protection rules for the support API, mirroring the Zeus gateway
   resources. The ingress authorizes /gateway/support/... and then rewrites it to
   /support/api/...; pages are served by the frontend. Priorities: 1000 API GET
-  catch-all, 500 area catch-alls, 100 exact rules.
+  catch-all, 500 area catch-alls, 100 exact rules. The access probes let the UI
+  (@portal/access-check) check support/feature permissions until AS has a check API.
 
 rules:
+  # ─── Access probes (@portal/access-check) ───────────────────────────────────
+  # The app answers allowed probes with 204; AS denies the rest.
+  - method: GET
+    match: '/gateway/support/access/feature/can_access/{id}'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_access
+        object_resource_type: support/feature
+        object_resource_id: '{id}'
+
+  - method: GET
+    match: '/gateway/support/access/feature/can_administer/{id}'
+    priority: 500
+    tuples:
+      - user_resource_type: user
+        permission: can_administer
+        object_resource_type: support/feature
+        object_resource_id: '{id}'
+
   # ─── API catch-all: GET only, writes are listed per area ────────────────────
   - method: GET
     match: '/gateway/support'
