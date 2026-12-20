@@ -1240,53 +1240,38 @@ func TestExtractSessionCookie(t *testing.T) {
 	}
 }
 
-func TestSplitCookies(t *testing.T) {
+func TestExtractSessionCookie_QuotedAndWhitespace(t *testing.T) {
 	tests := []struct {
-		name          string
-		cookieHeader  string
-		expectedCount int
-		expectedFirst string
+		name         string
+		cookieHeader string
+		expected     string
 	}{
 		{
-			name:          "single cookie",
-			cookieHeader:  "session_id=abc123",
-			expectedCount: 1,
-			expectedFirst: "session_id=abc123",
+			name:         "quoted session cookie value",
+			cookieHeader: `foo=bar; session_id="quoted-abc123"; baz=qux`,
+			expected:     "quoted-abc123",
 		},
 		{
-			name:          "multiple cookies",
-			cookieHeader:  "foo=bar; baz=qux; session_id=xyz",
-			expectedCount: 3,
-			expectedFirst: "foo=bar",
+			name:         "cookies with extra spaces and trailing semicolon",
+			cookieHeader: "  foo=bar  ;  session_id=xyz-789  ;",
+			expected:     "xyz-789",
 		},
 		{
-			name:          "empty string",
-			cookieHeader:  "",
-			expectedCount: 0,
-			expectedFirst: "",
+			name:         "empty string",
+			cookieHeader: "",
+			expected:     "",
 		},
 		{
-			name:          "cookies with spaces",
-			cookieHeader:  "  foo=bar  ;  baz=qux  ",
-			expectedCount: 2,
-			expectedFirst: "foo=bar",
-		},
-		{
-			name:          "trailing semicolon",
-			cookieHeader:  "foo=bar;",
-			expectedCount: 1,
-			expectedFirst: "foo=bar",
+			name:         "cookie name prefix collision ignored",
+			cookieHeader: "other_session_id=wrong; session_id=right",
+			expected:     "right",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := splitCookies(tt.cookieHeader)
-			if len(result) != tt.expectedCount {
-				t.Errorf("expected %d cookies, got %d", tt.expectedCount, len(result))
-			}
-			if len(result) > 0 && tt.expectedFirst != "" && result[0] != tt.expectedFirst {
-				t.Errorf("expected first cookie %q, got %q", tt.expectedFirst, result[0])
+			if got := extractSessionCookie(tt.cookieHeader); got != tt.expected {
+				t.Errorf("extractSessionCookie(%q) = %q, want %q", tt.cookieHeader, got, tt.expected)
 			}
 		})
 	}

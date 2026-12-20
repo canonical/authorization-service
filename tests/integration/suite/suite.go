@@ -204,7 +204,7 @@ func NewTestPostgres(t *testing.T, dsn string, cfg postgres.Config) (*postgres.C
 	}
 	t.Cleanup(func() { pool.Close() })
 
-	client, err := postgres.NewClient(cfg, TestLogger, noop.NewTracerProvider().Tracer("test"))
+	client, err := postgres.NewClient(context.Background(), cfg, TestLogger, noop.NewTracerProvider().Tracer("test"))
 	if err != nil {
 		t.Fatalf("postgres client: %v", err)
 	}

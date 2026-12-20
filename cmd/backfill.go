@@ -89,7 +89,7 @@ func runBackfill(cmd *cobra.Command, _ []string) error {
 	logger.InfoContext(ctx, "Starting backfill replay", "service", service, "tenant", tenant, "batch_size", batchSize, "run_id", runID)
 
 	tracer := noop.NewTracerProvider().Tracer("authorization-service")
-	pgClient, err := postgres.NewClient(cfg.Postgres.ToClientConfig(), logger, tracer)
+	pgClient, err := postgres.NewClient(ctx, cfg.Postgres.ToClientConfig(), logger, tracer)
 	if err != nil {
 		logger.ErrorContext(ctx, "Failed to initialize database client", "error", err)
 		return fmt.Errorf("postgres client initialization failed: %w", err)
