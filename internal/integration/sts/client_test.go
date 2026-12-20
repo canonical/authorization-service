@@ -12,7 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 
-	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
+	stsv1 "github.com/canonical/identity-platform-api/gen/go/sts/v1"
 )
 
 // mockSTSClient is a hand-written mock for stsv1.SecurityTokenServiceClient.

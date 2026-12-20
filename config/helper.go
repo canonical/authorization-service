@@ -22,7 +22,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/canonical/authorization-service/authz/model"
-	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
+	stsv1 "github.com/canonical/identity-platform-api/gen/go/sts/v1"
 	kafkaintegration "github.com/canonical/authorization-service/internal/integration/kafka"
 	"github.com/canonical/authorization-service/internal/integration/openfga"
 	"github.com/canonical/authorization-service/internal/integration/postgres"

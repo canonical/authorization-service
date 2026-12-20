@@ -1,7 +1,7 @@
 // Copyright 2026 Canonical Ltd.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//go:generate mockgen -source=../../../client/v1/sts/sts_grpc.pb.go -destination=mocks/mock_sts.go -package=authz
+//go:generate mockgen -destination=mocks/mock_sts.go -package=authz github.com/canonical/identity-platform-api/gen/go/sts/v1 SecurityTokenServiceClient
 //go:generate mockgen -source=../rules/interfaces.go -destination=mocks/mock_rules.go -package=authz
 //go:generate mockgen -source=../../integration/openfga/interfaces.go -destination=mocks/mock_openfga_client.go -package=authz
 //go:generate mockgen -source=./external.go -destination=mocks/mock_provider.go -package=authz oidcProvider
@@ -31,7 +31,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 
-	stsv1 "github.com/canonical/authorization-service/client/v1/sts"
+	stsv1 "github.com/canonical/identity-platform-api/gen/go/sts/v1"
 	"github.com/canonical/authorization-service/internal/logging"
 	"github.com/canonical/authorization-service/internal/model/rules"
 	authz "github.com/canonical/authorization-service/internal/service/authz/mocks"

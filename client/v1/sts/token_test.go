@@ -1,12 +1,13 @@
 // Copyright 2026 Canonical Ltd.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-package stsv1
+package stsv1_test
 
 import (
 	"reflect"
 	"testing"
 
+	stsv1 "github.com/canonical/identity-platform-api/gen/go/sts/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -25,7 +26,7 @@ func TestTokenClaims_ProtojsonDecodeDiscardUnknown(t *testing.T) {
 		"future_claim": {"nested": true}
 	}`)
 
-	var claims TokenClaims
+	var claims stsv1.TokenClaims
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, &claims); err != nil {
 		t.Fatalf("protojson.Unmarshal failed: %v", err)
 	}
@@ -70,7 +71,7 @@ func TestTokenClaims_ProtojsonDecodeM2MAndSparseClaims(t *testing.T) {
 		"scope": "read write"
 	}`)
 
-	var claims TokenClaims
+	var claims stsv1.TokenClaims
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, &claims); err != nil {
 		t.Fatalf("protojson.Unmarshal failed: %v", err)
 	}
@@ -94,7 +95,7 @@ func TestTokenClaims_ProtojsonDecodeM2MAndSparseClaims(t *testing.T) {
 func TestTokenClaims_ProtojsonEdgeAndInvalidCases(t *testing.T) {
 	t.Run("explicit empty and null optional fields", func(t *testing.T) {
 		payload := []byte(`{"sub":"u-1","tenant_id":null,"groups":[]}`)
-		var claims TokenClaims
+		var claims stsv1.TokenClaims
 		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payload, &claims); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -103,7 +104,7 @@ func TestTokenClaims_ProtojsonEdgeAndInvalidCases(t *testing.T) {
 		}
 
 		payloadNullGroups := []byte(`{"sub":"u-1","groups":null}`)
-		var claims2 TokenClaims
+		var claims2 stsv1.TokenClaims
 		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(payloadNullGroups, &claims2); err != nil {
 			t.Fatalf("unexpected error for null groups: %v", err)
 		}
@@ -117,7 +118,7 @@ func TestTokenClaims_ProtojsonEdgeAndInvalidCases(t *testing.T) {
 			`{"sub":"u-1","groups":"not-an-array"}`,
 			`{"sub":"u-1","iat":1700000000.5}`,
 		} {
-			var claims TokenClaims
+			var claims stsv1.TokenClaims
 			if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(payload), &claims); err == nil {
 				t.Errorf("expected protojson error for %s, got nil", payload)
 			}
